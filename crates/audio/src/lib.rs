@@ -1094,7 +1094,7 @@ impl Renderer {
 
     /// How many effects smart disable has asleep as of the last block.
     pub fn effects_asleep(&self) -> usize {
-        self.fx.iter().zip(&self.project.mixer).map(|(fx, insert)| fx.asleep(&insert.effects)).sum()
+        self.fx.iter().zip(&self.project.mixer).filter(|(_, insert)| !insert.bypass).map(|(fx, insert)| fx.asleep(&insert.effects)).sum()
     }
 
     /// The host's report on the block it just rendered: `secs` on its clock for `frames` of audio.
@@ -2508,7 +2508,10 @@ impl Renderer {
         let mut strip = |index: usize, buf: &mut [Vec<f32>; 2], key: &[Vec<f32>; 2], fx: &mut FxChain, peak: &mut [f32; 2]| {
             let Some(ins) = mixer.get(index) else { return };
             let [l, r] = buf;
-            unstaged += u32::from(fx.process_at(&ins.effects, l, r, key, impulses, hosts, transports, self.sample_rate, tempo, song));
+            // A bypassed chain is passed over whole: its effects keep their memory for when it is back.
+            if !ins.bypass {
+                unstaged += u32::from(fx.process_at(&ins.effects, l, r, key, impulses, hosts, transports, self.sample_rate, tempo, song));
+            }
             let (pl, pr) = pan_gains(ins.pan);
             let gain = if project.insert_audible(index) { ins.volume.clamp(0.0, 4.0) } else { 0.0 };
             *peak = [0.0; 2];

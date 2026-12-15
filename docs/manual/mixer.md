@@ -51,7 +51,9 @@ To duck one track under another without a compressor, put a
 
 ## Effects
 
-The rack at the right belongs to the selected track and has ten slots.
+The rack at the right belongs to the selected track and has ten slots. The **light** beside its
+title switches the track's whole effect chain off and on, to compare the dry track with the
+processed one; each effect keeps its own switch, mix and settings meanwhile.
 
 ![The list of effects that opens from an empty slot, with a search field at its top](images/mixer-add-effect.png)
 

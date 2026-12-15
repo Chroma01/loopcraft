@@ -763,6 +763,9 @@ pub struct Insert {
     pub muted: bool,
     pub solo: bool,
     pub effects: Vec<EffectSlot>,
+    /// The whole effect chain is left out of the render (the track sounds dry); each slot keeps
+    /// its own [`EffectSlot::enabled`] for when the chain is back.
+    pub bypass: bool,
     /// Whether the insert feeds the master (ignored on the master itself).
     pub to_master: bool,
     pub sends: Vec<Send>,
@@ -778,6 +781,7 @@ impl Default for Insert {
             muted: false,
             solo: false,
             effects: Vec::new(),
+            bypass: false,
             to_master: true,
             sends: Vec::new(),
         }

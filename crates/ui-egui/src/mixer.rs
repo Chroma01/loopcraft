@@ -552,6 +552,11 @@ fn effects(app: &mut LoopcraftApp, ui: &Ui, rect: Rect) {
     p.line_segment([rect.left_top(), rect.left_bottom()], line(t::BORDER()));
     let head = Rect::from_min_size(rect.min + vec2(8.0, 2.0), vec2(rect.width() - 14.0, widgets::MIN_HIT));
     let (title, keys) = head.split_left_right_at_x(head.right() - 78.0);
+    let led = Rect::from_center_size(pos2(title.left() + 6.0, title.center().y), vec2(11.0, 11.0));
+    if widgets::led(app, ui, "mixer.effects", led, !ins.bypass, "Switch this track's whole effect chain on or off").clicked() {
+        app.exec("mixer.set", json!({"insert": insert, "bypass": !ins.bypass}));
+    }
+    let title = title.with_min_x(led.right() + 6.0);
     widgets::label(&p, title.with_max_x(title.right() - 4.0), &format!("Mixer – {}", insert_name(&app.session, insert)), 11.0, t::TEXT());
     let (add, width) = keys.split_left_right_at_x(keys.left() + widgets::MIN_HIT);
     if widgets::icon_button(app, ui, "mixer.addInsert", add, Icon::Plus, false, t::TEXT(), "Add a mixer track after this one").clicked() {
