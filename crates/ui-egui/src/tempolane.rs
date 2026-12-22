@@ -271,11 +271,26 @@ mod tests {
         assert!(rig.has("playlist.tempo.signature0"));
         rig.run("edit.undo", json!({}));
         assert_eq!(signatures(&rig), []);
-        // Run by id, as the command list and a bound key do, it asks the same, with no error.
-        rig.h.state_mut().invoke("marker.signature");
+        // Run from the command list, it asks the same, with no error, and places the change at the playhead.
+        rig.run("options.keyboard", json!({}));
+        rig.click("settings.keyboard.search");
+        rig.text("signature change");
+        rig.double_click("settings.keyboard.run.marker.signature");
         assert_eq!(prompt(&rig), Some(("Time signature".to_string(), "4/4".to_string())));
-        rig.key("Escape");
         assert!(rig.app().status.is_empty(), "{}", rig.app().status);
+        rig.key("Escape");
+        // From the keyboard too: Tab to its line, Enter.
+        while crate::tests_journeys::on(&rig) != "settings.keyboard.run.marker.signature" {
+            assert!(rig.app().prompt.is_none() && signatures(&rig).is_empty());
+            rig.key("Tab");
+        }
+        rig.key("Enter");
+        assert_eq!(prompt(&rig), Some(("Time signature".to_string(), "4/4".to_string())));
+        rig.text("7/8");
+        rig.key("Enter");
+        assert_eq!(signatures(&rig), [(768, "7/8".to_string())]);
+        rig.run("edit.undo", json!({}));
+        rig.h.state_mut().session.view.settings = None;
         // At bar 1 it is the project's own signature, and no marker.
         rig.run("transport.seek", json!({"tick": 0}));
         shift_alt_t(&mut rig);

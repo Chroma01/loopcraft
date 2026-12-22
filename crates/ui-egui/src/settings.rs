@@ -1631,6 +1631,15 @@ fn keyboard(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
         let (name, path) = text.split_left_right_at_fraction(0.46);
         widgets::label(p, name.with_min_x(name.left() + 4.0).with_max_x(name.right() - 6.0), c.label, 12.0, t::TEXT());
         widgets::label(p, path.with_max_x(path.right() - 6.0), &c.place, 11.0, t::TEXT_DIM());
+        // A command runs from its line as from its menu or key, asking first for what it needs:
+        // double-clicked, or Enter on it (a press from the keyboard is no click of the mouse).
+        // (No command's id starts with `run.`.)
+        if let Bound::Command(id) = c.target {
+            let resp = widgets::hit(app, ui, &format!("settings.keyboard.run.{id}"), text, Sense::click(), "Double-click or press Enter to run this command");
+            if resp.double_clicked() || resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary) {
+                app.invoke(id);
+            }
+        }
 
         let (cell, reset) = right.split_left_right_at_x(right.right() - 34.0);
         let keys = &c.keys;
