@@ -243,6 +243,49 @@ mod tests {
     }
 
     #[test]
+    fn shift_alt_t_asks_for_a_signature_change_at_the_playhead() {
+        crate::rig::scratch_data();
+        let mut session = Session::default();
+        session.view.browser = false;
+        session.view.arrange.tempo_lane = true;
+        session.execute("playlist.addClip", &json!({"start": 0, "len": 3072})).unwrap();
+        session.execute("transport.mode", &json!({"mode": "song"})).unwrap();
+        let mut rig = Rig::with(session, 0.25);
+        let prompt = |rig: &Rig| rig.app().prompt.as_ref().map(|prompt| (prompt.title.clone(), prompt.text.clone()));
+        let signatures = |rig: &Rig| {
+            let markers = &rig.app().session.project.markers;
+            markers.iter().filter(|m| m.kind == MarkerKind::Signature).map(|m| (m.tick, m.name.clone())).collect::<Vec<_>>()
+        };
+        let shift_alt_t = |rig: &mut Rig| drop(rig.send("ui.key", json!({"key": "T", "shift": true, "alt": true})));
+        // At bar 3 the key asks, showing the signature in force there; Escape changes nothing.
+        rig.run("transport.seek", json!({"tick": 768}));
+        shift_alt_t(&mut rig);
+        assert_eq!(prompt(&rig), Some(("Time signature".to_string(), "4/4".to_string())));
+        rig.key("Escape");
+        assert!(prompt(&rig).is_none() && signatures(&rig).is_empty() && rig.app().session.project.markers.is_empty());
+        // Typed, the change goes to the playhead, its flag shows, and one undo takes it back.
+        shift_alt_t(&mut rig);
+        rig.text("7/8");
+        rig.key("Enter");
+        assert_eq!(signatures(&rig), [(768, "7/8".to_string())]);
+        assert!(rig.has("playlist.tempo.signature0"));
+        rig.run("edit.undo", json!({}));
+        assert_eq!(signatures(&rig), []);
+        // Run by id, as the command list and a bound key do, it asks the same, with no error.
+        rig.h.state_mut().invoke("marker.signature");
+        assert_eq!(prompt(&rig), Some(("Time signature".to_string(), "4/4".to_string())));
+        rig.key("Escape");
+        assert!(rig.app().status.is_empty(), "{}", rig.app().status);
+        // At bar 1 it is the project's own signature, and no marker.
+        rig.run("transport.seek", json!({"tick": 0}));
+        shift_alt_t(&mut rig);
+        rig.text("3/4");
+        rig.key("Enter");
+        let project = &rig.app().session.project;
+        assert_eq!(((project.beats_per_bar, project.beat_unit), project.markers.len()), ((3, 4), 0));
+    }
+
+    #[test]
     fn the_lane_puts_the_time_selection_in_a_signature() {
         crate::rig::scratch_data();
         let mut session = Session::default();

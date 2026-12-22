@@ -1302,6 +1302,14 @@ impl LoopcraftApp {
             self.ask("Time signature", &signature, "pattern.timeSignature", json!({}));
             return;
         }
+        // A signature change without its signature asks for it, at the song's playhead (the start of the song in pattern mode, as the tempo lane reads).
+        if id == "marker.signature" && params.get("numerator").is_none() && params.get("name").is_none() {
+            let at = if self.session.song_mode { self.transport.tick as loopcraft_project::Tick } else { 0 };
+            let bars = self.session.project.bars();
+            let signature = format!("{}/{}", bars.at(at).beats, bars.at(at).unit);
+            self.ask("Time signature", &signature, "marker.signature", json!({"tick": at}));
+            return;
+        }
         if id == "file.saveAsTemplate" {
             self.ask("Template name", "", "file.saveAsTemplate", json!({}));
             return;
