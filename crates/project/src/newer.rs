@@ -4,7 +4,7 @@
 //! not know was left out"); what named a part left out is cleared by the same pass. A file of this
 //! version or an older one is held to the format as it stands: one it does not fit is damaged.
 
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use crate::{AutomationClip, Channel, Clip, ClipSource, ControllerLink, EffectSlot, Marker, Project, SurfaceControl, Target, VERSION};
@@ -42,15 +42,12 @@ fn fits<T: DeserializeOwned>(value: &Value) -> bool {
     T::deserialize(value).is_ok()
 }
 
-/// Leaves out of the list at `key` each element that is no `T`, once `repair` has had its go at
-/// it; returns the places of those left out.
+/// Leaves out of the list at `key` each element that is no `T` once `repair` has had its go at it; returns the places of those left out.
 fn keep<T: DeserializeOwned>(doc: &mut Value, key: &str, repair: impl Fn(&mut Value)) -> Vec<usize> {
     let Some(Value::Array(items)) = doc.get_mut(key) else { return Vec::new() };
     let (mut gone, mut at) = (Vec::new(), 0);
     items.retain_mut(|item| {
-        if !fits::<T>(item) {
-            repair(item);
-        }
+        repair(item);
         let fits = fits::<T>(item);
         if !fits {
             gone.push(at);
@@ -70,6 +67,15 @@ fn unlink(item: &mut Value) {
     }
 }
 
+/// [`unlink`] for an effect slot. One that holds an instrument is left out here, where the slots
+/// after it are renumbered, not by [`Project::sanitise`], which would leave their numbers as they were.
+fn effect(item: &mut Value) {
+    unlink(item);
+    if EffectSlot::deserialize(&*item).is_ok_and(|slot| slot.plugin.kind.is_generator()) {
+        *item = Value::Null;
+    }
+}
+
 fn as_is(_: &mut Value) {}
 
 impl LeftOut {
@@ -78,7 +84,7 @@ impl LeftOut {
         let mut slots = Vec::new();
         if let Some(Value::Array(mixer)) = doc.get_mut("mixer") {
             for (insert, track) in mixer.iter_mut().enumerate() {
-                slots.extend(keep::<EffectSlot>(track, "effects", unlink).into_iter().map(|slot| (insert, slot)));
+                slots.extend(keep::<EffectSlot>(track, "effects", effect).into_iter().map(|slot| (insert, slot)));
             }
         }
         let automation = keep::<AutomationClip>(doc, "automation", as_is);
@@ -210,6 +216,21 @@ mod tests {
         let opened = Project::from_json(&unknown).unwrap();
         let now: Vec<_> = opened.automation.iter().map(|c| c.target.clone()).collect();
         assert_eq!(now, [(1, 0), (1, 1), (2, 0), (2, 1)].map(|(insert, slot)| Target::EffectMix { insert, slot }));
+    }
+
+    /// An instrument in an effect slot goes too, and what named the slots after it follows them.
+    #[test]
+    fn an_instrument_in_an_effect_slot_moves_no_target_to_another_effect() {
+        let mut p = Project::default();
+        let effect = |kind| EffectSlot { plugin: Plugin::new(kind), ..EffectSlot::default() };
+        p.mixer[1].effects = vec![effect(PluginKind::Sampler), effect(PluginKind::Delay), effect(PluginKind::Reverb)];
+        p.automation = (0..3).map(|slot| curve(&slot.to_string(), Target::EffectMix { insert: 1, slot })).collect();
+        let unknown = newer(&p, |doc| doc["channels"][0]["plugin"]["kind"] = json!("future-synth"));
+        let mut opened = Project::from_json(&unknown).unwrap();
+        opened.sanitise();
+        assert_eq!(opened.mixer[1].effects.iter().map(|slot| slot.plugin.kind).collect::<Vec<_>>(), [PluginKind::Delay, PluginKind::Reverb]);
+        let curves: Vec<_> = opened.automation.iter().map(|c| (c.name.as_str(), c.target.clone())).collect();
+        assert_eq!(curves, [("1", Target::EffectMix { insert: 1, slot: 0 }), ("2", Target::EffectMix { insert: 1, slot: 1 })]);
     }
 
     /// An Envelope Controller stays on its channel when one before it is left out, also where the
