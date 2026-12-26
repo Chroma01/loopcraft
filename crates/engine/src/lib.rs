@@ -986,6 +986,13 @@ impl Session {
             self.pattern_ids = pattern_ids;
             return result;
         }
+        // A gesture under way goes on from the project as it began, but with what was just saved.
+        if !Arc::ptr_eq(&unstored, &before)
+            && self.last_drag.is_some()
+            && let Some((began, ..)) = self.undo.last_mut()
+        {
+            hosting::copy_states(&before, Arc::make_mut(began));
+        }
         // A parameter moved while automation is recorded writes its curve too: the whole pass is one step.
         let (pass, failed) = autoedit::follow(self, id, params, &before);
         if !Arc::ptr_eq(&before, &self.project) {

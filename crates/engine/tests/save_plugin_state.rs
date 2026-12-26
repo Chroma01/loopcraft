@@ -33,24 +33,30 @@ impl Loader for Loads {
     }
 }
 
-#[test]
-fn saving_an_installed_plugins_changed_state_is_no_edit() {
-    let dir = std::env::temp_dir().join(format!("loopcraft-save-plugin-state-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    hosted::set_loader(Box::new(Loads));
-
+/// A session whose first channel plays the plugin, loaded, under the uid `uid`.
+fn playing(uid: u64) -> Session {
     let mut project = Project::default();
-    project.channels[0].plugin = Plugin::of_hosted(Hosted { id: "synth".into(), name: "Synth".into(), uid: 7, ..Hosted::default() }, true);
+    project.channels[0].plugin = Plugin::of_hosted(Hosted { id: "synth".into(), name: "Synth".into(), uid, ..Hosted::default() }, true);
     let mut s = Session::new(project);
     s.execute("channel.select", &json!({"channel": 0})).unwrap();
     let loaded = (0..500).any(|_| {
-        let loaded = s.with_renderer(|r| r.hosts().get(7).is_some());
+        let loaded = s.with_renderer(|r| r.hosts().get(uid).is_some());
         if !loaded {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         loaded
     });
     assert!(loaded, "the plugin loads");
+    s
+}
+
+#[test]
+fn saving_an_installed_plugins_changed_state_is_no_edit() {
+    let dir = std::env::temp_dir().join(format!("loopcraft-save-plugin-state-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    hosted::set_loader(Box::new(Loads));
+
+    let mut s = playing(7);
 
     // Something to undo and something to redo, unsaved.
     for bpm in [99, 100] {
@@ -98,5 +104,18 @@ fn saving_an_installed_plugins_changed_state_is_no_edit() {
     s.execute("channel.remove", &json!({"channel": 0})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(states(&s), [b"tweaked".to_vec()], "an undo step made after the save brings back what was saved");
+
+    // A drag that goes on after a save goes on from where it began, with what was saved.
+    SILENT.store(false, Ordering::SeqCst);
+    let mut s = playing(8);
+    let tracks = |s: &Session| serde_json::to_value(&s.project.tracks).unwrap();
+    let drag = |s: &mut Session, notches: i32| s.execute("playlist.trackHeight", &json!({"notches": notches, "drag": "height"})).unwrap();
+    drag(&mut s, 2);
+    let twice = tracks(&s);
+    drag(&mut s, 1);
+    s.execute("file.save", &json!({"path": dir.join("dragged.loopcraft").to_str().unwrap()})).unwrap();
+    drag(&mut s, 2);
+    assert_eq!(tracks(&s), twice, "the total counts from the start of the drag");
+    assert_eq!(states(&s), [b"tweaked".to_vec()], "the drag keeps what was saved");
     let _ = std::fs::remove_dir_all(&dir);
 }

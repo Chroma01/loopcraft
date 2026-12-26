@@ -260,6 +260,15 @@ pub(crate) fn store_states(s: &mut Session) {
     }
 }
 
+/// Gives the plugins of `to` the state they have in `from`.
+pub(crate) fn copy_states(from: &loopcraft_project::Project, to: &mut loopcraft_project::Project) {
+    for entry in to.hosted_mut() {
+        if let Some(now) = from.hosted().find(|now| (now.uid, now.format, &now.id) == (entry.uid, entry.format, &entry.id)) {
+            entry.state.clone_from(&now.state);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
