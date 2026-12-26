@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::{AutomationClip, Channel, Clip, ClipSource, ControllerLink, EffectSlot, Marker, Project, SurfaceControl, Target, VERSION};
 
 impl Project {
-    /// Reads a project file: open, a backup, a recovery copy. Fails for what is no project, and for
+    /// Reads a project file: open, a backup, a package, a template. Fails for what is no project, and for
     /// a file of this version or an older one that does not fit the format.
     pub fn from_json(bytes: &[u8]) -> serde_json::Result<Project> {
         let strict = match serde_json::from_slice::<Project>(bytes) {
