@@ -247,6 +247,11 @@ struct Made {
     name: String,
     /// Its length and modification time (seconds and nanoseconds since 1970) when it was made.
     print: (u64, u64, u32),
+    /// The save it was made for is not over: a save that fails takes it back, so until then it takes
+    /// no other backup's place, and no other save drops it.
+    /// shortcut: one left by a LoopCraft that stopped mid-save stays until removed by hand.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pending: bool,
 }
 
 /// `secs` since 1970 as `YYYY-MM-DD HH-MM-SS` (UTC): sorts by time, and is a file name everywhere.
@@ -299,6 +304,9 @@ pub fn backups() -> Vec<Backup> {
 /// only while they are as they were made: a file saved there under the same name is someone's own.
 const MADE: &str = "loopcraft-backups.json";
 
+/// The file whose lock says who may change [`MADE`].
+const TURN: &str = "loopcraft-backups.lock";
+
 /// One project file, however its path is spelled: the name the file system gives it.
 fn identity(path: &str) -> String {
     let full = std::fs::canonicalize(path).or_else(|_| std::path::absolute(path)).unwrap_or_else(|_| PathBuf::from(path));
@@ -341,25 +349,44 @@ fn list_made(dir: &Path, made: &[Made]) -> std::result::Result<(), String> {
     craft_atomic::atomic_write(&dir.join(MADE), &json).map_err(|e| format!("{}: {e}", dir.display()))
 }
 
+/// The lock on the list of the backups in `dir`, or why there is none; a file system without locks
+/// goes without. Saves and autosaves wait for it, so not for long: another LoopCraft may have been
+/// stopped while it held the lock.
+fn take_turn(dir: &Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::File::options().create(true).truncate(false).write(true).open(dir.join(TURN))?;
+    for _ in 0..25 {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => return Ok(file),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "another LoopCraft is changing the list of backups"))
+}
+
 /// Changes the list of the backups in `dir`. One LoopCraft at a time does so, or each would write
 /// what it read before the other's change. With `anew` a list that cannot be read starts again (the
 /// backups it named stay for good); without, it is left as it is and nothing is changed.
 fn change_made<T>(dir: &Path, anew: bool, change: impl FnOnce(&mut Vec<Made>) -> std::result::Result<T, String>) -> std::result::Result<T, String> {
-    // Held until the file is closed, also by a process that dies. A file system without locks goes without.
-    let turn = std::fs::File::options().create(true).truncate(false).write(true).open(dir.join("loopcraft-backups.lock"));
-    let _turn = turn.and_then(|file| file.lock().map(|()| file));
+    // Held until the file is closed, also by a process that dies.
+    let _turn = take_turn(dir).map_err(|e| format!("{}: {e}", dir.join(TURN).display()))?;
     let mut made = made_in(dir).or_else(|e| if anew { Ok(Vec::new()) } else { Err(e) })?;
     let done = change(&mut made)?;
     list_made(dir, &made)?;
     Ok(done)
 }
 
-/// Whether `file` is where the backup folder keeps [`MADE`], there already or not.
+/// Whether a write to `file` would replace [`MADE`] or [`TURN`] in the backup folder, there already
+/// or not, also through a symbolic link (a save keeps the link and replaces what it names).
 fn is_list(file: &Path) -> bool {
-    let named = file.file_name().is_some_and(|name| name.eq_ignore_ascii_case(MADE));
-    let folder = file.parent().map(|dir| if dir.as_os_str().is_empty() { Path::new(".") } else { dir });
-    let Some((folder, dir)) = folder.zip(backup_folder()) else { return false };
-    named && std::fs::canonicalize(folder).is_ok_and(|folder| std::fs::canonicalize(dir).is_ok_and(|dir| folder == dir))
+    let Some(dir) = backup_folder().and_then(|dir| std::fs::canonicalize(dir).ok()) else { return false };
+    let kept = |file: &Path| {
+        let named = file.file_name().is_some_and(|name| name.eq_ignore_ascii_case(MADE) || name.eq_ignore_ascii_case(TURN));
+        let folder = file.parent().map(|dir| if dir.as_os_str().is_empty() { Path::new(".") } else { dir });
+        named && folder.and_then(|folder| std::fs::canonicalize(folder).ok()).is_some_and(|folder| folder == dir)
+    };
+    kept(file) || std::fs::canonicalize(file).is_ok_and(|real| kept(&real))
 }
 
 /// Puts a version of the project file at `path` in the backup folder, and returns its entry (`None`
@@ -393,28 +420,34 @@ fn make_backup(path: &str, saved: Option<u64>, write: impl FnOnce(&Path) -> std:
     let _ = std::fs::remove_file(&part);
     let name = published.map_err(io)?;
 
-    change_made(&dir, true, |made| {
+    let listed = change_made(&dir, true, |made| {
         let print = print(&dir.join(&name)).ok_or_else(|| format!("{name} went missing"))?;
-        let kept = Made { project: identity(path), name, print };
+        let kept = Made { project: identity(path), name: name.clone(), print, pending: true };
         made.push(kept.clone());
         Ok(Some(kept))
-    })
+    });
+    if listed.is_err() {
+        // Unlisted, nothing would ever remove it.
+        let _ = std::fs::remove_file(dir.join(&name));
+    }
+    listed
 }
 
 /// Drops the oldest backups of the project file that `kept`, the one just made, is of beyond the
 /// number kept. That one always stays, though a save stamps it with the older time of the version
-/// it replaces: the oldest of the others go. Answers whether it is still there: another LoopCraft
-/// with the same project may have dropped it since, and then it takes no other's place.
+/// it replaces: the oldest of the others go, but for those of saves still under way. Answers whether
+/// it is still there: someone may have removed it since, and then it takes no other's place.
 fn drop_old_backups(kept: &Made) -> std::result::Result<bool, String> {
     let keep = prefs::with(|p| p.workspace.backups_keep) as usize;
     let dir = backup_folder().ok_or("no user data folder to keep backups in")?;
     change_made(&dir, false, |made| {
         let there = made.contains(kept);
-        let mut ours: Vec<Backup> = made.iter().filter(|m| m.project == kept.project && *m != kept).filter_map(|m| parse(&m.name)).collect();
+        let mut ours: Vec<Backup> = made.iter().filter(|m| m.project == kept.project && !m.pending).filter_map(|m| parse(&m.name)).collect();
         ours.sort_by(newest_first);
         let old: BTreeSet<String> = ours.into_iter().skip(keep.saturating_sub(usize::from(there))).map(|b| b.name).collect();
         // One that will not go stays listed for another round.
         made.retain(|m| !old.contains(&m.name) || std::fs::remove_file(dir.join(&m.name)).is_err());
+        made.iter_mut().filter(|m| *m == kept).for_each(|m| m.pending = false);
         Ok(there)
     })
 }
@@ -455,22 +488,24 @@ fn publish(dir: &Path, project: &str, part: &Path, saved: Option<u64>) -> std::i
 pub(crate) fn write_project(path: &str, json: &[u8]) -> std::io::Result<Value> {
     let file = Path::new(path);
     if is_list(file) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "LoopCraft keeps its list of backups in this file"));
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "LoopCraft keeps its list of backups with this file"));
     }
     // A first save replaces nothing. The file is copied as it stands, never read whole.
     let kept = if file.is_file() { make_backup(path, Some(written(file)), |part| std::fs::copy(file, part).map(drop)) } else { Ok(None) };
+    let before = print(file);
     // Atomic: a failed save never truncates the previous file.
     if let Err(e) = craft_atomic::atomic_write(file, json) {
-        // The version just kept is still the project file.
         if let Ok(Some(kept)) = &kept {
-            let _ = take_back(kept);
+            // The version just kept is still the project file, unless the error came after the new
+            // one took its place (its folder could not be flushed).
+            let _ = if print(file) == before { take_back(kept) } else { drop_old_backups(kept).map(drop) };
         }
         return Err(e);
     }
     Ok(match kept {
         Ok(Some(kept)) => match drop_old_backups(&kept) {
             Ok(true) => json!({"backup": kept.name}),
-            Ok(false) => json!({"backup": null, "warning": "no backup: another LoopCraft with this project has removed it"}),
+            Ok(false) => json!({"backup": null, "warning": "no backup: it was removed while the project was saved"}),
             Err(e) if !backup_folder().is_some_and(|dir| dir.join(&kept.name).is_file()) => json!({"backup": null, "warning": format!("no backup: {e}")}),
             Err(e) => json!({"backup": kept.name, "warning": format!("older backups were not removed: {e}")}),
         },
@@ -1022,7 +1057,7 @@ pub(crate) mod tests {
                         std::fs::write(dir.join(&name), project).unwrap();
                         let print = print(&dir.join(&name)).unwrap();
                         change_made(dir, false, |made| {
-                            made.push(Made { project: project.into(), name, print });
+                            made.push(Made { project: project.into(), name, print, pending: false });
                             Ok(())
                         })
                         .unwrap();
@@ -1063,6 +1098,34 @@ pub(crate) mod tests {
         take_back(&failed).unwrap();
         assert_eq!(mine(), std::slice::from_ref(&since.name));
 
+        // A save still under way takes no other backup's place: when it fails, the version it kept a
+        // copy of is still there in the copy of the save before.
+        take_back(&since).unwrap();
+        run(s, "options.set", json!({"backups_keep": 2}));
+        let first = save();
+        let under_way = save();
+        assert_eq!(drop_old_backups(&first), Ok(true));
+        std::fs::write(&file, "two").unwrap();
+        let next = save();
+        assert_eq!(drop_old_backups(&next), Ok(true));
+        take_back(&under_way).unwrap();
+        let mut texts: Vec<String> = mine().iter().map(|name| std::fs::read_to_string(folder.join(name)).unwrap()).collect();
+        texts.sort();
+        assert_eq!(texts, ["one", "two"]);
+        for done in [first, next] {
+            std::fs::remove_file(folder.join(&done.name)).unwrap();
+        }
+        run(s, "options.set", json!({"backups_keep": 1}));
+
+        // Another LoopCraft that holds on to the list is not waited for, and leaves no backup that
+        // the list does not name.
+        let held = std::fs::File::options().write(true).open(folder.join(TURN)).unwrap();
+        held.lock().unwrap();
+        let refused = make_backup(path, None, |part| std::fs::write(part, "refused"));
+        assert!(refused.is_err_and(|e| e.contains("another LoopCraft")) && mine().is_empty());
+        drop(held);
+        let since = save();
+
         // A list that cannot be read is left as it is, and nothing is dropped by it.
         let list = folder.join(MADE);
         let listed = std::fs::read(&list).unwrap();
@@ -1074,6 +1137,16 @@ pub(crate) mod tests {
         // The list is no place for a project.
         assert!(matches!(s.execute("file.save", &json!({"path": list.to_str().unwrap()})), Err(Error::Io(_))));
         assert_eq!(std::fs::read(&list).unwrap(), listed);
+        // Nor through a link to it, and nor is the file next to it.
+        assert!(matches!(s.execute("file.save", &json!({"path": folder.join(TURN).to_str().unwrap()})), Err(Error::Io(_))));
+        #[cfg(unix)]
+        {
+            let link = data_folder().unwrap().join("shared-link.loopproj");
+            std::os::unix::fs::symlink(&list, &link).unwrap();
+            assert!(matches!(s.execute("file.save", &json!({"path": link.to_str().unwrap()})), Err(Error::Io(_))));
+            assert_eq!(std::fs::read(&list).unwrap(), listed);
+            std::fs::remove_file(link).unwrap();
+        }
         take_back(&since).unwrap();
         assert!(mine().is_empty());
         // Nor while there is no list yet, however the path is spelled.
