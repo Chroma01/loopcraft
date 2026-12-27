@@ -20,7 +20,7 @@ use loopcraft_audiofile::WavFormat;
 use loopcraft_dsp::edit::{self, CURVES, Curve, Edit, MAX_REPAIR, RATES};
 use loopcraft_dsp::{AudioBuffer, Quality};
 use loopcraft_project::{
-    CLIP_FINE, CLIP_STRETCH, CLIP_TRANSPOSE, Channel, ClipSource, EffectSlot, MAX_TICK, Plugin, PluginKind, Tick, drum_pads, sampler, slicer,
+    CLIP_FINE, CLIP_STRETCH, CLIP_TRANSPOSE, Channel, Clip, ClipSource, EffectSlot, MAX_TICK, Plugin, PluginKind, Tick, Untrimmed, drum_pads, sampler, slicer,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1179,6 +1179,7 @@ fn clip_props(s: &mut Session, p: &Value) -> Result<Value> {
     let factor = if reset { Some(1.0) } else { num(p, "stretch") };
     let keep = flag(p, "keep_length")?;
     let keep = if reset { Some(audio.stretch != 1.0 && audio.keep_length) } else { keep };
+    let reversed = flag(p, "reversed")?.unwrap_or(audio.reversed);
     if factor.is_some() || fit.is_some() {
         // Measure the source span once per gesture. At a stretch of one, an octave
         // up can run through twice the sample in the same number of ticks.
@@ -1223,6 +1224,9 @@ fn clip_props(s: &mut Session, p: &Value) -> Result<Value> {
         let by = |ticks: Tick| (f64::from(ticks) * ratio).round().min(f64::from(MAX_TICK)) as Tick;
         (len, offset) = (by(original.len).max(1), by(original.offset));
         (audio.fade_in, audio.fade_out) = (by(before.fade_in), by(before.fade_out));
+        // (An earlier step of this drag may have turned it around: that is done again below.)
+        audio.reversed = before.reversed;
+        audio.untrimmed = before.untrimmed.map(|whole| Untrimmed { lead: whole.lead * ratio, len: whole.len * ratio }.clamped());
         audio.fade_out_past = by(before.fade_out_past);
         (audio.stretch, audio.keep_length) = (target.stretch, target.keep_length);
         if anchor_end {
@@ -1241,7 +1245,11 @@ fn clip_props(s: &mut Session, p: &Value) -> Result<Value> {
     for (key, shape) in [("curve_in", &mut audio.curve_in), ("curve_out", &mut audio.curve_out)] {
         *shape = crate::clips::curve(p, key)?.unwrap_or(*shape);
     }
-    audio.reversed = flag(p, "reversed")?.unwrap_or(audio.reversed);
+    if reversed != audio.reversed {
+        // Played forwards, a trimmed clip starts with what it played last.
+        offset = s.own_offset(&Clip { start, len, offset, audio, ..clip.clone() });
+        (audio.reversed, audio.untrimmed) = (reversed, None);
+    }
     audio.keep_length = keep.unwrap_or(audio.keep_length);
     // Nothing new is no step to undo.
     if (audio, start, len, offset) != (clip.audio, clip.start, clip.len, clip.offset)
@@ -1514,6 +1522,36 @@ mod tests {
         s.execute("playlist.clipProps", &json!({"clip": 0, "len": 96, "transpose": 0, "keep_length": false})).unwrap();
         assert_eq!(s.project.clips[0].len, 96);
         assert!(s.execute("playlist.clipProps", &json!({"clip": 0, "len": 96, "transpose": 12, "keep_length": false})).is_err());
+    }
+
+    #[test]
+    fn a_drag_that_stretches_and_turns_a_clip_around_ends_as_one_edit_does() {
+        for (from, to) in [(true, false), (false, true), (true, true)] {
+            let (mut s, _, i) = session("stretch-turn");
+            s.add_sample("vocal.wav", AudioBuffer { sample_rate: 8000, channels: vec![vec![0.5; 32_000]] });
+            s.execute("playlist.addClip", &json!({"audio": i, "track": 0, "start": 96, "len": 48})).unwrap();
+            let clip = s.edit().clips.last_mut().unwrap();
+            (clip.offset, clip.audio.reversed) = (4, from);
+            clip.audio.untrimmed = from.then_some(Untrimmed { lead: 10.0, len: 96.0 });
+            let before = s.project.clone();
+            s.execute("playlist.clipProps", &json!({"clip": 0, "stretch": 3, "reversed": to})).unwrap();
+            let once = s.project.clips[0].clone();
+            assert_eq!(once.audio.untrimmed.is_some(), from && to, "{from} to {to}");
+            assert_eq!(once.offset > 12, from && !to, "{from} to {to}: {once:?}");
+            let drags = [
+                [json!({"stretch": 2, "reversed": to}), json!({"stretch": 3, "reversed": to})],
+                [json!({"reversed": to}), json!({"stretch": 3})],
+                [json!({"stretch": 2, "reversed": !to}), json!({"stretch": 3, "reversed": to})],
+            ];
+            for (n, steps) in drags.into_iter().enumerate() {
+                s.project = before.clone();
+                for mut step in steps {
+                    (step["clip"], step["drag"]) = (json!(0), json!(format!("edge {n}")));
+                    s.execute("playlist.clipProps", &step).unwrap();
+                }
+                assert_eq!(s.project.clips[0], once, "{from} to {to}, drag {n}");
+            }
+        }
     }
 
     #[test]
