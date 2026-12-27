@@ -5,12 +5,27 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use loopcraft_audio::hosted::{self, Loader, Note, Transport};
 use loopcraft_engine::{Session, autosave};
 use loopcraft_project::{Hosted, Plugin, Project};
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// What the plugin's editor is set to: the whole of its state.
 static KNOB: AtomicU8 = AtomicU8::new(1);
+/// As [`KNOB`], of another plugin: 0 for the state it was loaded with.
+static OTHER_KNOB: AtomicU8 = AtomicU8::new(0);
 
 struct Synth;
+
+/// The plugin with the other knob, and the state it was loaded with.
+struct Other(Vec<u8>);
+
+impl hosted::Plugin for Other {
+    fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {}
+    fn save(&mut self) -> Option<Vec<u8>> {
+        Some(match OTHER_KNOB.load(Ordering::Relaxed) {
+            0 => self.0.clone(),
+            turned => vec![turned],
+        })
+    }
+}
 
 impl hosted::Plugin for Synth {
     fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {}
@@ -22,8 +37,8 @@ impl hosted::Plugin for Synth {
 struct Loads;
 
 impl Loader for Loads {
-    fn load(&self, _: &Hosted, _: &[u8], _: f32, _: usize) -> Result<Box<dyn hosted::Plugin>, String> {
-        Ok(Box::new(Synth))
+    fn load(&self, plugin: &Hosted, state: &[u8], _: f32, _: usize) -> Result<Box<dyn hosted::Plugin>, String> {
+        Ok(if plugin.id == "other" { Box::new(Other(state.to_vec())) } else { Box::new(Synth) })
     }
 }
 
@@ -91,5 +106,72 @@ fn what_a_plugins_own_editor_changed_is_unsaved_work_and_in_the_recovery_copy() 
     s.execute("file.open", &path).unwrap();
     s.take_in_plugin_edits();
     assert!(!s.dirty, "not shown since");
+    a_second_editor_shown_loses_no_edit_of_the_first(&mut s, &path);
+    recovered_settings_play_though_the_saved_song_is_open(&mut s, &root);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Waits until the plugins of the open project are loaded.
+fn load(s: &mut Session) {
+    let uids: Vec<u64> = s.project.hosted().map(|h| h.uid).collect();
+    let loaded = (0..500).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        s.with_renderer(|r| uids.iter().all(|uid| r.hosts().get(*uid).is_some()))
+    });
+    assert!(loaded, "the plugins load");
+}
+
+fn with_other(uid: u64) -> Plugin {
+    Plugin::of_hosted(Hosted { id: "other".into(), name: "Other".into(), uid, ..Hosted::default() }, true)
+}
+
+fn a_second_editor_shown_loses_no_edit_of_the_first(s: &mut Session, path: &Value) {
+    let mut project = (*s.project).clone();
+    project.channels[1].plugin = with_other(8);
+    *s = Session::new(project);
+    load(s);
+    s.execute("file.save", path).unwrap();
+    s.plugin_editor_shown(7);
+    KNOB.store(6, Ordering::Relaxed);
+    let revision = s.revision;
+    s.plugin_editor_shown(8);
+    assert!(s.dirty && s.autosave().unwrap(), "the first plugin's edit is unsaved work");
+    KNOB.store(7, Ordering::Relaxed);
+    s.execute("transport.tempo", &json!({"bpm": 98})).unwrap();
+    assert!(s.autosave().unwrap());
+    assert_eq!(s.revision, revision + 1, "of the tempo: a drag under way goes by it");
+    // A save takes both in, and nothing is unsaved.
+    s.execute("file.save", path).unwrap();
+    s.take_in_plugin_edits();
+    assert!(!s.dirty && autosave::recovery().is_none());
+}
+
+/// As at a start that opens the last project first, and then offers the unsaved work on it.
+fn recovered_settings_play_though_the_saved_song_is_open(s: &mut Session, root: &std::path::Path) {
+    let mut project = Project::default();
+    project.channels[0].plugin = with_other(1);
+    let path = json!({"path": root.join("song.loopproj").to_str().unwrap()});
+    *s = Session::new(project);
+    load(s);
+    OTHER_KNOB.store(2, Ordering::Relaxed);
+    s.execute("file.save", &path).unwrap();
+    s.plugin_editor_shown(1);
+    OTHER_KNOB.store(3, Ordering::Relaxed);
+    s.take_in_plugin_edits();
+    assert!(s.autosave().unwrap());
+    // The session crashes, and each plugin loaded from here on has what it was loaded with.
+    OTHER_KNOB.store(0, Ordering::Relaxed);
+    *s = Session::default();
+    s.execute("file.open", &path).unwrap();
+    load(s);
+    let state = |s: &Session| s.project.hosted().next().map(Hosted::state_bytes);
+    assert_eq!(state(s), Some(vec![2]));
+    assert!(s.offer_recovery().is_some());
+    s.execute("file.recover", &json!({})).unwrap();
+    load(s);
+    s.execute("transport.tempo", &json!({"bpm": 99})).unwrap();
+    assert!(s.autosave().unwrap());
+    assert_eq!(state(s), Some(vec![3]), "the plugin plays what was recovered");
+    s.execute("file.save", &path).unwrap();
+    assert_eq!(state(s), Some(vec![3]));
 }

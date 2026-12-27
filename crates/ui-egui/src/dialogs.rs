@@ -237,7 +237,8 @@ pub(crate) fn offer_recovery(app: &mut LoopcraftApp) {
 pub(crate) fn autosave(app: &mut LoopcraftApp, ctx: &Context) {
     let every = app.settings.autosave_secs;
     let now = ctx.input(|i| i.time);
-    if now - app.last_autosave >= every {
+    // Not in the frame between the answer and the close: `settle_recovery` sees to the copy then.
+    if now - app.last_autosave >= every && !app.pending.leaving {
         app.last_autosave = now;
         if let Err(e) = app.session.autosave() {
             app.status = e.to_string();

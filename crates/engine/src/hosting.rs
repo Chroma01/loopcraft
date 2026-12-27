@@ -256,7 +256,8 @@ pub(crate) fn store_states(s: &mut Session) {
     let hosts = s.with_renderer(|r| r.hosts());
     let mut project = (*s.project).clone();
     if hosts.store(&mut project) > 0 {
-        s.project = Arc::new(project);
+        let before = std::mem::replace(&mut s.project, Arc::new(project));
+        s.plugin_states_changed(&before);
     }
 }
 

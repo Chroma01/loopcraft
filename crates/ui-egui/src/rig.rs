@@ -2,9 +2,9 @@
 //! control channel, and the frames its input takes to play back. What is on screen is read from
 //! the root viewport's access tree, and file dialogs are answered from a scripted file service.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::collections::BTreeMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use craft::automation::control::{ControlChannel, ControlRequest};
@@ -72,17 +72,26 @@ impl hosted::Plugin for Knobs {
     }
 }
 
-/// A plugin whose whole state is what [`KNOB`] is turned to, in an editor of its own.
-struct Kept;
+/// A plugin with one knob, in an editor of its own, whose whole state is where that is turned to.
+struct Kept {
+    path: String,
+}
 
 /// The id of the plugin that is a [`Kept`].
 pub(crate) const KEPT: &str = "kept";
-pub(crate) static KNOB: AtomicU8 = AtomicU8::new(0);
+
+/// Where the knob of each [`Kept`] is, by the plugin's path: each test has a path of its own.
+static KNOBS: Mutex<BTreeMap<String, u8>> = Mutex::new(BTreeMap::new());
+
+/// Turns the knob in the own editor of the [`Kept`] at `path`.
+pub(crate) fn turn_knob(path: &str, to: u8) {
+    KNOBS.lock().unwrap().insert(path.into(), to);
+}
 
 impl hosted::Plugin for Kept {
     fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {}
     fn save(&mut self) -> Option<Vec<u8>> {
-        Some(vec![KNOB.load(Ordering::Relaxed)])
+        KNOBS.lock().unwrap().get(&self.path).map(|knob| vec![*knob])
     }
     fn handle(&self) -> u64 {
         1
@@ -93,7 +102,7 @@ struct Stand;
 
 impl Loader for Stand {
     fn load(&self, plugin: &loopcraft_project::Hosted, _: &[u8], _: f32, _: usize) -> Result<Box<dyn hosted::Plugin>, String> {
-        if plugin.id == KEPT { Ok(Box::new(Kept)) } else { Ok(Box::new(Knobs)) }
+        if plugin.id == KEPT { Ok(Box::new(Kept { path: plugin.path.clone() })) } else { Ok(Box::new(Knobs)) }
     }
 }
 

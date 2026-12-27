@@ -466,6 +466,8 @@ pub struct Session {
     /// project in it.
     pub(crate) copy: Option<autosave::RecoveryCopy>,
     pub(crate) offered: Option<(autosave::RecoveryCopy, Project)>,
+    /// Recovery copies that are of no use, but could not be removed yet.
+    pub(crate) stale_copies: Vec<autosave::RecoveryCopy>,
     /// The installed plugins whose own editor was shown, by their uid: what it changes, no command does.
     pub(crate) shown_editors: std::collections::BTreeSet<u64>,
     /// Notes cut or copied in the piano roll.
@@ -553,6 +555,7 @@ impl Session {
             autosaved: None,
             copy: None,
             offered: None,
+            stale_copies: Vec::new(),
             shown_editors: std::collections::BTreeSet::new(),
             clipboard: Vec::new(),
             steps: None,

@@ -4513,26 +4513,31 @@ mod tests {
         rig.frames(3);
     }
 
+    /// Turns the knob in the editor of the project's plugin.
+    fn turn_knob(rig: &mut rig::Rig, to: u8) {
+        rig::turn_knob(&rig.app().session.project.hosted().next().unwrap().path, to);
+    }
+
     /// A project saved in `dir`, with an installed plugin whose own editor is shown.
     fn with_plugin_editor(dir: &std::path::Path) -> rig::Rig {
         use loopcraft_project::{Hosted, Plugin, Project};
         const UID: u64 = 7;
         std::fs::create_dir_all(dir).unwrap();
         rig::load_plugins();
-        rig::KNOB.store(1, std::sync::atomic::Ordering::Relaxed);
+        let path = dir.to_string_lossy().into_owned();
+        rig::turn_knob(&path, 1);
         let mut project = Project::default();
-        project.channels[0].plugin = Plugin::of_hosted(Hosted { id: rig::KEPT.into(), name: "Kept".into(), uid: UID, ..Hosted::default() }, true);
+        project.channels[0].plugin = Plugin::of_hosted(Hosted { id: rig::KEPT.into(), path, name: "Kept".into(), uid: UID, ..Hosted::default() }, true);
         let mut rig = rig::Rig::hosted(Session::new(project), 1.0 / 60.0, |mut app| {
             app.attach_audio_recorder(Box::new(Input(true, Default::default(), None)));
             app.attach_plugin_host(Box::new(Idles(Default::default())));
             app.with_recovery()
         });
-        for _ in 0..500 {
-            if rig.h.state_mut().session.with_renderer(|r| r.hosts().get(UID).is_some()) {
-                break;
-            }
+        let loaded = (0..3000).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+            rig.h.state_mut().session.with_renderer(|r| r.hosts().get(UID).is_some())
+        });
+        assert!(loaded, "the plugin loads");
         let id = rig.app().session.project.channels[0].id;
         rig.h.state_mut().open_plugin(PluginTarget::Channel(id));
         rig.frames(3);
@@ -4546,8 +4551,6 @@ mod tests {
     /// Don't Save, or that no one was asked about, is there at the next start.
     #[test]
     fn every_kind_of_work_is_kept_unless_it_was_saved_or_let_go() {
-        use std::sync::atomic::Ordering;
-
         use loopcraft_project::Project;
         type Change = (&'static str, fn(&mut rig::Rig), fn(&Project) -> bool);
         let changes: [Change; 4] = [
@@ -4577,7 +4580,7 @@ mod tests {
                 },
                 |project| project.patterns[0].notes.values().flatten().any(|note| note.key == 60),
             ),
-            ("a plugin's own editor", |_| rig::KNOB.store(2, Ordering::Relaxed), |project| project.hosted().any(|plugin| plugin.state_bytes() == [2])),
+            ("a plugin's own editor", |rig| turn_knob(rig, 2), |project| project.hosted().any(|plugin| plugin.state_bytes() == [2])),
         ];
         let dir = rig::sandbox("every-kind");
         let other_work = |rig: &mut rig::Rig| _ = rig.run("transport.tempo", json!({"bpm": 133}));
@@ -4664,7 +4667,6 @@ mod tests {
 
     #[test]
     fn what_goes_on_by_itself_after_the_answer_brings_no_work_back() {
-        use std::sync::atomic::Ordering;
         let dir = rig::sandbox("goes-on");
         for answer in ["confirm.save", "confirm.dontSave"] {
             for (playing, blend) in [(false, true), (true, true), (true, false)] {
@@ -4679,12 +4681,12 @@ mod tests {
                     play_on(&mut rig);
                 }
                 ask(&mut rig);
-                rig::KNOB.store(2, Ordering::Relaxed);
+                turn_knob(&mut rig, 2);
                 rig.click(answer);
                 rig.frames(2);
                 if playing {
                     // Automation turns the knob on until the window is gone.
-                    rig::KNOB.store(3, Ordering::Relaxed);
+                    turn_knob(&mut rig, 3);
                 }
                 eframe::App::on_exit(rig.h.state_mut());
                 assert!(loopcraft_engine::autosave::recovery().is_none(), "{answer}, playing: {playing}, blend: {blend}");
