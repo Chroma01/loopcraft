@@ -1047,7 +1047,8 @@ struct Part {
     name: Option<String>,
     fallback: String,
     notes: Vec<Note>,
-    drum_notes: usize,
+    /// Whether each of its notes (by its place in `notes`) is on the MIDI percussion channel.
+    percussion: Vec<bool>,
     /// Its program, bank and pedal (its controllers are in `feeds`, as `follows` says).
     setup: Setup,
     sustained: usize,
@@ -1121,7 +1122,7 @@ impl Part {
     }
 
     fn drums(&self) -> bool {
-        self.drum_notes * 2 > self.notes.len()
+        self.percussion.iter().filter(|drum| **drum).count() * 2 > self.notes.len()
     }
 
     fn name(&self) -> String {
@@ -1138,8 +1139,9 @@ impl Part {
 
     /// The notes as a drum channel of `kind` plays its percussion keys, the inverse of
     /// [`file_key`]: a Drum Machine takes each on the key of its nearest piece, Drum Pads on the
-    /// pad from the first of them up, a Drum Synth untuned. Any other kind keeps the keys.
-    fn keyed(self, kind: Option<PluginKind>, r: &mut Report) -> Vec<Note> {
+    /// pad from the first of them up, a Drum Synth untuned. Any other kind keeps the keys, and so
+    /// do the notes of other MIDI channels unless `all` maps them too.
+    fn keyed(self, kind: Option<PluginKind>, all: bool, r: &mut Report) -> Vec<Note> {
         let (map, lost): (fn(u8) -> Option<u8>, &'static str) = match kind {
             Some(PluginKind::DrumMachine) => (|key| Some(ROOT_KEY + kit_piece(key)?), "drum notes of a sound the Drum Machine has no piece for"),
             Some(PluginKind::DrumPads) => {
@@ -1149,7 +1151,12 @@ impl Part {
             _ => return self.notes,
         };
         let before = self.notes.len();
-        let notes: Vec<Note> = self.notes.into_iter().filter_map(|n| Some(Note { key: map(n.key)?, ..n })).collect();
+        let notes: Vec<Note> = self
+            .notes
+            .into_iter()
+            .zip(self.percussion)
+            .filter_map(|(n, drum)| Some(Note { key: if drum || all { map(n.key)? } else { n.key }, ..n }))
+            .collect();
         r.lost(lost, before - notes.len());
         notes
     }
@@ -1257,6 +1264,7 @@ fn parts(
                     *ring = (held > end).then_some(part.notes.len());
                 }
                 part.sustained += usize::from(held > end);
+                part.percussion.push(drums);
                 part.notes.push(Note {
                     start,
                     len: held.saturating_sub(start).max(1),
@@ -1267,7 +1275,6 @@ fn parts(
             }
             r.lost("notes past the most one import brings in", notes.len().saturating_sub(room));
             room = room.saturating_sub(notes.len());
-            part.drum_notes += if drums { notes.len() } else { 0 };
             // (Only the notes brought in count towards which channel's controllers the part follows.)
             *part.sources.entry((sequence, ch)).or_default() += notes.len().min(taken);
             if notes.len().min(taken) > 0 {
@@ -1346,7 +1353,9 @@ fn parts(
         if grid > 1 {
             part.notes.iter_mut().for_each(|n| n.start = ((n.start.saturating_add(grid / 2)) / grid).saturating_mul(grid).min(MAX_TICK));
         }
-        part.notes.sort_by_key(|n| (n.start, n.key));
+        let mut notes: Vec<(Note, bool)> = std::mem::take(&mut part.notes).into_iter().zip(std::mem::take(&mut part.percussion)).collect();
+        notes.sort_by_key(|(n, _)| (n.start, n.key));
+        (part.notes, part.percussion) = notes.into_iter().unzip();
     }
     (parts, feeds)
 }
@@ -1567,7 +1576,7 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
         }
         made.channels.push(index);
         made.sustained += part.sustained;
-        notes.push((id, part.keyed((kind == PluginKind::DrumMachine).then_some(kind), r)));
+        notes.push((id, part.keyed((kind == PluginKind::DrumMachine).then_some(kind), true, r)));
     }
     made.notes = notes.iter().map(|(_, notes)| notes.len()).sum();
     let end = notes.iter().flat_map(|(_, notes)| notes).map(|n| n.start.saturating_add(n.len)).max().unwrap_or(0).min(MAX_TICK);
@@ -1726,8 +1735,10 @@ fn into_pattern(s: &mut Session, parts: Vec<Part>, feeds: &Feeds, o: &ImportOpti
     r.lost("pitch bend a pattern has no place for", bent.iter().filter_map(|source| Some(feeds.get(source)?.moves)).sum());
     let mut notes = Vec::new();
     for part in parts {
-        let drums = (is_drums(kind) && part.drums()).then_some(kind);
-        notes.extend(part.keyed(drums, &mut r).into_iter().map(|n| Note { start: n.start.saturating_add(o.tick).min(MAX_TICK), ..n }));
+        // (Only the notes of the percussion channel: a part can merge it with melodic ones.)
+        notes.extend(
+            part.keyed(is_drums(kind).then_some(kind), false, &mut r).into_iter().map(|n| Note { start: n.start.saturating_add(o.tick).min(MAX_TICK), ..n }),
+        );
     }
     let into = s.edit().patterns.get_mut(pattern).ok_or_else(|| missing("pattern", pattern))?.notes.entry(id).or_default();
     let first = into.len();

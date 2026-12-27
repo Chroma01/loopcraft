@@ -1307,6 +1307,29 @@ fn a_general_midi_drum_part_lands_on_the_pads_and_what_has_no_pad_is_counted() {
 }
 
 #[test]
+fn a_part_of_drums_and_melody_maps_only_the_percussion_channel_into_a_drum_channel() {
+    let dir = folder("mixed-drums");
+    // One track: kicks on the percussion channel, a melodic note on the first channel.
+    for kicks in [1, 2] {
+        let mut notes: Vec<midi::Note> = (0..kicks).map(|i| note(i * 480, 120, 36, 110, DRUMS)).collect();
+        notes.push(note(960, 120, 64, 100, 0));
+        let path = saved(&dir, &format!("mixed{kicks}.mid"), &Smf { ppq: 480, tracks: vec![Track { notes, ..Track::default() }], ..Smf::default() });
+        // The kick plays the first pad and the Drum Synth untuned, both on C5; the melody keeps its key.
+        for kind in ["drum-pads", "drum-synth"] {
+            let mut s = Session::default();
+            run(&mut s, "channel.add", json!({"kind": kind}));
+            let ch = s.channel;
+            run(&mut s, "file.importMidi", json!({"path": path, "mode": "intoPattern", "channel": ch}));
+            let keys: Vec<u8> = notes_of(&s, 0, ch).into_iter().map(|(_, _, key, _)| key).collect();
+            let mut want = vec![ROOT_KEY; kicks as usize];
+            want.push(64);
+            assert_eq!(keys, want, "{kind} with {kicks} kicks");
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn only_the_parts_chosen_come_into_a_project() {
     let dir = folder("parts");
     // Three named tracks; the middle one moves its volume after its first note (a curve).
