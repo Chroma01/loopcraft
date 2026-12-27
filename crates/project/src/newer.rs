@@ -38,6 +38,8 @@ impl Project {
 struct LeftOut {
     /// The channels left out, in order.
     channels: Vec<usize>,
+    /// The channels with a Sampler in the place of an instrument this version does not know, in order.
+    stood_in: Vec<usize>,
     /// The effect slots left out, as (mixer track, slot), in order.
     slots: Vec<(usize, usize)>,
     /// The automation clips left out, in order.
@@ -111,9 +113,11 @@ fn stand_in(channel: &mut Value) -> Option<String> {
 impl LeftOut {
     fn take(doc: &mut Value) -> Self {
         let mut damaged = false;
-        let mut notes = Vec::new();
+        let (mut notes, mut stood_in) = (Vec::new(), Vec::new());
         if let Some(Value::Array(channels)) = doc.get_mut("channels") {
-            notes.extend(channels.iter_mut().filter_map(stand_in));
+            for (row, channel) in channels.iter_mut().enumerate() {
+                notes.extend(stand_in(channel).inspect(|_| stood_in.push(row)));
+            }
         }
         let channels = keep::<Channel>(doc, "channels", as_is, &mut damaged);
         let mut slots = Vec::new();
@@ -133,7 +137,7 @@ impl LeftOut {
                 keep::<Marker>(arrangement, "markers", as_is, &mut damaged);
             }
         }
-        LeftOut { channels, slots, automation, damaged, notes }
+        LeftOut { channels, stood_in, slots, automation, damaged, notes }
     }
 
     /// Renumbers what names an effect slot or an automation clip by its place, so it names the same
@@ -167,6 +171,23 @@ impl LeftOut {
                 };
             }
         }
+        // A parameter of an instrument this version does not know is none of the Sampler in its
+        // place: what drove one drives nothing, which `sanitise` then clears. The channel's own
+        // volume, pan, pitch and settings stay driven. A target goes to the first channel of its id.
+        let rows: Vec<usize> = self.stood_in.iter().map(|row| row - self.channels.partition_point(|gone| gone < row)).collect();
+        let stood_in = |id: u32| project.channels.iter().position(|c| c.id == id).is_some_and(|row| rows.contains(&row));
+        let unplug = |target: &mut Target| {
+            if let Target::ChannelParam { channel, param } = target
+                && stood_in(*channel)
+            {
+                *param = usize::MAX;
+            }
+        };
+        let mut targets: Vec<&mut Target> = project.automation.iter_mut().map(|clip| &mut clip.target).collect();
+        targets.extend(project.controllers.iter_mut().map(|link| &mut link.target));
+        targets.extend(project.mixer.iter_mut().flat_map(|insert| &mut insert.effects).filter_map(|slot| slot.link.as_mut()));
+        targets.extend(project.surface.iter_mut().filter_map(|control| control.target.as_mut()));
+        targets.into_iter().for_each(unplug);
         // Channels go by their rows: the ids in the file can be missing or the same.
         if !self.channels.is_empty() {
             let rows = 0..project.channels.len() + self.channels.len();
@@ -255,6 +276,35 @@ mod tests {
         assert!(opened.channels[0].muted && opened.mixer[1].effects.is_empty());
         assert_eq!(opened.patterns[0].notes, p.patterns[0].notes, "the notes on the channel stay");
         assert_eq!(opened.read_in_part, None, "said once");
+    }
+
+    /// What drove a parameter of the unknown instrument drives none of the Sampler in its place;
+    /// what drives the channel's volume, and the parameters of the other channels, stay.
+    #[test]
+    fn what_drove_an_unknown_instrument_does_not_drive_the_sampler() {
+        let mut p = Project::default();
+        let (id, other) = (p.channels[0].id, p.channels[1].id);
+        let param = Target::ChannelParam { channel: id, param: 0 };
+        p.automation = vec![
+            curve("param", param.clone()),
+            curve("volume", Target::ChannelVolume { channel: id }),
+            curve("other", Target::ChannelParam { channel: other, param: 0 }),
+        ];
+        p.controllers = vec![crate::ControllerLink { channel: 0, cc: 1, target: param.clone(), mapping: crate::Mapping::default() }];
+        p.surface = vec![crate::SurfaceControl { name: "Knob".into(), target: Some(param), ..Default::default() }];
+        for version in [VERSION, VERSION + 1] {
+            let mut doc = serde_json::to_value(&p).unwrap();
+            doc["version"] = json!(version);
+            doc["channels"][0]["plugin"]["kind"] = json!("future-synth");
+            let mut opened = Project::from_json(&serde_json::to_vec(&doc).unwrap()).unwrap_or_else(|e| panic!("refused: {e}"));
+            opened.sanitise();
+            assert_eq!(opened.channels[0].plugin.kind, PluginKind::Sampler);
+            let curves: Vec<_> = opened.automation.iter().map(|c| (c.name.as_str(), c.target.clone())).collect();
+            let kept = [("volume", Target::ChannelVolume { channel: id }), ("other", Target::ChannelParam { channel: other, param: 0 })];
+            assert_eq!(curves, kept, "version {version}");
+            assert!(opened.controllers.is_empty(), "version {version}: {:?}", opened.controllers);
+            assert_eq!((opened.surface.len(), &opened.surface[0].target), (1, &None), "version {version}");
+        }
     }
 
     /// Places are counted within their own mixer track, past every one left out before them.
