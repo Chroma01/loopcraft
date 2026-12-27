@@ -634,10 +634,11 @@ fn strum(s: &mut Session, p: &Value) -> Result<Value> {
         }
         for (step, i) in (0i64..).zip(group) {
             let Some(n) = notes.get_mut(i) else { continue };
-            // Later tones start later but end where they did, so none can pass its own end.
-            let shift = (step * amount.abs()).clamp(0, (i64::from(n.len) - 1).max(0)) as u32;
-            n.start = n.start.saturating_add(shift).min(loopcraft_project::MAX_TICK);
-            n.len = n.len.saturating_sub(shift).max(1);
+            // Keep the end fixed even when the last legal start comes before it.
+            let room = (MAX_TICK - i64::from(n.start)).min(i64::from(n.len) - 1).max(0);
+            let shift = (step * amount.abs()).min(room) as u32;
+            n.start += shift;
+            n.len -= shift;
             changed += usize::from(shift > 0);
         }
     }
@@ -1766,6 +1767,14 @@ mod tests {
         let mut s = session(&[(0, 96, 67), (0, 96, 60)]);
         run(&mut s, "note.strum", json!({"amount": -10}));
         assert_eq!(notes(&s), [(0, 96, 67), (10, 86, 60)]);
+    }
+
+    #[test]
+    fn strum_shortens_a_note_only_by_the_ticks_it_can_move() {
+        let last = loopcraft_project::MAX_TICK;
+        let mut s = session(&[(last - 2, 96, 60), (last - 2, 96, 64), (last, 96, 67), (last, 96, 71)]);
+        assert_eq!(run(&mut s, "note.strum", json!({"amount": 6}))["changed"], 1);
+        assert_eq!(notes(&s), [(last - 2, 96, 60), (last, 94, 64), (last, 96, 67), (last, 96, 71)]);
     }
 
     #[test]
