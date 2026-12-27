@@ -364,8 +364,14 @@ fn list_made(dir: &Path, made: &[Made]) -> std::result::Result<(), String> {
 /// goes without. Saves and autosaves wait for it, so not for long: another LoopCraft may have been
 /// stopped while it held the lock.
 fn take_turn(dir: &Path) -> std::io::Result<std::fs::File> {
-    let file = std::fs::File::options().create(true).truncate(false).write(true).open(dir.join(TURN))?;
-    for _ in 0..25 {
+    lock_in(dir, TURN, 25, "another LoopCraft is changing the list of backups")
+}
+
+/// The lock on the file `name` in `dir`, waited for `tries` times 20 ms; a file system without locks
+/// goes without.
+fn lock_in(dir: &Path, name: &str, tries: u32, busy: &str) -> std::io::Result<std::fs::File> {
+    let file = std::fs::File::options().create(true).truncate(false).write(true).open(dir.join(name))?;
+    for _ in 0..tries {
         match file.try_lock() {
             Ok(()) => return Ok(file),
             Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => return Ok(file),
@@ -373,21 +379,35 @@ fn take_turn(dir: &Path) -> std::io::Result<std::fs::File> {
             Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(20)),
         }
     }
-    Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "another LoopCraft is changing the list of backups"))
+    Err(std::io::Error::new(std::io::ErrorKind::TimedOut, busy.to_string()))
+}
+
+/// The file whose lock says who may save a project that is backed up: from the copy of the version a
+/// save replaces until the new one is written, so that two saves at once each keep the version they
+/// replace, not both the one before.
+const SAVING: &str = "loopcraft-saves.lock";
+
+/// The turn to save a project over the file there (`None` when no backups are kept), or why there is
+/// none; waited for a few seconds.
+fn take_save_turn() -> std::io::Result<Option<std::fs::File>> {
+    let Some(dir) = backup_folder().filter(|_| prefs::with(|p| p.workspace.backups_keep) > 0) else { return Ok(None) };
+    std::fs::create_dir_all(&dir)?;
+    lock_in(&dir, SAVING, 150, "another LoopCraft is saving").map(Some)
 }
 
 /// Backups whose save is over though the list could not be changed to say so: the next change to the
-/// list does.
-static OVER: Mutex<Vec<Made>> = Mutex::new(Vec::new());
+/// list does. Those of failed saves (`true`) are taken back then, the others kept.
+static OVER: Mutex<Vec<(Made, bool)>> = Mutex::new(Vec::new());
 
-fn over() -> std::sync::MutexGuard<'static, Vec<Made>> {
+fn over() -> std::sync::MutexGuard<'static, Vec<(Made, bool)>> {
     OVER.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// `changed`, noting that the save `kept` was made for is over if the list could not say so.
-fn settle<T>(kept: &Made, changed: std::result::Result<T, String>) -> std::result::Result<T, String> {
+/// `changed`, noting that the save `kept` was made for is over (`failed` or not) if the list could not
+/// say so.
+fn settle<T>(kept: &Made, failed: bool, changed: std::result::Result<T, String>) -> std::result::Result<T, String> {
     if changed.is_err() {
-        over().push(kept.clone());
+        over().push((kept.clone(), failed));
     }
     changed
 }
@@ -400,23 +420,34 @@ fn change_made<T>(dir: &Path, anew: bool, change: impl FnOnce(&mut Vec<Made>) ->
     let _turn = take_turn(dir).map_err(|e| format!("{}: {e}", dir.join(TURN).display()))?;
     let mut made = made_in(dir).or_else(|e| if anew { Ok(Vec::new()) } else { Err(e) })?;
     let settled = over().clone();
-    made.iter_mut().filter(|m| settled.iter().any(|s| s.is(m))).for_each(|m| m.pending = false);
+    let failed = |m: &Made| settled.iter().any(|(s, failed)| *failed && s.is(m));
+    made.retain(|m| !failed(m) || std::fs::remove_file(dir.join(&m.name)).is_err());
+    made.iter_mut().filter(|m| settled.iter().any(|(s, _)| s.is(m))).for_each(|m| m.pending = false);
     let done = change(&mut made)?;
     list_made(dir, &made)?;
     over().retain(|m| !settled.contains(m));
     Ok(done)
 }
 
-/// Whether a write to `file` would replace [`MADE`] or [`TURN`] in the backup folder, there already
+/// Whether a write to `file` would replace [`MADE`], [`TURN`] or [`SAVING`] in the backup folder, there already
 /// or not, also through a symbolic link (a save keeps the link and replaces what it names).
 fn is_list(file: &Path) -> bool {
     let Some(dir) = backup_folder().and_then(|dir| std::fs::canonicalize(dir).ok()) else { return false };
     let kept = |file: &Path| {
-        let named = file.file_name().is_some_and(|name| name.eq_ignore_ascii_case(MADE) || name.eq_ignore_ascii_case(TURN));
+        let named = file.file_name().is_some_and(|name| [MADE, TURN, SAVING].iter().any(|kept| name.eq_ignore_ascii_case(kept)));
         let folder = file.parent().map(|dir| if dir.as_os_str().is_empty() { Path::new(".") } else { dir });
         named && folder.and_then(|folder| std::fs::canonicalize(folder).ok()).is_some_and(|folder| folder == dir)
     };
-    kept(file) || std::fs::canonicalize(file).is_ok_and(|real| kept(&real))
+    // A link to a file not there yet is followed by hand: the write would create what it names.
+    let mut at = file.to_path_buf();
+    for _ in 0..40 {
+        if kept(&at) {
+            return true;
+        }
+        let Ok(to) = std::fs::read_link(&at) else { break };
+        at = at.parent().map_or_else(|| to.clone(), |dir| dir.join(&to));
+    }
+    std::fs::canonicalize(file).is_ok_and(|real| kept(&real))
 }
 
 /// Puts a version of the project file at `path` in the backup folder, and returns its entry (`None`
@@ -487,7 +518,7 @@ fn drop_old_backups(kept: &Made) -> std::result::Result<bool, String> {
         made.iter_mut().filter(|m| m.is(kept)).for_each(|m| m.pending = false);
         Ok(there)
     });
-    settle(kept, changed)
+    settle(kept, false, changed)
 }
 
 /// Removes `kept`, a backup just made, if it is still the file it was then.
@@ -499,7 +530,7 @@ fn take_back(kept: &Made) -> std::result::Result<(), String> {
         made.iter_mut().filter(|m| m.is(kept)).for_each(|m| m.pending = false);
         Ok(())
     });
-    settle(kept, changed)
+    settle(kept, true, changed)
 }
 
 /// Gives the written `part` its backup name: `<project> <stamp>`, numbered after every version of
@@ -581,9 +612,14 @@ fn write_project_with(fs: &Replacing, path: &str, json: &[u8]) -> std::io::Resul
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "LoopCraft keeps its list of backups with this file"));
     }
     // A first save replaces nothing. The file is copied as it stands, never read whole.
-    let kept = if file.is_file() { make_backup(path, Some(written(file)), |part| std::fs::copy(file, part).map(drop)) } else { Ok(None) };
+    let replacing = file.is_file();
+    // Held until the new file is written.
+    let turn = if replacing { take_save_turn() } else { Ok(None) };
+    let kept = if replacing { make_backup(path, Some(written(file)), |part| std::fs::copy(file, part).map(drop)) } else { Ok(None) };
     // Atomic: a failed save never truncates the previous file.
-    if let Err(e) = craft_atomic::atomic_write_custom(fs, RenameRetry::platform(), file, json) {
+    let wrote = craft_atomic::atomic_write_custom(fs, RenameRetry::platform(), file, json);
+    let unturned = turn.map(drop).err();
+    if let Err(e) = wrote {
         if let Ok(Some(kept)) = &kept {
             // The version just kept was not replaced, unless the error came after the new one took
             // its place (its folder could not be flushed).
@@ -593,7 +629,11 @@ fn write_project_with(fs: &Replacing, path: &str, json: &[u8]) -> std::io::Resul
     }
     Ok(match kept {
         Ok(Some(kept)) => match drop_old_backups(&kept) {
-            Ok(true) => json!({"backup": kept.name}),
+            Ok(true) => match unturned {
+                None => json!({"backup": kept.name}),
+                // Another save may have replaced the file between the copy and this write.
+                Some(e) => json!({"backup": kept.name, "warning": format!("the backup may be of a version older than the one replaced: {e}")}),
+            },
             Ok(false) => json!({"backup": null, "warning": "no backup: it was removed while the project was saved"}),
             Err(e) if !backup_folder().is_some_and(|dir| dir.join(&kept.name).is_file()) => json!({"backup": null, "warning": format!("no backup: {e}")}),
             Err(e) => json!({"backup": kept.name, "warning": format!("older backups were not removed: {e}")}),
@@ -1247,6 +1287,29 @@ pub(crate) mod tests {
             assert!(over().is_empty());
             std::fs::remove_file(folder.join(&next.name)).unwrap();
         }
+        // And one that failed is taken back then, not kept in another version's place.
+        run(s, "options.set", json!({"backups_keep": 2}));
+        let texts = || {
+            let mut texts: Vec<String> = mine().iter().map(|name| std::fs::read_to_string(folder.join(name)).unwrap()).collect();
+            texts.sort();
+            texts
+        };
+        for text in ["one", "two"] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(drop_old_backups(&save()), Ok(true));
+        }
+        std::fs::write(&file, "three").unwrap();
+        let untold = save();
+        let held = std::fs::File::options().write(true).open(folder.join(TURN)).unwrap();
+        held.lock().unwrap();
+        assert!(take_back(&untold).is_err());
+        drop(held);
+        assert_eq!(drop_old_backups(&save()), Ok(true));
+        assert_eq!(texts(), ["three", "two"], "the failed save's copy took the place of an older version");
+        for name in mine() {
+            std::fs::remove_file(folder.join(name)).unwrap();
+        }
+        run(s, "options.set", json!({"backups_keep": 1}));
 
         // A write that fails before it replaces the project takes back its own backup only, though
         // another LoopCraft saved the project and kept a version meanwhile.
@@ -1268,6 +1331,34 @@ pub(crate) mod tests {
         }
         assert_eq!((std::fs::read_to_string(&file).unwrap().as_str(), texts()), ("mine!!", vec!["theirs".to_string()]));
         std::fs::remove_file(folder.join(&mine()[0])).unwrap();
+
+        // Two saves at once each keep the version they replace: the second waits for the first to
+        // write its own before it copies it.
+        run(s, "options.set", json!({"backups_keep": 3}));
+        std::fs::write(&file, "zero").unwrap();
+        let (renaming, renamed) = std::sync::mpsc::channel();
+        let state = crate::scope::current();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                crate::scope::share(state);
+                let slow = |from: &Path, to: &Path| {
+                    let _ = renaming.send(());
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    RealFs.rename(from, to)
+                };
+                let fs = Replacing { replaced: Cell::new(false), rename: &slow, sync_dir: &|dir| RealFs.sync_dir(dir) };
+                write_project_with(&fs, path, b"first").unwrap();
+            });
+            renamed.recv().unwrap();
+            write_project(path, b"second").unwrap();
+        });
+        let mut both = texts();
+        both.sort();
+        assert_eq!((std::fs::read_to_string(&file).unwrap().as_str(), both), ("second", vec!["first".to_string(), "zero".to_string()]));
+        for name in mine() {
+            std::fs::remove_file(folder.join(name)).unwrap();
+        }
+        run(s, "options.set", json!({"backups_keep": 1}));
         let since = save();
 
         // A list that cannot be read is left as it is, and nothing is dropped by it.
@@ -1299,6 +1390,19 @@ pub(crate) mod tests {
         for spelled in [list.clone(), folder.join("sub").join("..").join(MADE)] {
             assert!(matches!(s.execute("file.save", &json!({"path": spelled.to_str().unwrap()})), Err(Error::Io(_))), "{}", spelled.display());
             assert!(!list.exists());
+        }
+        // Nor through a link to where it will be, directly or by way of another link.
+        #[cfg(unix)]
+        {
+            let (link, chained) = (data_folder().unwrap().join("dangling-link.loopproj"), data_folder().unwrap().join("chained-link.loopproj"));
+            std::os::unix::fs::symlink(&list, &link).unwrap();
+            std::os::unix::fs::symlink("dangling-link.loopproj", &chained).unwrap();
+            for via in [&link, &chained] {
+                assert!(matches!(s.execute("file.save", &json!({"path": via.to_str().unwrap()})), Err(Error::Io(_))), "{}", via.display());
+                assert!(!list.exists());
+            }
+            std::fs::remove_file(link).unwrap();
+            std::fs::remove_file(chained).unwrap();
         }
         std::fs::remove_dir(folder.join("sub")).unwrap();
         std::fs::remove_file(&file).unwrap();
