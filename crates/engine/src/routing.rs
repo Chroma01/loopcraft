@@ -577,6 +577,16 @@ fn remove_insert(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"inserts": order.len()}))
 }
 
+/// The mixer tracks fed by something other than a channel or a send: the Playlist tracks of every
+/// arrangement, the metronome and the live input while it is monitored.
+pub(crate) fn fed_from_outside(s: &Session) -> Vec<usize> {
+    let (project, prefs) = (&s.project, s.prefs());
+    let tracks = project.tracks.iter().chain(project.arrangements.iter().flat_map(|a| &a.tracks)).filter_map(|track| track.insert);
+    let metronome = usize::try_from(prefs.metronome_track).ok();
+    let monitor = s.monitor_input.then_some(prefs.monitor_track as usize);
+    tracks.chain(metronome).chain(monitor).collect()
+}
+
 /// Deletes, as one step, every mixer track nothing plays into or names: no channel, Playlist track,
 /// metronome, automation clip or controller link, and no send (sidechain too) from a track that
 /// stays. A track with effects stays unless `with_effects`; the master always stays.
@@ -584,15 +594,11 @@ fn trim_unused(s: &mut Session, p: &Value) -> Result<Value> {
     let with_effects = flag(p, "with_effects")?.unwrap_or(false);
     let project = &s.project;
     let mut kept: Vec<bool> = project.mixer.iter().enumerate().map(|(i, ins)| i == 0 || (!with_effects && !ins.effects.is_empty())).collect();
-    let tracks = project.tracks.iter().chain(project.arrangements.iter().flat_map(|a| &a.tracks)).filter_map(|track| track.insert);
-    let prefs = s.prefs();
-    let metronome = usize::try_from(prefs.metronome_track).ok();
-    let monitor = s.monitor_input.then_some(prefs.monitor_track as usize);
     let slots = project.mixer.iter().flat_map(|ins| &ins.effects).filter_map(|slot| slot.link.as_ref());
     let surface = project.surface.iter().filter_map(|control| control.target.as_ref());
     let targets = project.automation.iter().map(|a| &a.target).chain(project.controllers.iter().map(|link| &link.target)).chain(slots).chain(surface);
     let named = targets.filter_map(|t| target_insert(&mut t.clone()).copied());
-    for i in project.channels.iter().map(|ch| ch.insert).chain(tracks).chain(metronome).chain(monitor).chain(named) {
+    for i in project.channels.iter().map(|ch| ch.insert).chain(fed_from_outside(s)).chain(named) {
         if let Some(k) = kept.get_mut(i) {
             *k = true;
         }
