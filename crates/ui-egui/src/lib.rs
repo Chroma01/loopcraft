@@ -991,7 +991,13 @@ impl LoopcraftApp {
             match committed {
                 Ok(_) => Ok(file.trouble().map(str::to_string)),
                 // Kept it could not be for want of disk: what was recorded stays where it is.
-                Err(loopcraft_engine::Error::Io(e)) if file.frames() > 0 => Err(format!("{e}. The take is kept as it was recorded, in {}", file.keep())),
+                Err(loopcraft_engine::Error::Io(e)) if file.frames() > 0 => {
+                    // (What a full disk cut the take short to is told too.)
+                    let trouble = file.trouble().map_or_else(String::new, |trouble| format!("{trouble}. "));
+                    let kept =
+                        if file.spoilt() { "What is left of the take, not as it was recorded, is in" } else { "The take is kept as it was recorded, in" };
+                    Err(format!("{trouble}{e}. {kept} {}", file.keep()))
+                }
                 // Nor is what a full disk left of it let go when the playlist cannot take it (too
                 // short for the latency, or over before the punch region): it may be all there is.
                 Err(e) if file.cut_short() && file.frames() > 0 => {
