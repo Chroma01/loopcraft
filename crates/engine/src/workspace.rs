@@ -339,7 +339,7 @@ fn written(path: &Path) -> u64 {
 /// Keeps what autosave wrote of the project file at `path` in the backup folder, and drops that
 /// file's oldest backups beyond the number kept. `write` puts the version in the file it is given.
 pub(crate) fn keep_backup(path: &str, write: impl FnOnce(&Path) -> std::io::Result<()>) -> std::result::Result<(), String> {
-    make_backup(path, None, write)?.map_or(Ok(()), |kept| drop_old_backups(&kept).map(drop))
+    make_backup(path, None, write)?.map_or(Ok(()), |(kept, _)| drop_old_backups(&kept).map(drop))
 }
 
 /// The backups in `dir` that LoopCraft made. What is gone, or no longer as it was made, is not
@@ -358,9 +358,10 @@ fn made_in(dir: &Path) -> std::result::Result<Vec<Made>, String> {
 fn list_made(dir: &Path, made: &[Made]) -> std::result::Result<(), String> {
     let json = serde_json::to_vec(made).map_err(|e| e.to_string())?;
     let written = craft_atomic::atomic_write(&dir.join(MADE), &json);
-    // Tests fail the flush of the folder, after the list took its place.
+    // Tests fail the flush of the folder once, after the list took its place, and may then have it
+    // unreadable.
     #[cfg(test)]
-    let written = written.and_then(|()| if tests::unflushed().iter().any(|d| d == dir) { Err(std::io::Error::other("not flushed")) } else { Ok(()) });
+    let written = written.and_then(|()| tests::unflush(dir, &dir.join(MADE)));
     written.map_err(|e| format!("{}: {e}", dir.display()))
 }
 
@@ -386,24 +387,29 @@ fn lock_in(dir: &Path, name: &str, tries: u32, busy: &str) -> std::io::Result<st
     Err(std::io::Error::new(std::io::ErrorKind::TimedOut, busy.to_string()))
 }
 
-/// The file whose lock says who may save a project that is backed up: from the look for the file a
-/// save replaces until its backups are settled, so that two saves at once each keep the version they
-/// replace, not both the one before, and the backups go in the order the files were written.
-const SAVING: &str = "loopcraft-saves.lock";
+/// How the files whose locks say who may save a project file begin ([`SAVING`] `<key>` [`LOCK`]): one
+/// per project file, held from the look for the file a save replaces until its backups are settled,
+/// so that two saves at once each keep the version they replace, not both the one before, and the
+/// backups go in the order the files were written.
+const SAVING: &str = "loopcraft-saving-";
+const LOCK: &str = ".lock";
 
-/// Where [`SAVING`] is: the data folder, which every LoopCraft of the user shares whatever backup
-/// folder each was set to.
-fn saving_folder() -> Option<PathBuf> {
-    data_folder().or_else(backup_folder)
+/// The lock file of saves to `file`, in the temporary folder: every LoopCraft of the user shares it,
+/// whatever data or backup folder each was set to. Keyed by the path as the file system names it,
+/// case folded (FNV-1a, the same in every build).
+fn saving_lock(file: &Path) -> PathBuf {
+    let key = real(file).to_string_lossy().to_lowercase();
+    let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    std::env::temp_dir().join(format!("{SAVING}{hash:016x}{LOCK}"))
 }
 
-/// The turn to save a project over the file there (`None` when no backups are kept), or why there is
-/// none; waited for a few seconds. When another LoopCraft holds it all that time, the error is
+/// The turn to save a project over `file`, backups kept or not, or why there is none; waited for a few
+/// seconds. When another LoopCraft holds it all that time, the error is
 /// [`std::io::ErrorKind::TimedOut`].
-fn take_save_turn() -> std::io::Result<Option<std::fs::File>> {
-    let Some(dir) = saving_folder().filter(|_| prefs::with(|p| p.workspace.backups_keep) > 0) else { return Ok(None) };
-    std::fs::create_dir_all(&dir)?;
-    lock_in(&dir, SAVING, 150, "another LoopCraft is saving").map(Some)
+fn take_save_turn(file: &Path) -> std::io::Result<std::fs::File> {
+    let lock = saving_lock(file);
+    let (Some(dir), Some(name)) = (lock.parent(), lock.file_name()) else { return Err(std::io::Error::other("no temporary folder")) };
+    lock_in(dir, &name.to_string_lossy(), 150, "another LoopCraft is saving this project")
 }
 
 /// Backups whose save is over though the list could not be changed to say so: the next change to the
@@ -469,15 +475,15 @@ fn real(path: &Path) -> PathBuf {
     path
 }
 
-/// Whether a write to `file` would replace [`MADE`], [`TURN`] or [`SAVING`] in the backup folder or
-/// the folder of [`SAVING`], there already or not (nor their folder), also through a symbolic link (a
-/// save keeps the link and replaces what it names).
+/// Whether a write to `file` would replace a [`MADE`], [`TURN`] or save lock ([`saving_lock`]), there
+/// already or not: in any folder, as any LoopCraft may keep its backups there, now or later. Also
+/// through a symbolic link (a save keeps the link and replaces what it names).
 fn is_list(file: &Path) -> bool {
-    let dirs: Vec<PathBuf> = [backup_folder(), saving_folder()].into_iter().flatten().map(|dir| real(&dir)).collect();
     let kept = |file: &Path| {
-        let named = file.file_name().is_some_and(|name| [MADE, TURN, SAVING].iter().any(|kept| name.eq_ignore_ascii_case(kept)));
-        let folder = file.parent().map(|dir| if dir.as_os_str().is_empty() { Path::new(".") } else { dir });
-        named && folder.is_some_and(|folder| dirs.contains(&real(folder)))
+        file.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy().to_lowercase();
+            name == MADE || name == TURN || (name.starts_with(SAVING) && name.ends_with(LOCK))
+        })
     };
     // A link to a file not there yet is followed by hand: the write would create what it names.
     let mut at = file.to_path_buf();
@@ -492,9 +498,14 @@ fn is_list(file: &Path) -> bool {
 }
 
 /// Puts a version of the project file at `path` in the backup folder, and returns its entry (`None`
-/// when none are kept); no other backup goes. `write` puts the version in the file it is given;
-/// `saved` is when the version was written (seconds since 1970), or `None` for the time of this write.
-fn make_backup(path: &str, saved: Option<u64>, write: impl FnOnce(&Path) -> std::io::Result<()>) -> std::result::Result<Option<Made>, String> {
+/// when none are kept) with a warning when the list may not name it; no other backup goes. `write`
+/// puts the version in the file it is given; `saved` is when the version was written (seconds since
+/// 1970), or `None` for the time of this write.
+fn make_backup(
+    path: &str,
+    saved: Option<u64>,
+    write: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::result::Result<Option<(Made, Option<String>)>, String> {
     let keep = prefs::with(|p| p.workspace.backups_keep) as usize;
     if keep == 0 {
         return Ok(None);
@@ -528,17 +539,23 @@ fn make_backup(path: &str, saved: Option<u64>, write: impl FnOnce(&Path) -> std:
     let as_made = || print(&dir.join(&name)) == Some(print_made);
     let kept = Made { project: identity(path), name: name.clone(), print: print_made, pending: true };
 
+    // Set once the list is to be written: an error after that came from writing it.
+    let writing = Cell::new(false);
     let listed = change_made(&dir, true, |made| {
         if !as_made() {
             return Err(format!("{name} was removed or saved over"));
         }
         made.push(kept.clone());
-        Ok(Some(kept.clone()))
+        writing.set(true);
+        Ok(())
     });
     match listed {
+        Ok(()) => Ok(Some((kept, None))),
         // The list may have taken its place all the same, its folder not flushed: then it names the
-        // backup, which stays.
-        Err(_) if as_made() && made_in(&dir).is_ok_and(|made| made.iter().any(|m| m.is(&kept))) => Ok(Some(kept)),
+        // backup, which stays. So does one when the list cannot be read back to tell.
+        Err(e) if writing.get() && as_made() && made_in(&dir).map_or(true, |made| made.iter().any(|m| m.is(&kept))) => {
+            Ok(Some((kept, Some(format!("the list of backups may not be saved: {e}")))))
+        }
         Err(e) => {
             if as_made() {
                 // Unlisted, nothing would ever remove it.
@@ -546,7 +563,6 @@ fn make_backup(path: &str, saved: Option<u64>, write: impl FnOnce(&Path) -> std:
             }
             Err(e)
         }
-        listed => listed,
     }
 }
 
@@ -558,6 +574,9 @@ fn drop_old_backups(kept: &Made) -> std::result::Result<bool, String> {
     let keep = prefs::with(|p| p.workspace.backups_keep) as usize;
     let dir = backup_folder().ok_or("no user data folder to keep backups in")?;
     let changed = change_made(&dir, false, |made| {
+        // Tests pause here, the list read.
+        #[cfg(test)]
+        tests::rotating(&dir);
         let there = made.iter().any(|m| m.is(kept));
         let mut ours: Vec<Backup> = made.iter().filter(|m| m.project == kept.project && !m.pending && !m.is(kept)).filter_map(|m| parse(&m.name)).collect();
         ours.sort_by(newest_first);
@@ -671,15 +690,29 @@ fn write_project_with(fs: &Replacing, path: &str, json: &[u8]) -> std::io::Resul
     // same place, also a first one, comes before or after this one, never in between. While another
     // LoopCraft is saving, this save waits, and is refused when it waits too long: written meanwhile,
     // it could replace that one's version with none kept, or drop that one's backup.
-    let turn = take_save_turn();
+    let turn = take_save_turn(file);
     if let Some(e) = turn.as_ref().err().filter(|e| e.kind() == std::io::ErrorKind::TimedOut) {
         return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{e}; the project was not saved, try again")));
     }
     // A first save replaces nothing. The file is copied as it stands, never read whole.
     let replacing = file.is_file();
-    let kept = if replacing { make_backup(path, Some(written(file)), |part| std::fs::copy(file, part).map(drop)) } else { Ok(None) };
-    // Atomic: a failed save never truncates the previous file.
-    let wrote = craft_atomic::atomic_write_custom(fs, RenameRetry::platform(), file, json);
+    let (kept, noted) = match if replacing { make_backup(path, Some(written(file)), |part| std::fs::copy(file, part).map(drop)) } else { Ok(None) } {
+        Ok(Some((kept, noted))) => (Ok(Some(kept)), noted),
+        Ok(None) => (Ok(None), None),
+        Err(e) => (Err(e), None),
+    };
+    let wrote = {
+        // A file in a folder of backups is written while their list does not change: a rotation
+        // under way could otherwise remove it by a look at the backup it replaced.
+        let folder = real(file).parent().map(Path::to_path_buf).filter(|dir| dir.join(MADE).exists() || dir.join(TURN).exists());
+        match folder.map(|dir| take_turn(&dir)) {
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{e}; the project was not saved, try again")))
+            }
+            // Atomic: a failed save never truncates the previous file.
+            _ => craft_atomic::atomic_write_custom(fs, RenameRetry::platform(), file, json),
+        }
+    };
     (fs.written)();
     let unturned = turn.as_ref().err();
     if let Err(e) = wrote {
@@ -690,7 +723,7 @@ fn write_project_with(fs: &Replacing, path: &str, json: &[u8]) -> std::io::Resul
         }
         return Err(e);
     }
-    Ok(match kept {
+    let mut out = match kept {
         Ok(Some(kept)) => match drop_old_backups(&kept) {
             Ok(true) => match unturned {
                 None => json!({"backup": kept.name}),
@@ -703,7 +736,16 @@ fn write_project_with(fs: &Replacing, path: &str, json: &[u8]) -> std::io::Resul
         },
         Ok(None) => json!({"backup": null}),
         Err(e) => json!({"backup": null, "warning": format!("no backup: {e}")}),
-    })
+    };
+    // The backup's own warning comes first.
+    if let Some(noted) = noted {
+        let warning = match out["warning"].as_str() {
+            Some(also) => format!("{noted}; {also}"),
+            None => noted,
+        };
+        out["warning"] = json!(warning);
+    }
+    Ok(out)
 }
 
 fn restore(s: &mut Session, p: &Value) -> Result<Value> {
@@ -862,11 +904,34 @@ pub(crate) mod tests {
         UNREMOVABLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Folders whose list of backups [`list_made`] writes and then fails to flush.
-    static UNFLUSHED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    /// Folders whose list of backups [`list_made`] writes and then fails to flush, once; with `true`
+    /// the list cannot be read back then.
+    static UNFLUSHED: Mutex<Vec<(PathBuf, bool)>> = Mutex::new(Vec::new());
 
-    pub(super) fn unflushed() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+    pub(super) fn unflushed() -> std::sync::MutexGuard<'static, Vec<(PathBuf, bool)>> {
         UNFLUSHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn unflush(dir: &Path, list: &Path) -> std::io::Result<()> {
+        let mut unflushed = unflushed();
+        let Some(at) = unflushed.iter().position(|(d, _)| d == dir) else { return Ok(()) };
+        if unflushed.remove(at).1 {
+            std::fs::write(list, "{ unreadable").unwrap();
+        }
+        Err(std::io::Error::other("not flushed"))
+    }
+
+    /// Told once when a rotation has read the list, which it then waits for a while to change.
+    static ROTATING: Mutex<Option<(PathBuf, std::sync::mpsc::Sender<()>)>> = Mutex::new(None);
+
+    pub(super) fn rotating(dir: &Path) {
+        let mut waiting = ROTATING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let told = if waiting.as_ref().is_some_and(|(d, _)| d == dir) { waiting.take() } else { None };
+        drop(waiting);
+        if let Some((_, told)) = told {
+            let _ = told.send(());
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
     }
 
     fn run(s: &mut Session, id: &str, p: Value) -> Value {
@@ -1282,7 +1347,7 @@ pub(crate) mod tests {
         let file = data_folder().unwrap().join("shared-test.loopproj");
         let path = file.to_str().unwrap();
         let mine = || backups().into_iter().filter(|b| b.project == "shared-test").map(|b| b.name).collect::<Vec<_>>();
-        let save = || make_backup(path, Some(written(&file)), |part| std::fs::copy(&file, part).map(drop)).unwrap().unwrap();
+        let save = || make_backup(path, Some(written(&file)), |part| std::fs::copy(&file, part).map(drop)).unwrap().unwrap().0;
         run(s, "options.set", json!({"backups_keep": 1}));
         std::fs::write(&file, "one").unwrap();
 
@@ -1299,7 +1364,7 @@ pub(crate) mod tests {
         // A save that failed takes back its own backup, not one made since under the same name.
         let failed = save();
         std::fs::remove_file(folder.join(&failed.name)).unwrap();
-        let since = make_backup(path, Some(written(&file)), |part| std::fs::write(part, "another")).unwrap().unwrap();
+        let since = make_backup(path, Some(written(&file)), |part| std::fs::write(part, "another")).unwrap().unwrap().0;
         assert_eq!(since.name, failed.name);
         take_back(&failed).unwrap();
         assert_eq!(mine(), std::slice::from_ref(&since.name));
@@ -1488,28 +1553,62 @@ pub(crate) mod tests {
         }
         run(s, "options.set", json!({"backups_keep": 1}));
 
-        // While another LoopCraft saves, whatever backup folder it was set to, a save waits for it, and
-        // is refused rather than write in between.
-        let held = std::fs::File::options().create(true).truncate(false).write(true).open(data_folder().unwrap().join(SAVING)).unwrap();
+        // While another LoopCraft saves this project, whatever its backup or data folder and whether it
+        // keeps backups or not, a save waits for it, and is refused rather than write in between.
+        let held = std::fs::File::options().create(true).truncate(false).write(true).open(saving_lock(&file)).unwrap();
         held.lock().unwrap();
-        let elsewhere = data_folder().unwrap().join("other-backups");
-        for other in [false, true] {
-            run(s, "options.set", json!({"backup_folder": if other { elsewhere.to_str().unwrap() } else { "" }}));
+        let (ours, elsewhere) = (data_folder().unwrap(), data_folder().unwrap().join("other-data"));
+        for (keep, backups, data) in [(1, "", &ours), (1, elsewhere.to_str().unwrap(), &ours), (0, "", &ours), (1, "", &elsewhere)] {
+            let case = format!("keeping {keep}, backups in {backups:?}, data in {}", data.display());
+            run(s, "options.set", json!({"backups_keep": keep, "backup_folder": backups}));
+            crate::autosave::set_data_dir(data.clone());
             let refused = write_project(path, b"refused");
-            assert!(refused.is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut), "other folder {other}");
-            assert_eq!((std::fs::read_to_string(&file).unwrap().as_str(), mine().len(), elsewhere.exists()), ("second", 0, false), "other folder {other}");
+            crate::autosave::set_data_dir(ours.clone());
+            assert!(refused.is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut), "{case}");
+            assert_eq!((std::fs::read_to_string(&file).unwrap().as_str(), mine().len(), elsewhere.exists()), ("second", 0, false), "{case}");
         }
-        run(s, "options.set", json!({"backup_folder": ""}));
+        run(s, "options.set", json!({"backups_keep": 1, "backup_folder": ""}));
         drop(held);
 
-        // A backup the list names stays, though its folder could not be flushed after the list was.
-        unflushed().push(folder.clone());
-        let listed = make_backup(path, None, |part| std::fs::write(part, "listed"));
-        unflushed().clear();
-        let listed = listed.unwrap().unwrap();
-        assert!(mine().contains(&listed.name) && made_in(&folder).unwrap().iter().any(|m| m.is(&listed)));
-        take_back(&listed).unwrap();
-        assert!(mine().is_empty() && over().is_empty());
+        // A backup the list names stays, though its folder could not be flushed after the list was,
+        // and the save says why.
+        std::fs::write(&file, "before").unwrap();
+        unflushed().push((folder.clone(), false));
+        let saved = s.execute("file.save", &json!({"path": path})).unwrap();
+        let name = saved["backup"].as_str().unwrap_or_default().to_string();
+        assert!(saved["warning"].as_str().is_some_and(|w| w.contains("not flushed")), "{saved}");
+        assert_eq!(std::fs::read_to_string(folder.join(&name)).unwrap(), "before");
+        assert!(made_in(&folder).unwrap().iter().any(|m| m.name == name));
+        // So does one when the list cannot be read back to tell.
+        unflushed().push((folder.clone(), true));
+        let (unread, warning) = make_backup(path, None, |part| std::fs::write(part, "unread")).unwrap().unwrap();
+        assert!(warning.is_some());
+        assert_eq!(std::fs::read_to_string(folder.join(&unread.name)).unwrap(), "unread");
+        std::fs::remove_file(folder.join(MADE)).unwrap();
+        for name in mine() {
+            std::fs::remove_file(folder.join(name)).unwrap();
+        }
+        assert!(over().is_empty());
+
+        // A project saved over a backup while a rotation that drops it is under way stays.
+        keep_backup(path, |part| std::fs::write(part, "old")).unwrap();
+        let over_it = folder.join(&mine()[0]);
+        let (told, rotating) = std::sync::mpsc::channel();
+        *ROTATING.lock().unwrap() = Some((folder.clone(), told));
+        let state = crate::scope::current();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                crate::scope::share(state);
+                keep_backup(path, |part| std::fs::write(part, "new")).unwrap();
+            });
+            rotating.recv().unwrap();
+            std::fs::remove_file(&over_it).unwrap();
+            write_project(over_it.to_str().unwrap(), b"saved over").unwrap();
+        });
+        assert_eq!(std::fs::read_to_string(&over_it).unwrap(), "saved over");
+        for name in mine() {
+            std::fs::remove_file(folder.join(name)).unwrap();
+        }
 
         let since = save();
 
@@ -1525,16 +1624,21 @@ pub(crate) mod tests {
         assert!(matches!(s.execute("file.save", &json!({"path": list.to_str().unwrap()})), Err(Error::Io(_))));
         assert_eq!(std::fs::read(&list).unwrap(), listed);
         // Nor through a link to it, and nor is the file next to it.
-        for next in [folder.join(TURN), data_folder().unwrap().join(SAVING)] {
+        for next in [folder.join(TURN), saving_lock(&file)] {
             assert!(matches!(s.execute("file.save", &json!({"path": next.to_str().unwrap()})), Err(Error::Io(_))), "{}", next.display());
         }
-        // Nor in a backup folder not made yet: the save would make it.
+        // Nor in a backup folder not made yet (the save would make it), nor in one another LoopCraft
+        // keeps its backups in.
         let unmade = data_folder().unwrap().join("unmade-backups");
         run(s, "options.set", json!({"backup_folder": unmade.to_str().unwrap()}));
-        for name in [MADE, TURN, SAVING] {
-            let refused = s.execute("file.save", &json!({"path": unmade.join(name).to_str().unwrap()}));
-            assert!(refused.is_err_and(|e| e.to_string().contains("list of backups")) && !unmade.exists(), "{name}");
+        let locked = saving_lock(&file).file_name().unwrap().to_string_lossy().into_owned();
+        for dir in [&unmade, &folder] {
+            for name in [MADE, TURN, &locked] {
+                let refused = s.execute("file.save", &json!({"path": dir.join(name).to_str().unwrap()}));
+                assert!(refused.is_err_and(|e| e.to_string().contains("list of backups")) && !unmade.exists(), "{}", dir.join(name).display());
+            }
         }
+        assert_eq!(std::fs::read(&list).unwrap(), listed);
         run(s, "options.set", json!({"backup_folder": ""}));
         #[cfg(unix)]
         {
