@@ -428,6 +428,17 @@ impl RenderJob {
             self.out.recordings = Some(recordings);
         } else {
             self.make_folder()?;
+            // A folder in place of a stem doesn't stop us staging beside it. Check the whole
+            // set before replacing an earlier stem. Like rename, look at the name itself.
+            if self.temps.len() > 1 {
+                for (_, file) in &self.temps {
+                    match std::fs::symlink_metadata(file) {
+                        Ok(meta) if meta.is_dir() => return Err(Error::Io(format!("{file}: a folder is in the way of this stem"))),
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(file)(e)),
+                        _ => {}
+                    }
+                }
+            }
             // Nothing is renamed that would leave a half-made set behind on a cancel: this is the last step.
             while let Some((temp, file)) = self.temps.first() {
                 std::fs::rename(temp, file).map_err(io(file))?;
