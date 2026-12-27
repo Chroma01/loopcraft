@@ -382,9 +382,9 @@ fn lock_in(dir: &Path, name: &str, tries: u32, busy: &str) -> std::io::Result<st
     Err(std::io::Error::new(std::io::ErrorKind::TimedOut, busy.to_string()))
 }
 
-/// The file whose lock says who may save a project that is backed up: from the copy of the version a
-/// save replaces until the new one is written, so that two saves at once each keep the version they
-/// replace, not both the one before.
+/// The file whose lock says who may save a project that is backed up: from the look for the file a
+/// save replaces until its backups are settled, so that two saves at once each keep the version they
+/// replace, not both the one before, and the backups go in the order the files were written.
 const SAVING: &str = "loopcraft-saves.lock";
 
 /// The turn to save a project over the file there (`None` when no backups are kept), or why there is
@@ -396,7 +396,8 @@ fn take_save_turn() -> std::io::Result<Option<std::fs::File>> {
 }
 
 /// Backups whose save is over though the list could not be changed to say so: the next change to the
-/// list does. Those of failed saves (`true`) are taken back then, the others kept.
+/// list does. Those of failed saves (`true`) are taken back then (tried again, still pending, while
+/// they will not go), the others kept.
 static OVER: Mutex<Vec<(Made, bool)>> = Mutex::new(Vec::new());
 
 fn over() -> std::sync::MutexGuard<'static, Vec<(Made, bool)>> {
@@ -421,12 +422,29 @@ fn change_made<T>(dir: &Path, anew: bool, change: impl FnOnce(&mut Vec<Made>) ->
     let mut made = made_in(dir).or_else(|e| if anew { Ok(Vec::new()) } else { Err(e) })?;
     let settled = over().clone();
     let failed = |m: &Made| settled.iter().any(|(s, failed)| *failed && s.is(m));
-    made.retain(|m| !failed(m) || std::fs::remove_file(dir.join(&m.name)).is_err());
-    made.iter_mut().filter(|m| settled.iter().any(|(s, _)| s.is(m))).for_each(|m| m.pending = false);
+    // A failed save's copy that will not go yet stays pending, out of the rotation, for the next try.
+    let mut stuck = Vec::new();
+    made.retain(|m| {
+        let stays = !failed(m) || remove_backup(&dir.join(&m.name)).is_err();
+        if stays && failed(m) {
+            stuck.push(m.clone());
+        }
+        stays
+    });
+    made.iter_mut().filter(|m| !failed(m) && settled.iter().any(|(s, _)| s.is(m))).for_each(|m| m.pending = false);
     let done = change(&mut made)?;
     list_made(dir, &made)?;
-    over().retain(|m| !settled.contains(m));
+    over().retain(|m| !settled.contains(m) || m.1 && stuck.iter().any(|s| s.is(&m.0)));
     Ok(done)
+}
+
+/// Removes a backup; tests refuse it for a while, as a file system may (a file open on Windows).
+fn remove_backup(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if tests::unremovable().iter().any(|refused| refused == path) {
+        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+    }
+    std::fs::remove_file(path)
 }
 
 /// Whether a write to `file` would replace [`MADE`], [`TURN`] or [`SAVING`] in the backup folder, there already
@@ -514,7 +532,7 @@ fn drop_old_backups(kept: &Made) -> std::result::Result<bool, String> {
         ours.sort_by(newest_first);
         let old: BTreeSet<String> = ours.into_iter().skip(keep.saturating_sub(usize::from(there))).map(|b| b.name).collect();
         // One that will not go stays listed for another round.
-        made.retain(|m| !old.contains(&m.name) || std::fs::remove_file(dir.join(&m.name)).is_err());
+        made.retain(|m| !old.contains(&m.name) || remove_backup(&dir.join(&m.name)).is_err());
         made.iter_mut().filter(|m| m.is(kept)).for_each(|m| m.pending = false);
         Ok(there)
     });
@@ -525,12 +543,17 @@ fn drop_old_backups(kept: &Made) -> std::result::Result<bool, String> {
 fn take_back(kept: &Made) -> std::result::Result<(), String> {
     let dir = backup_folder().ok_or("no user data folder to keep backups in")?;
     let changed = change_made(&dir, false, |made| {
-        made.retain(|m| !m.is(kept) || std::fs::remove_file(dir.join(&m.name)).is_err());
-        // One that will not go is an ordinary backup from now on.
-        made.iter_mut().filter(|m| m.is(kept)).for_each(|m| m.pending = false);
-        Ok(())
+        made.retain(|m| !m.is(kept) || remove_backup(&dir.join(&m.name)).is_err());
+        // One that will not go yet stays pending, out of the rotation, and the next change of the
+        // list tries again.
+        Ok(made.iter().any(|m| m.is(kept)))
     });
-    settle(kept, true, changed)
+    match settle(kept, true, changed) {
+        Ok(true) => over().push((kept.clone(), true)),
+        Ok(false) => {}
+        Err(e) => return Err(e),
+    }
+    Ok(())
 }
 
 /// Gives the written `part` its backup name: `<project> <stamp>`, numbered after every version of
@@ -559,6 +582,8 @@ struct Replacing<'a> {
     replaced: Cell<bool>,
     rename: &'a dyn Fn(&Path, &Path) -> std::io::Result<()>,
     sync_dir: &'a dyn Fn(&Path) -> std::io::Result<()>,
+    /// Told when the write is over, before the backups are settled.
+    written: &'a dyn Fn(),
 }
 
 impl AtomicFs for Replacing<'_> {
@@ -602,7 +627,7 @@ impl AtomicFs for Replacing<'_> {
 /// is none. A backup that fails is a warning, never a failed save. Older backups go only once the
 /// file is written: a save that fails leaves the backups as they were.
 pub(crate) fn write_project(path: &str, json: &[u8]) -> std::io::Result<Value> {
-    let fs = Replacing { replaced: Cell::new(false), rename: &|from, to| RealFs.rename(from, to), sync_dir: &|dir| RealFs.sync_dir(dir) };
+    let fs = Replacing { replaced: Cell::new(false), rename: &|from, to| RealFs.rename(from, to), sync_dir: &|dir| RealFs.sync_dir(dir), written: &|| {} };
     write_project_with(&fs, path, json)
 }
 
@@ -611,14 +636,16 @@ fn write_project_with(fs: &Replacing, path: &str, json: &[u8]) -> std::io::Resul
     if is_list(file) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "LoopCraft keeps its list of backups with this file"));
     }
+    // Held until the backups are settled, and taken before looking for the file: another save to the
+    // same place, also a first one, comes before or after this one, never in between.
+    let turn = take_save_turn();
     // A first save replaces nothing. The file is copied as it stands, never read whole.
     let replacing = file.is_file();
-    // Held until the new file is written.
-    let turn = if replacing { take_save_turn() } else { Ok(None) };
     let kept = if replacing { make_backup(path, Some(written(file)), |part| std::fs::copy(file, part).map(drop)) } else { Ok(None) };
     // Atomic: a failed save never truncates the previous file.
     let wrote = craft_atomic::atomic_write_custom(fs, RenameRetry::platform(), file, json);
-    let unturned = turn.map(drop).err();
+    (fs.written)();
+    let unturned = turn.as_ref().err();
     if let Err(e) = wrote {
         if let Ok(Some(kept)) = &kept {
             // The version just kept was not replaced, unless the error came after the new one took
@@ -791,6 +818,13 @@ fn regroup(s: &mut Session, p: &Value, group: bool) -> Result<Value> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Backups that will not go for now: [`remove_backup`] refuses them.
+    static UNREMOVABLE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(super) fn unremovable() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+        UNREMOVABLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     fn run(s: &mut Session, id: &str, p: Value) -> Value {
         s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
@@ -1309,6 +1343,33 @@ pub(crate) mod tests {
         for name in mine() {
             std::fs::remove_file(folder.join(name)).unwrap();
         }
+        // A failed save's copy that will not go yet stays out of the rotation until it does, whether
+        // the take-back or its retry is refused.
+        for retried in [false, true] {
+            for text in ["one", "two"] {
+                std::fs::write(&file, text).unwrap();
+                assert_eq!(drop_old_backups(&save()), Ok(true));
+            }
+            std::fs::write(&file, "three").unwrap();
+            let failed = save();
+            unremovable().push(folder.join(&failed.name));
+            if retried {
+                let held = std::fs::File::options().write(true).open(folder.join(TURN)).unwrap();
+                held.lock().unwrap();
+                assert!(take_back(&failed).is_err());
+                drop(held);
+            } else {
+                take_back(&failed).unwrap();
+            }
+            assert_eq!(drop_old_backups(&save()), Ok(true));
+            unremovable().clear();
+            change_made(&folder, false, |_| Ok(())).unwrap();
+            assert_eq!(texts(), ["three", "two"], "retried {retried}: the failed save's copy took the place of an older version");
+            assert!(over().is_empty());
+            for name in mine() {
+                std::fs::remove_file(folder.join(name)).unwrap();
+            }
+        }
         run(s, "options.set", json!({"backups_keep": 1}));
 
         // A write that fails before it replaces the project takes back its own backup only, though
@@ -1319,12 +1380,12 @@ pub(crate) mod tests {
             keep_backup(path, |part| std::fs::write(part, "their autosave")).unwrap();
             Err(std::io::Error::other("refused"))
         };
-        let fs = Replacing { replaced: Cell::new(false), rename: &refuse, sync_dir: &|dir| RealFs.sync_dir(dir) };
+        let fs = Replacing { replaced: Cell::new(false), rename: &refuse, sync_dir: &|dir| RealFs.sync_dir(dir), written: &|| {} };
         assert!(write_project_with(&fs, path, b"mine").is_err());
         assert_eq!((std::fs::read_to_string(&file).unwrap().as_str(), texts()), ("theirs", vec!["their autosave".to_string()]));
         // One that fails after that leaves the version it replaced in its backup.
         let fail = |_: &Path| Err(std::io::Error::other("not flushed"));
-        let fs = Replacing { replaced: Cell::new(false), rename: &|from, to| RealFs.rename(from, to), sync_dir: &fail };
+        let fs = Replacing { replaced: Cell::new(false), rename: &|from, to| RealFs.rename(from, to), sync_dir: &fail, written: &|| {} };
         let failed = write_project_with(&fs, path, b"mine!!");
         if cfg!(unix) {
             assert!(failed.is_err());
@@ -1332,31 +1393,55 @@ pub(crate) mod tests {
         assert_eq!((std::fs::read_to_string(&file).unwrap().as_str(), texts()), ("mine!!", vec!["theirs".to_string()]));
         std::fs::remove_file(folder.join(&mine()[0])).unwrap();
 
-        // Two saves at once each keep the version they replace: the second waits for the first to
-        // write its own before it copies it.
-        run(s, "options.set", json!({"backups_keep": 3}));
-        std::fs::write(&file, "zero").unwrap();
-        let (renaming, renamed) = std::sync::mpsc::channel();
-        let state = crate::scope::current();
-        std::thread::scope(|scope| {
-            scope.spawn(move || {
-                crate::scope::share(state);
-                let slow = |from: &Path, to: &Path| {
-                    let _ = renaming.send(());
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                    RealFs.rename(from, to)
-                };
-                let fs = Replacing { replaced: Cell::new(false), rename: &slow, sync_dir: &|dir| RealFs.sync_dir(dir) };
-                write_project_with(&fs, path, b"first").unwrap();
+        // Two saves at once each keep the version they replace, also a first save's: the second
+        // waits for the first to write its own and settle its backups before it looks for the file.
+        // Paused in the rename, or after the write with one backup kept: then the first save's
+        // rotation would drop the backup the second has just reported.
+        for (keep, start, at_rename) in [(3, Some("zero"), true), (3, None, true), (1, Some("zero"), false)] {
+            run(s, "options.set", json!({"backups_keep": keep}));
+            match start {
+                Some(text) => std::fs::write(&file, text).unwrap(),
+                None => drop(std::fs::remove_file(&file)),
+            }
+            let (pausing, paused) = std::sync::mpsc::channel();
+            let state = crate::scope::current();
+            let second = std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    crate::scope::share(state);
+                    let pause = || {
+                        let _ = pausing.send(());
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                    };
+                    let slow = |from: &Path, to: &Path| {
+                        if at_rename {
+                            pause();
+                        }
+                        RealFs.rename(from, to)
+                    };
+                    let late = || {
+                        if !at_rename {
+                            pause();
+                        }
+                    };
+                    let fs = Replacing { replaced: Cell::new(false), rename: &slow, sync_dir: &|dir| RealFs.sync_dir(dir), written: &late };
+                    write_project_with(&fs, path, b"first").unwrap();
+                });
+                paused.recv().unwrap();
+                write_project(path, b"second").unwrap()
             });
-            renamed.recv().unwrap();
-            write_project(path, b"second").unwrap();
-        });
-        let mut both = texts();
-        both.sort();
-        assert_eq!((std::fs::read_to_string(&file).unwrap().as_str(), both), ("second", vec!["first".to_string(), "zero".to_string()]));
-        for name in mine() {
-            std::fs::remove_file(folder.join(name)).unwrap();
+            let case = format!("keeping {keep}, from {start:?}, paused at the rename {at_rename}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "second", "{case}");
+            let reported = second["backup"].as_str().unwrap_or_default().to_string();
+            assert!(mine().contains(&reported), "{case}: the second save's backup {reported:?} is gone; left {:?}", mine());
+            assert_eq!(std::fs::read_to_string(folder.join(&reported)).unwrap(), "first", "{case}");
+            let mut left = texts();
+            left.sort();
+            let mut versions: Vec<String> = start.into_iter().chain(["first"]).map(String::from).collect();
+            versions.sort();
+            assert_eq!(left, if keep == 1 { vec!["first".to_string()] } else { versions }, "{case}");
+            for name in mine() {
+                std::fs::remove_file(folder.join(name)).unwrap();
+            }
         }
         run(s, "options.set", json!({"backups_keep": 1}));
         let since = save();
