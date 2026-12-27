@@ -650,7 +650,7 @@ pub fn template_taken(name: &str) -> Option<String> {
 /// file it would replace, extension and all.
 fn taken_among(own: &[String], name: String) -> Option<String> {
     // Its own spelling first: a folder that tells case apart can hold both.
-    let listed = own.iter().find(|own| **own == name).or_else(|| own.iter().find(|own| own.to_lowercase() == name.to_lowercase()));
+    let listed = own.iter().find(|own| **own == name).or_else(|| own.iter().find(|own| folded(own) == folded(&name)));
     listed.map(|own| format!("{own}.{PROJECT_EXTENSION}")).or_else(|| {
         let dir = templates_dir()?;
         let file = format!("{name}.{PROJECT_EXTENSION}");
@@ -658,11 +658,19 @@ fn taken_among(own: &[String], name: String) -> Option<String> {
     })
 }
 
-/// The file in `dir` that is `file` where case is ignored, as the folder spells it
-/// (`Mixing.LOOPPROJ` for `mixing.loopproj`), if the folder can be listed.
+/// The file in `dir` that is `file` where case and Unicode normalisation are ignored, as the folder
+/// spells it (`Mixing.LOOPPROJ` for `mixing.loopproj`, a decomposed `Café` for `café`), if the
+/// folder can be listed.
 fn spelled_in(dir: &std::path::Path, file: &str) -> Option<String> {
-    let file = file.to_lowercase();
-    std::fs::read_dir(dir).ok()?.flatten().filter_map(|entry| entry.file_name().into_string().ok()).find(|own| own.to_lowercase() == file)
+    let file = folded(file);
+    std::fs::read_dir(dir).ok()?.flatten().filter_map(|entry| entry.file_name().into_string().ok()).find(|own| folded(own) == file)
+}
+
+/// `name` as a folder that ignores case and normalises Unicode compares it (HFS+ keeps `é` as
+/// `e` and a combining accent).
+fn folded(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    name.nfc().collect::<String>().to_lowercase().nfc().collect()
 }
 
 /// `file` without its extension.
@@ -1211,6 +1219,22 @@ mod tests {
         assert_eq!(stem(&upper), "Mixing");
         assert_eq!(stem(&format!("my.song.{PROJECT_EXTENSION}")), "my.song");
         assert_eq!(other, None);
+    }
+
+    /// A folder that normalises Unicode (HFS+) lists `Café` with a decomposed accent: a name typed
+    /// with the composed one is that template, and is found as the folder spells it.
+    #[test]
+    fn a_taken_template_is_found_whatever_the_form_of_its_accents() {
+        let (decomposed, composed) = ("Cafe\u{301}", "caf\u{e9}");
+        let dir = std::env::temp_dir().join(format!("loopcraft-accents-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let upper = format!("{decomposed}.{}", PROJECT_EXTENSION.to_uppercase());
+        std::fs::write(dir.join(&upper), b"mine").unwrap();
+        let found = spelled_in(&dir, &format!("{composed}.{PROJECT_EXTENSION}"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found.as_deref(), Some(upper.as_str()));
+        let listed = taken_among(&[decomposed.to_string()], composed.to_string());
+        assert_eq!(listed, Some(format!("{decomposed}.{PROJECT_EXTENSION}")));
     }
 
     /// A file the folder's listing does not show is not written over either.
