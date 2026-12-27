@@ -3520,6 +3520,21 @@ mod tests {
     }
 
     #[test]
+    fn a_free_mixer_track_is_one_nothing_plays_into() {
+        let mut s = Session::default();
+        // Four channels on tracks 1 to 4, which send to a reverb on 5 and a delay on 6.
+        run(&mut s, "file.newFromTemplate", json!({"template": "synth-sketch"}));
+        run(&mut s, "playlist.track", json!({"track": 0, "insert": 7}));
+        run(&mut s, "arrangement.add", json!({}));
+        run(&mut s, "playlist.track", json!({"track": 0, "insert": 8}));
+        run(&mut s, "mixer.sidechain", json!({"insert": 4, "to": 9}));
+        let buses = s.project.mixer[5..10].to_vec();
+        let extra = run(&mut s, "channel.add", json!({"kind": "pluck", "name": "Harp"}))["channel"].as_u64().unwrap();
+        assert_eq!(run(&mut s, "channel.routeToFree", json!({"channel": extra}))["insert"], 10);
+        assert_eq!((s.project.mixer[10].name.as_str(), &s.project.mixer[5..10]), ("Harp", &buses[..]), "the tracks in use keep their names");
+    }
+
+    #[test]
     fn selected_channels_route_to_one_track_or_a_run_of_tracks() {
         let mut s = Session::default();
         let inserts = |s: &Session| s.project.channels.iter().take(3).map(|c| c.insert).collect::<Vec<_>>();
