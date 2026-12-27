@@ -1536,11 +1536,14 @@ fn fill_steps(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"steps": (offset..steps).step_by(every as usize).count()}))
 }
 
-/// Sends the channel to the first mixer track nothing else feeds and names the track after it.
+/// Sends the channel to the first mixer track nothing else feeds (no channel, send, Playlist track,
+/// metronome or live input) and names the track after it.
 fn route_to_free(s: &mut Session, p: &Value) -> Result<Value> {
     let i = index(p, "channel", s.channel)?;
+    let mut used = crate::routing::fed_from_outside(s);
     let project = s.edit();
-    let used: Vec<usize> = project.channels.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, c)| c.insert).collect();
+    used.extend(project.channels.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, c)| c.insert));
+    used.extend(project.mixer.iter().flat_map(|track| &track.sends).map(|send| send.to));
     let free = (1..project.mixer.len()).find(|m| !used.contains(m)).ok_or_else(|| Error::BadParam("every mixer track is in use".into()))?;
     let channel = project.channels.get_mut(i).ok_or_else(|| missing("channel", i))?;
     channel.insert = free;
@@ -3595,6 +3598,23 @@ mod tests {
         let extra = run(&mut s, "channel.add", json!({"kind": "pluck", "name": "Harp"}))["channel"].as_u64().unwrap();
         assert_eq!(run(&mut s, "channel.routeToFree", json!({"channel": extra}))["insert"], 5);
         assert_eq!((s.project.mixer[5].name.as_str(), s.insert), ("Harp", 5));
+    }
+
+    #[test]
+    fn a_free_mixer_track_is_one_nothing_plays_into() {
+        let mut s = Session::default();
+        // Four channels on tracks 1 to 4, which send to a reverb on 5 and a delay on 6.
+        run(&mut s, "file.newFromTemplate", json!({"template": "synth-sketch"}));
+        run(&mut s, "playlist.track", json!({"track": 0, "insert": 7}));
+        run(&mut s, "arrangement.add", json!({}));
+        run(&mut s, "playlist.track", json!({"track": 0, "insert": 8}));
+        run(&mut s, "mixer.sidechain", json!({"insert": 4, "to": 9}));
+        run(&mut s, "options.set", json!({"metronome_track": 10, "monitor_track": 11}));
+        run(&mut s, "options.monitorInput", json!({"on": true}));
+        let buses = s.project.mixer[5..12].to_vec();
+        let extra = run(&mut s, "channel.add", json!({"kind": "pluck", "name": "Harp"}))["channel"].as_u64().unwrap();
+        assert_eq!(run(&mut s, "channel.routeToFree", json!({"channel": extra}))["insert"], 12);
+        assert_eq!((s.project.mixer[12].name.as_str(), &s.project.mixer[5..12]), ("Harp", &buses[..]), "the tracks in use keep their names");
     }
 
     #[test]
