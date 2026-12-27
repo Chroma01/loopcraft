@@ -989,7 +989,11 @@ impl LoopcraftApp {
                 self.session.commit_captured_take(if waited { heard(audio) } else { audio }, start, &take, &mut file)
             });
             match committed {
-                Ok(_) => Ok(file.trouble().map(str::to_string)),
+                // (Where the take is kept is the file the playlist took, not the one it was captured into.)
+                Ok(out) => Ok(file.trouble().map(|trouble| match out["path"].as_str() {
+                    Some(path) => format!("{trouble}, in {path}"),
+                    None => trouble.to_string(),
+                })),
                 // Kept it could not be for want of disk: what was recorded stays where it is.
                 Err(loopcraft_engine::Error::Io(e)) if file.frames() > 0 => {
                     // (What a full disk cut the take short to is told too.)
@@ -1000,9 +1004,11 @@ impl LoopcraftApp {
                 }
                 // Nor is what a full disk left of it let go when the playlist cannot take it (too
                 // short for the latency, or over before the punch region): it may be all there is.
-                Err(e) if file.cut_short() && file.frames() > 0 => {
+                // Nor one already written over the file it was captured into: that file stays, said where.
+                Err(e) if (file.cut_short() || file.handed_over()) && file.frames() > 0 => {
                     let trouble = file.trouble().map_or_else(String::new, |trouble| format!("{trouble}. "));
-                    Err(format!("{trouble}{e}. The take is kept as it was recorded, in {}", file.keep()))
+                    let kept = if file.handed_over() { "The take is kept in" } else { "The take is kept as it was recorded, in" };
+                    Err(format!("{trouble}{e}. {kept} {}", file.keep()))
                 }
                 // (A take the disk left empty is still told why.)
                 Err(e) => Err(file.trouble().map_or_else(|| e.to_string(), |trouble| format!("{e}: {trouble}"))),
@@ -4437,6 +4443,38 @@ mod tests {
         let frames = kept.frames();
         assert!(frames > 0 && frames < 480, "{frames} frames");
         assert_eq!(kept.channels[0], (0..frames).map(|i| i as f32 / 480.0).collect::<Vec<_>>(), "the file holds what reached the disk");
+    }
+
+    /// A take a full disk cut short that the playlist takes says where it is kept: the file the
+    /// playlist plays, not the one it was captured into. Run under the same file size limit.
+    #[cfg(unix)]
+    #[test]
+    fn a_take_a_full_disk_cut_short_names_the_file_it_is_kept_in() {
+        let exe = std::env::current_exe().unwrap();
+        let script = r#"trap '' XFSZ; ulimit -f 1; exec "$0" --exact tests::take_placed_on_a_full_disk --ignored --nocapture"#;
+        let out = std::process::Command::new("sh").arg("-c").arg(script).arg(&exe).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+
+    #[test]
+    #[ignore = "run under a file size limit by a_take_a_full_disk_cut_short_names_the_file_it_is_kept_in"]
+    fn take_placed_on_a_full_disk() {
+        let (mut app, dir) = app("take-placed");
+        app.attach_audio_recorder(Box::new(Input(true, Default::default(), None)));
+        (app.session.song_mode, app.session.record_audio) = (true, true);
+        let clips = app.session.project.clips.len();
+        frame(&mut app, true);
+        frame(&mut app, true);
+        frame(&mut app, false);
+        let status = app.status.clone();
+        let named = status.rsplit_once(", in ").map(|(_, path)| path.to_string());
+        let sample = app.session.project.channels.last().map(|ch| ch.plugin.sample.clone());
+        let exists = named.as_ref().is_some_and(|path| std::path::Path::new(path).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(status.contains("File too large") && status.contains("What was recorded before that is kept"), "{status}");
+        assert_eq!(app.session.project.clips.len(), clips + 1, "the take is placed: {status}");
+        assert!(exists && named == sample, "the status names the file the playlist plays: {status}, {sample:?}");
     }
 
     #[test]

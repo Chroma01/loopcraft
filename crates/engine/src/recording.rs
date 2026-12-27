@@ -48,7 +48,7 @@ use loopcraft_dsp::AudioBuffer;
 use loopcraft_project::{ClipSource, Project, Tick, sampler};
 use serde_json::{Value, json};
 
-use crate::commands::{CORE, Command, cmd, flag, free_track, index, missing, no_history, num, path_of, tick};
+use crate::commands::{CORE, Command, cmd, fits_track, flag, free_track, index, missing, no_history, num, path_of, tick};
 use crate::{Error, Result, Session};
 
 pub const COMMANDS: &[Command] = &[
@@ -275,7 +275,8 @@ impl TakeFile {
         }
         // (The full disk is told even over the longest reached: it cut the take shorter still.)
         if !std::mem::replace(&mut self.cut, true) {
-            self.trouble = Some(format!("{}: {e}. What was recorded before that is kept", self.path.display()));
+            // (Not the file's path: the take may be kept in another, and this one let go.)
+            self.trouble = Some(format!("{e}. What was recorded before that is kept"));
         }
     }
 
@@ -426,6 +427,12 @@ impl TakeFile {
         self.spoilt
     }
 
+    /// The take was written over its file, which is the project's now ([`Session::commit_captured_take`]):
+    /// it stays on disk whatever becomes of the take.
+    pub fn handed_over(&self) -> bool {
+        self.kept
+    }
+
     /// Leaves the file on disk; its path.
     pub fn keep(mut self) -> String {
         self.kept = true;
@@ -442,7 +449,10 @@ fn fitting(audio: &AudioBuffer, format: WavFormat, room: u64) -> Option<(AudioBu
     let formats = [WavFormat::Float32, WavFormat::Pcm24, WavFormat::Pcm16].into_iter().skip_while(|f| *f != format);
     formats.flat_map(|f| std::iter::once(audio).chain(mono.as_ref()).map(move |a| (f, a))).find_map(|(f, a)| {
         let bytes = encode_wav(a, f);
-        (bytes.len() as u64 <= room).then(|| (a.clone(), bytes))
+        // (What plays is what the file holds: PCM clips at full scale, float keeps what is above it.)
+        let held = |s: &f32| if f == WavFormat::Float32 { *s } else { s.clamp(-1.0, 1.0) };
+        (bytes.len() as u64 <= room)
+            .then(|| (AudioBuffer { sample_rate: a.sample_rate, channels: a.channels.iter().map(|c| c.iter().map(held).collect()).collect() }, bytes))
     })
 }
 
@@ -721,13 +731,21 @@ impl Session {
             kept_passes.push((pass.start, kept, path));
         }
         if let Some(e) = failure {
+            // A take the playlist would refuse (every track locked) is not written over the file it
+            // was captured into: that stays the take as recorded, and the refusal is told with the disk's.
+            let new = ClipSource::Audio { channel: u32::try_from(self.project.channels.len()).unwrap_or(u32::MAX) };
+            if let Err(refused) = fits_track(&self.project, track, &new) {
+                written(&kept_passes);
+                let refused = if let Error::BadParam(why) = refused { why } else { refused.to_string() };
+                return Err(Error::Io(format!("{e}. {refused}")));
+            }
             let lone = unstored == 1;
             let several = capture.is_some() && !lone;
             // No room for a file of its own (a full disk): the take is kept in the one it was captured into.
             let unkept = kept_passes.iter_mut().find(|(_, _, path)| path.is_none());
             let kept_in = match (capture.filter(|_| lone), unkept) {
-                (Some(capture), Some((_, kept, path))) => self.keep_in(capture, kept, format, named).map(|(at, audio)| {
-                    (*path, *kept) = (Some(at), audio);
+                (Some(capture), Some((start, kept, path))) => self.keep_in(capture, kept, *start, format, named).map(|(at, audio, from)| {
+                    (*path, *kept, *start) = (Some(at), audio, from);
                 }),
                 _ if several => Err(format!(
                     "{unstored} passes of the take have no room for files of their own, and the file it was captured into holds only one: it is left as it was recorded"
@@ -779,32 +797,91 @@ impl Session {
         let dir = self.recordings_dir()?;
         let io = |at: &Path, e: std::io::Error| Error::Io(format!("{}: {e}", at.display()));
         std::fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
-        let file = Self::free_file(&dir, name)?;
-        let path = file.to_str().ok_or_else(|| Error::Io(format!("{}: the path is not valid Unicode", file.display())))?.to_string();
-        if let Err(e) = std::fs::write(&file, bytes) {
-            // A full disk leaves no half-written file behind.
-            let _ = std::fs::remove_file(&file);
-            return Err(io(&file, e));
+        // Made new, never opened over a file another session made under the same name meanwhile:
+        // then the next free name is taken, and only a file made here is ever removed.
+        let mut made = Err(Error::Io(format!("{}: no free file name", dir.display())));
+        for file in (1..=MAX_TAKES).map(|n| dir.join(name(n))) {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&file) {
+                Ok(out) => {
+                    made = Ok((file, out));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    made = Err(io(&file, e));
+                    break;
+                }
+            }
         }
-        Ok(path)
+        let (file, mut out) = made?;
+        let written = file.to_str().ok_or_else(|| std::io::Error::other("the path is not valid Unicode")).and_then(|path| {
+            out.write_all(bytes)?;
+            out.flush()?;
+            Ok(path.to_string())
+        });
+        drop(out);
+        // A full disk leaves no half-written file behind.
+        if written.is_err() {
+            let _ = std::fs::remove_file(&file);
+        }
+        written.map_err(|e| io(&file, e))
     }
 
     /// Writes `audio` over the file `capture` was captured into, as a WAV that fits it ([`fitting`]),
     /// and keeps it, renamed as [`Session::keep_bytes`] would name it where it can be; its path,
-    /// and the audio the file holds.
+    /// the audio the file holds, and the tick it goes at (`start`, or later by silence left out).
     fn keep_in(
         &self,
         capture: &mut TakeFile,
         audio: &AudioBuffer,
+        start: Tick,
         format: WavFormat,
         name: impl Fn(u32) -> String,
-    ) -> std::result::Result<(String, AudioBuffer), String> {
+    ) -> std::result::Result<(String, AudioBuffer, Tick), String> {
         let room = capture.room().map_err(|e| format!("{}: {e}", capture.path().display()))?;
-        let (audio, bytes) = fitting(audio, format, room).ok_or_else(|| "the take is longer than the file it was captured into".to_string())?;
+        let longer = || "the take is longer than the file it was captured into".to_string();
+        let (audio, bytes, start) = match fitting(audio, format, room) {
+            Some((audio, bytes)) => (audio, bytes, start),
+            None => {
+                // The silence at its head (a negative recording offset) need not be in the file:
+                // the clip starts later instead, by the whole ticks it lasts.
+                let (later, quiet) = self.later_by_silence(audio, start);
+                let rest = AudioBuffer {
+                    sample_rate: audio.sample_rate,
+                    channels: audio.channels.iter().map(|c| c.get(quiet..).unwrap_or_default().to_vec()).collect(),
+                };
+                let (audio, bytes) = fitting(&rest, format, room).ok_or_else(longer)?;
+                (audio, bytes, later)
+            }
+        };
         let to = self.recordings_dir().and_then(|dir| Self::free_file(&dir, name)).unwrap_or_else(|_| capture.path().to_path_buf());
         let kept = capture.hand_over(&bytes, &to).map_err(|e| e.to_string())?;
         let path = kept.to_str().map(str::to_string).ok_or_else(|| format!("{}: the path is not valid Unicode", kept.display()))?;
-        Ok((path, audio))
+        Ok((path, audio, start))
+    }
+
+    /// The latest tick from `start` on that `audio`, placed at `start`, is still silent at, and
+    /// the frames of silence up to there (to the nearest frame).
+    fn later_by_silence(&self, audio: &AudioBuffer, start: Tick) -> (Tick, usize) {
+        let quiet = (0..audio.frames()).find(|i| audio.channels.iter().any(|c| c.get(*i).is_some_and(|s| *s != 0.0))).unwrap_or(audio.frames());
+        // (A frame is left even of a silent take: a file of none is no take.)
+        let quiet = quiet.min(audio.frames().saturating_sub(1));
+        let rate = f64::from(audio.sample_rate);
+        let from = song_secs(&self.project, f64::from(start));
+        let frames = |later: Tick| ((song_secs(&self.project, f64::from(later)) - from) * rate).round().max(0.0) as usize;
+        // (The frames grow with the ticks: the last tick whose frames are all silence is searched for.)
+        let (mut lo, mut hi) = (start, start.saturating_add(1));
+        while hi > lo && frames(hi) <= quiet && hi < Tick::MAX {
+            (lo, hi) = (hi, hi.saturating_add(hi - start));
+        }
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if frames(mid) <= quiet { lo = mid } else { hi = mid }
+        }
+        if frames(hi) <= quiet {
+            lo = hi;
+        }
+        (lo, frames(lo))
     }
 
     /// The first of `name(1)`, `name(2)`… in `dir` that is not there yet.
@@ -1387,6 +1464,82 @@ mod tests {
             assert!(trouble.contains("What was recorded before that is kept"), "{trouble}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A take with no room for a file of its own that no track would take (every one locked) is
+    /// not written over the file it was captured into: that stays the take as recorded, byte for
+    /// byte, though its latency would have cut its head, and the refusal says why.
+    #[cfg(unix)]
+    #[test]
+    fn a_take_no_track_takes_leaves_its_capture_as_recorded_on_a_full_disk() {
+        let (mut s, dir) = session("noroom-locked");
+        for track in &mut s.edit().tracks {
+            track.locked = true;
+        }
+        let mut capture = s.take_file().unwrap();
+        capture.begin(1, 48000);
+        capture.write(&(0..4800).map(|i| i as f32 / 4800.0).collect::<Vec<_>>());
+        let audio = capture.read().unwrap();
+        let raw = std::fs::read(capture.path()).unwrap();
+        let recordings = capture.path().parent().unwrap().to_path_buf();
+        let refused = refuse_new_files(&recordings, true);
+        let committed = s.commit_captured_take(audio, 0, &Take { compensation: 480, ..Take::default() }, &mut capture);
+        let (after, handed) = (std::fs::read(capture.path()).unwrap(), capture.handed_over());
+        drop(capture);
+        refuse_new_files(&recordings, false);
+        if refused {
+            let Err(Error::Io(e)) = committed else { panic!("not refused for want of disk: {committed:?}") };
+            assert!(e.contains("locked"), "{e}");
+            assert!(!handed && after == raw, "the capture is the take as recorded");
+            assert!(s.project.clips.is_empty(), "nothing is placed");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A take a negative recording offset makes longer than its capture, with no room for a file
+    /// of its own, is still kept in its capture: the silence the offset put at its head is left
+    /// out of the file and the clip starts later instead, so what was played plays where it was.
+    #[cfg(unix)]
+    #[test]
+    fn a_take_a_negative_offset_makes_too_long_for_its_capture_still_plays_where_it_was() {
+        let (mut s, dir) = session("noroom-offset");
+        let mut capture = s.take_file().unwrap();
+        capture.begin(1, 48000);
+        let played: Vec<f32> = (0..4800).map(|i| (i + 1) as f32 / 4800.0).collect();
+        capture.write(&played);
+        let audio = capture.read().unwrap();
+        let recordings = capture.path().parent().unwrap().to_path_buf();
+        let refused = refuse_new_files(&recordings, true);
+        let committed = s.commit_captured_take(audio, 0, &Take { compensation: -12000, ..Take::default() }, &mut capture);
+        let at = capture.path().to_path_buf();
+        drop(capture);
+        refuse_new_files(&recordings, false);
+        if refused {
+            committed.unwrap_or_else(|e| panic!("the take is not placed: {e}"));
+            let clip = s.project.clips.first().expect("the take has its clip").clone();
+            let kept = loopcraft_audiofile::decode(std::fs::read(&at).unwrap(), Some("wav")).unwrap();
+            let quiet = kept.channels[0].iter().position(|s| *s != 0.0).unwrap();
+            let heard = song_secs(&s.project, f64::from(clip.start)) * 48000.0 + quiet as f64;
+            assert!(clip.start > 0 && (heard - 12000.0).abs() <= 1.0, "the take plays from frame {heard}, not 12000");
+            let rest = &kept.channels[0][quiet..];
+            assert!(rest.len() == played.len() && rest.iter().zip(&played).all(|(k, p)| (k - p).abs() < 1e-4), "the file plays the take");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The take kept in its capture in fewer bits than float (no room for float) plays as the file
+    /// does, clipped at full scale; kept in float, it keeps what is above full scale.
+    #[test]
+    fn a_take_kept_in_pcm_in_its_capture_plays_what_the_file_holds() {
+        let audio = AudioBuffer { sample_rate: 48000, channels: vec![vec![1.5; 100], vec![0.25; 100]] };
+        let float = encode_wav(&audio, WavFormat::Float32).len() as u64;
+        let (held, bytes) = fitting(&audio, WavFormat::Float32, float - 1).unwrap();
+        let disk = loopcraft_audiofile::decode(bytes, Some("wav")).unwrap();
+        assert!(held.peak() <= 1.0 && held.channels.len() == disk.channels.len(), "clipped as PCM is");
+        for (held, disk) in held.channels.iter().zip(&disk.channels) {
+            assert!(held.iter().zip(disk).all(|(h, d)| (h - d).abs() < 1e-4), "plays what the file holds");
+        }
+        assert!(fitting(&audio, WavFormat::Float32, float).unwrap().0.peak() > 1.0, "float keeps the peak");
     }
 
     /// Two passes of a loop with no room for a file of either: the file they were captured into
