@@ -387,7 +387,7 @@ fn an_exit_the_user_was_not_asked_about_keeps_the_unsaved_work() {
         rig
     };
     type Steps<'a> = &'a dyn Fn(&mut Rig);
-    let cases: [(&str, Steps, Option<f32>); 7] = [
+    let cases: [(&str, Steps, Option<f32>); 8] = [
         ("never asked", &|_| {}, Some(134.0)),
         (
             "asked, and cancelled",
@@ -425,6 +425,15 @@ fn an_exit_the_user_was_not_asked_about_keeps_the_unsaved_work() {
                 rig.run("transport.tempo", json!({"bpm": 135}));
             },
             Some(135.0),
+        ),
+        (
+            "its copy removed by another window",
+            &|rig| {
+                assert!(rig.h.state_mut().session.autosave().unwrap());
+                bare().execute("file.discardRecovery", &json!({})).unwrap();
+                assert!(autosave::recovery().is_none());
+            },
+            Some(134.0),
         ),
         ("let go", &leave_without_saving, None),
         ("saved", &|rig| _ = rig.run("file.save", json!({"path": song})), None),
