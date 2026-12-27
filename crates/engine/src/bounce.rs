@@ -643,16 +643,31 @@ pub fn template(name: &str) -> Option<Project> {
 /// name is made by [`safe_name`], and one spelled otherwise is the same file where case is ignored.
 /// A file [`templates`] does not list (`Mixing.LOOPPROJ`, say) counts too where it is that file.
 pub fn template_taken(name: &str) -> Option<String> {
-    taken_among(&templates(), safe_name(name))
+    taken_among(&templates(), safe_name(name)).map(|file| stem(&file))
 }
 
-/// [`template_taken`] for the file name `name`, with `own` the templates listed.
+/// [`template_taken`] for the file name `name`, with `own` the templates listed: the name of the
+/// file it would replace, extension and all.
 fn taken_among(own: &[String], name: String) -> Option<String> {
     // Its own spelling first: a folder that tells case apart can hold both.
-    own.iter().find(|own| **own == name).or_else(|| own.iter().find(|own| own.to_lowercase() == name.to_lowercase())).cloned().or_else(|| {
-        let there = templates_dir()?.join(format!("{name}.{PROJECT_EXTENSION}")).exists();
-        there.then_some(name)
+    let listed = own.iter().find(|own| **own == name).or_else(|| own.iter().find(|own| own.to_lowercase() == name.to_lowercase()));
+    listed.map(|own| format!("{own}.{PROJECT_EXTENSION}")).or_else(|| {
+        let dir = templates_dir()?;
+        let file = format!("{name}.{PROJECT_EXTENSION}");
+        dir.join(&file).exists().then(|| spelled_in(&dir, &file).unwrap_or(file))
     })
+}
+
+/// The file in `dir` that is `file` where case is ignored, as the folder spells it
+/// (`Mixing.LOOPPROJ` for `mixing.loopproj`), if the folder can be listed.
+fn spelled_in(dir: &std::path::Path, file: &str) -> Option<String> {
+    let file = file.to_lowercase();
+    std::fs::read_dir(dir).ok()?.flatten().filter_map(|entry| entry.file_name().into_string().ok()).find(|own| own.to_lowercase() == file)
+}
+
+/// `file` without its extension.
+fn stem(file: &str) -> String {
+    file.rsplit_once('.').map_or(file, |(stem, _)| stem).to_string()
 }
 
 fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
@@ -668,13 +683,14 @@ fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(own) = &taken
         && !replace
     {
-        return Err(refused(own));
+        return Err(refused(&stem(own)));
     }
-    // The one replaced keeps its file, and its spelling.
+    // The one replaced keeps its file, and its spelling (its extension's too).
     let replaced = taken.is_some();
-    let name = taken.unwrap_or(name);
+    let file_name = taken.unwrap_or_else(|| format!("{name}.{PROJECT_EXTENSION}"));
+    let name = stem(&file_name);
     let dir = templates_dir().ok_or_else(|| Error::Io("no user data folder to keep templates in".into()))?;
-    let file = dir.join(format!("{name}.{PROJECT_EXTENSION}"));
+    let file = dir.join(&file_name);
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", file.display()));
     std::fs::create_dir_all(&dir).map_err(io)?;
     // What the plugins' own editors changed since they loaded, as Save keeps it, in a copy: the
@@ -1161,10 +1177,40 @@ mod tests {
         let saved = s.execute("file.saveAsTemplate", &json!({"name": "Capitals"}));
         assert_eq!(saved.is_err(), same_file, "{saved:?}");
         assert_eq!(std::fs::read(&capitals).unwrap(), b"mine");
+        if same_file {
+            // Replaced under another spelling, it is named, written and kept as the folder spells it.
+            assert_eq!(template_taken("capitals").as_deref(), Some("Capitals"));
+            let replaced = s.execute("file.saveAsTemplate", &json!({"name": "capitals", "replace": true})).unwrap();
+            assert_eq!((replaced["template"].as_str(), replaced["replaced"].as_bool()), (Some("Capitals"), Some(true)));
+            assert_ne!(std::fs::read(&capitals).unwrap(), b"mine");
+            let spelled: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name())
+                .filter(|f| f.to_string_lossy().to_lowercase().starts_with("capitals."))
+                .collect();
+            assert_eq!(spelled, [capitals.file_name().unwrap()]);
+        }
         for name in templates().into_iter().filter(|name| name == "Capitals") {
             std::fs::remove_file(dir.join(format!("{name}.{PROJECT_EXTENSION}"))).unwrap();
         }
         let _ = std::fs::remove_file(&capitals);
+    }
+
+    /// The file a name is taken by is found as the folder spells it, extension and all.
+    #[test]
+    fn a_taken_template_file_is_found_as_the_folder_spells_it() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-spelled-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let upper = format!("Mixing.{}", PROJECT_EXTENSION.to_uppercase());
+        std::fs::write(dir.join(&upper), b"mine").unwrap();
+        let found = spelled_in(&dir, &format!("mixing.{PROJECT_EXTENSION}"));
+        let other = spelled_in(&dir, &format!("mastering.{PROJECT_EXTENSION}"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found.as_deref(), Some(upper.as_str()));
+        assert_eq!(stem(&upper), "Mixing");
+        assert_eq!(stem(&format!("my.song.{PROJECT_EXTENSION}")), "my.song");
+        assert_eq!(other, None);
     }
 
     /// A file the folder's listing does not show is not written over either.
