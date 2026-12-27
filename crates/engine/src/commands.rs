@@ -170,7 +170,7 @@ pub const CORE: &[Command] = &[
     }),
     cmd("transport.mode", "Pattern / song mode", "", "L", "mode? (song|pattern; toggles when omitted)", transport_mode),
     cmd("channel.add", "Add channel", "", "", "kind? (plugin id), name?, sample? (path), preset?, at? (the row it takes; the end when omitted)", channel_add),
-    cmd("channel.remove", "Delete channel", "", "", MANY, |s, p| each(s, p, true, channel_remove)),
+    cmd("channel.remove", "Delete channel", "", "", MANY, channel_remove),
     cmd("channel.clone", "Clone channel", "", "", MANY, |s, p| each(s, p, true, channel_clone)),
     cmd("channel.move", "Move channel", "", "", "channel?, to", channel_move),
     cmd(
@@ -695,16 +695,27 @@ fn channel_add(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn channel_remove(s: &mut Session, p: &Value) -> Result<Value> {
-    let i = index(p, "channel", s.channel)?;
-    let id = s.project.channels.get(i).ok_or_else(|| missing("channel", i))?.id;
-    remove_channels(s, &[id]);
-    Ok(Value::Null)
+    let rows = crate::steps::targets(s, p)?;
+    if rows.is_empty() {
+        return Ok(json!({"channels": 0}));
+    }
+    // Resolve the rows before any of them move. The whole selection leaves the rack at once,
+    // so each arrangement and its automation need following only once.
+    let channels = &s.project.channels;
+    let focus = channels.get(s.channel).map(|c| c.id);
+    let ids = rows.iter().rev().map(|&i| channels.get(i).map(|c| c.id).ok_or_else(|| missing("channel", i))).collect::<Result<Vec<_>>>()?;
+    remove_channels(s, &ids);
+    if let Some(at) = s.project.channels.iter().position(|c| Some(c.id) == focus) {
+        s.channel = at;
+    }
+    Ok(if rows.len() == 1 { Value::Null } else { json!({"channels": rows.len()}) })
 }
 
 /// Takes the channels with the ids `gone` out of the project, and with them all that is theirs:
 /// their notes, their places in layers, their audio clips, and what drove them (automation clips
 /// and controller links).
 pub(crate) fn remove_channels(s: &mut Session, gone: &[u32]) {
+    let gone = gone.iter().copied().collect::<std::collections::HashSet<_>>();
     let was = channel_ids(s);
     let project = s.edit();
     project.channels.retain(|c| !gone.contains(&c.id));
@@ -1876,6 +1887,32 @@ mod tests {
         s.execute("playlist.setClip", &json!({"clips": [0, 1], "dlen": -960, "least": 96})).unwrap();
         let shorter = lens(&s);
         assert!(shorter[0] == 96 && shorter[1] == 48, "a shortening stops at a cell, or at a clip already shorter: {shorter:?}");
+    }
+
+    #[test]
+    fn deleting_channels_together_keeps_the_focus_and_removes_their_clips_in_one_step() {
+        let mut s = Session::default();
+        for channel in &mut s.edit().channels {
+            channel.plugin = Plugin::new(PluginKind::Sampler);
+        }
+        for channel in 0..4 {
+            s.execute("channel.step", &json!({"channel": channel, "step": 0})).unwrap();
+            s.execute("playlist.addClip", &json!({"audio": channel, "start": 0})).unwrap();
+        }
+        s.execute("channel.select", &json!({"channel": 2})).unwrap();
+        let before = s.project.clone();
+        let ids = channel_ids(&s);
+        assert_eq!(s.execute("channel.remove", &json!({"channels": []})).unwrap(), json!({"channels": 0}));
+        assert!(s.execute("channel.remove", &json!({"channels": [0, 9]})).is_err());
+        assert_eq!(s.project, before);
+
+        assert_eq!(s.execute("channel.remove", &json!({"channels": [3, 0, 3]})).unwrap(), json!({"channels": 2}));
+        assert_eq!((channel_ids(&s), s.channel), (vec![ids[1], ids[2]], 1));
+        assert_eq!(s.project.clips, before.clips[1..3]);
+        assert_eq!(s.project.patterns[0].notes.len(), 2);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project, before);
+        assert!(s.execute("channel.remove", &json!({"channel": 0})).unwrap().is_null());
     }
 
     #[test]
