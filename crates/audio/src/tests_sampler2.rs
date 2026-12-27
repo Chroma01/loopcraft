@@ -510,10 +510,8 @@ fn a_voice_turned_around_far_into_a_loop_counts_its_rounds_as_the_whole_does() {
         .into_iter()
         .flat_map(|mode| [4.0, 9.0, 30.0].into_iter().flat_map(move |frames| [0.1, 0.3, 0.7, 1.1, 2.3].map(|speed| (mode, frames, speed))))
     {
-        // (One of them is long: from its loop's ends its rounds repeat.)
-        let (len, starts) = if (mode, frames, speed) == (1.0, 4.0, 0.1) { (4_600_000, vec![1000, 4_500_007]) } else { (30_000, vec![1000, 5003, 19_000]) };
+        let len = 30_000;
         for cross in [0.0, 1000.0 / SR as f32] {
-            let starts = starts.iter().filter(|played| cross == 0.0 || **played < 1_000_000);
             let around = [(sm::LOOP, mode), (sm::LOOP_START, 0.0), (sm::LOOP_END, frames / 64.0), (sm::CROSSFADE, cross), (sm::ATTACK, 0.0)];
             let channel = Shot::held(vec![], &around).channel();
             let from = |played: usize| {
@@ -522,13 +520,69 @@ fn a_voice_turned_around_far_into_a_loop_counts_its_rounds_as_the_whole_does() {
                 std::iter::from_fn(move || voice.next()).take(len - played).map(|(l, _)| l).collect::<Vec<f32>>()
             };
             let whole = from(0);
-            for &played in starts {
+            for played in [1000, 5003, 19_000] {
                 // (Past the attack and the fades of the seams, which take many short rounds to settle.)
                 let (rest, want) = (from(played), &whole[played..]);
                 let what = format!("mode {mode}, {frames} frames crossed by {cross} at {speed} from {played}");
                 assert_eq!(rest.len(), want.len(), "{what}");
                 assert!(rest.iter().zip(want).skip(8000).all(|(a, b)| near(*a, *b, 0.001)), "{what}");
             }
+        }
+    }
+}
+
+/// The same minutes into the clip: a round of a ping-pong loop is a frame short of twice its length.
+#[test]
+fn a_voice_turned_around_minutes_into_a_long_sample_plays_what_the_whole_does() {
+    const RATE: u32 = 48_000;
+    let seconds = |secs: usize| secs * RATE as usize;
+    let sample: Vec<f32> = (0..seconds(64)).map(|i| (i % 1499) as f32 / 1499.0).collect();
+    let mut bank = SampleBank::new();
+    bank.insert("s".into(), Arc::new(AudioBuffer { sample_rate: RATE, channels: vec![sample] }));
+    for (mode, end) in [(2.0, 1.0 / 2048.0), (1.0, 1.0 / 2048.0), (2.0, 1.0), (1.0, 1.0)] {
+        let channel = Shot::held(vec![], &[(sm::LOOP, mode), (sm::LOOP_START, 0.0), (sm::LOOP_END, end), (sm::ATTACK, 0.0)]).channel();
+        let from = |played: usize| {
+            let mut voice = Voice::new(0, &channel, &bank, None, RATE as f32, 60, 1.0, 0.0, 0, f64::INFINITY, 0.0).unwrap();
+            voice.reverse(0, (played as f64, 0.0), seconds(200) as f64);
+            std::iter::from_fn(move || voice.next()).map(|(l, _)| l)
+        };
+        let settled = 8000;
+        let rest = from(seconds(96)).skip(settled).take(4000);
+        let want = from(0).skip(seconds(96) + settled).take(4000);
+        assert!(rest.zip(want).all(|(a, b)| near(a, b, 0.001)), "mode {mode} up to {end}");
+    }
+}
+
+/// A clip of any length turned around on a sampler that plays backwards itself, round a loop:
+/// where it starts then is no whole frame, and still a place it plays.
+#[test]
+fn a_voice_turned_around_twice_is_heard_whatever_its_length() {
+    let mut bank = SampleBank::new();
+    bank.insert("s".into(), Arc::new(AudioBuffer { sample_rate: SR, channels: vec![vec![0.5; 200_000]] }));
+    for mode in [0.0, 1.0, 2.0] {
+        let channel = Shot::held(vec![], &[(sm::LOOP, mode), (sm::REVERSE, 1.0), (sm::ATTACK, 0.0)]).channel();
+        for bpm in 60..=180 {
+            let len = 60.0 * SR as f64 / f64::from(bpm);
+            let mut voice = Voice::new(0, &channel, &bank, None, SR as f32, 60, 1.0, 0.0, 0, f64::INFINITY, 0.0).unwrap();
+            voice.reverse(0, (0.0, 0.0), len);
+            let heard = std::iter::from_fn(|| voice.next()).take(1000).filter(|(l, _)| l.abs() > 0.1).count();
+            assert!(heard > 900, "loop mode {mode} at {bpm} BPM: {heard} frames");
+        }
+    }
+}
+
+/// A loop shorter than a step of the note, from the very start of the region, which lies between frames.
+#[test]
+fn a_note_far_above_its_key_stays_in_a_loop_at_the_start_of_its_region() {
+    let frames = 2_000_003;
+    let mut bank = SampleBank::new();
+    bank.insert("s".into(), Arc::new(AudioBuffer { sample_rate: SR, channels: vec![vec![0.5; frames]] }));
+    for mode in [1.0, 2.0] {
+        for start in (1..200).map(|i| i as f32 * 0.001_234_5) {
+            let around = [(sm::LOOP, mode), (sm::START, start), (sm::LOOP_START, start), (sm::LOOP_END, start + 6.0 / frames as f32)];
+            let channel = Shot::held(vec![], &around).channel();
+            let mut voice = Voice::new(0, &channel, &bank, None, SR as f32, 112, 1.0, 0.0, 0, f64::INFINITY, 0.0).unwrap();
+            assert_eq!(std::iter::from_fn(|| voice.next()).take(1000).count(), 1000, "loop mode {mode} from {start}");
         }
     }
 }

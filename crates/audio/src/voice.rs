@@ -12,6 +12,7 @@ use loopcraft_project::{granular as gr, piano, strings as sg};
 
 use crate::additive::{Partials, Strike};
 use crate::granular::Grains;
+use crate::rounds::Rounds;
 use crate::sculpt::{Sculpt, drawn};
 use crate::strings::{Ensemble, Tone};
 use crate::wavetable::Scanner;
@@ -75,8 +76,11 @@ const ACCENT_SWEEP: f32 = 2.0;
 const ACCENT_FEEDBACK: f32 = 0.3;
 const ACCENT_LEVEL: f32 = 0.5;
 
-/// The frames that a looping voice is followed through to find where it is after a while.
-const FOLLOWED: f64 = 2_000_000.0;
+/// How many times a grid to add to a number, and take away again, to round it to that grid.
+const ROUNDS_TO_GRID: f64 = 1.5 * (1_u64 << 52) as f64;
+
+/// The most steps, and the furthest places in steps of the grid, that a read head is skipped ahead by.
+const FURTHEST: f64 = (1_u64 << 62) as f64;
 
 /// What a read head plays of its buffer.
 struct Cut {
@@ -151,6 +155,9 @@ struct Playhead {
     span: (f64, f64),
     /// The loop region in source frames, and whether it bounces (ping-pong) instead of wrapping.
     looped: Option<(f64, f64, bool)>,
+    /// What every place a looping head has or gets to is a multiple of (0 = anything): coarse
+    /// enough that they add up exactly, so that [`Playhead::skip`] can tell where it gets to.
+    grid: f64,
     gain: f32,
     /// The last frame put out, and what is left of the step at the last loop wrap: the jump per
     /// side and how much of it is still applied (1 → 0). Fading the step out instead of
@@ -211,6 +218,18 @@ pub fn clip_scatter(p: &Plugin) -> (f64, f64) {
     (if wobble == 0.0 { 1.0 } else { detune(wobble, seed) }, f64::from(roam) * f64::from(drawn(seed)))
 }
 
+/// The finest grid on which places in a buffer of `frames`, and twice as far, add up exactly.
+fn fineness(frames: usize) -> f64 {
+    frames.next_power_of_two() as f64 / (1_u64 << 50) as f64
+}
+
+/// `x` rounded to a multiple of `grid`, a power of two (0 = left as it is).
+#[inline]
+fn on_grid(x: f64, grid: f64) -> f64 {
+    let far = grid * ROUNDS_TO_GRID;
+    (x + far) - far
+}
+
 impl Playhead {
     /// The sampler's finer points, for a note at `vel` (0..1, and as struck): how it reads
     /// between frames, the crossfade of its loop, where in the region it starts, and how much of
@@ -218,12 +237,13 @@ impl Playhead {
     fn refine(&mut self, p: &Plugin, vel: f32, struck: f32) {
         self.cubic = p.get(sampler::INTERPOLATION) >= 0.5;
         if let Some((a, b, false)) = self.looped {
-            self.cross = (f64::from(p.get(sampler::CROSSFADE)) / 1000.0 * f64::from(self.buf.sample_rate)).min((b - a) / 2.0);
+            let cross = f64::from(p.get(sampler::CROSSFADE)) / 1000.0 * f64::from(self.buf.sample_rate);
+            self.cross = on_grid(cross.min((b - a) / 2.0), self.grid);
         }
         let (room, forwards) = (self.span.1 - self.span.0, self.step.signum());
         let into = f64::from(p.get(sampler::VEL_START) * (1.0 - vel)) * room;
         if into > 0.0 {
-            self.pos += forwards * into;
+            self.pos += on_grid(forwards * into, self.grid);
         }
         self.home = self.pos;
         self.roam = forwards * f64::from(p.get(sampler::RANDOM_START)) * (room - into).max(0.0);
@@ -239,7 +259,7 @@ impl Playhead {
     /// sampler asks for either. Before the note's first frame.
     fn scatter(&mut self, seed: u32) {
         if self.roam != 0.0 {
-            self.pos = self.home + self.roam * f64::from(drawn(seed));
+            self.pos = self.home + on_grid(self.roam * f64::from(drawn(seed)), self.grid);
         }
         if self.wobble != 0.0 {
             self.step = self.pace * detune(self.wobble, seed);
@@ -261,7 +281,7 @@ impl Playhead {
         let (begun, step) = (self.pos, self.step * ratio);
         self.step = -self.step;
         if (self.span.0..self.span.1).contains(&begun) {
-            let end = (begun + len * step).clamp(self.span.0 - 1.0, self.span.1);
+            let end = on_grid(begun + len * step, self.grid).clamp(self.span.0 - 1.0, self.span.1);
             self.span = if step > 0.0 { (begun, end) } else { (end + 1.0, begun + 1.0) };
             let start = end - step.signum();
             // A head that starts past the loop runs away from it: it would be taken to have crossed
@@ -273,46 +293,26 @@ impl Playhead {
     }
 
     /// Moves the head to where it is after `frames` output frames at `ratio` times its step, round
-    /// its loop as [`Playhead::next`] goes: frame by frame, so that both round alike.
-    fn skip(&mut self, mut frames: f64, ratio: f64) {
-        let Some((a, b, bounce)) = self.looped.filter(|_| self.step * ratio != 0.0) else {
-            self.pos += self.step * ratio * frames;
+    /// its loop as [`Playhead::next`] goes. However many they are, this takes no longer.
+    fn skip(&mut self, frames: f64, ratio: f64) {
+        let step = on_grid(self.step * ratio, self.grid);
+        let Some((a, b, bounce)) = self.looped.filter(|_| step != 0.0 && !step.is_nan() && self.pos.is_finite()) else {
+            self.pos += step * frames;
             return;
         };
-        let mut far = frames - FOLLOWED;
-        let mut laps = [None; 2];
-        while frames >= 1.0 {
-            if self.step > 0.0 && self.pos >= b || self.step < 0.0 && self.pos < a {
-                self.go_round((a, b, bounce));
-                // From an end of the loop each lap is like the last one that left it the same way.
-                if self.pos == a || self.pos == b - 1.0 {
-                    let lap = &mut laps[usize::from(self.step > 0.0)];
-                    match *lap {
-                        Some((from, left)) if from == self.pos => {
-                            frames %= f64::max(left - frames, 1.0);
-                            far = 0.0;
-                        }
-                        _ => *lap = Some((self.pos, frames)),
-                    }
-                }
-                // Where none repeats for long, the rest count as long as the loop.
-                if frames < far {
-                    frames %= (if bounce { 2.0 * (b - a) } else { b - a - self.cross }) / (self.step * ratio).abs();
-                    far = 0.0;
-                }
-                if frames < 1.0 {
-                    break;
-                }
-            }
-            if !(self.span.0..self.span.1).contains(&self.pos) {
-                // Not a number: the voice ends.
-                self.pos = f64::NAN;
-                return;
-            }
-            self.pos += self.step * ratio;
-            frames -= 1.0;
+        let units = |place: f64| (place / self.grid).clamp(-FURTHEST, FURTHEST) as i128;
+        let rounds =
+            Rounds { edges: (units(a), units(b)), cross: units(self.cross), bounce, span: (units(self.span.0), units(self.span.1)), frame: units(1.0) };
+        let whole = frames.clamp(0.0, FURTHEST).floor();
+        let Some((pos, on)) = rounds.after((units(self.pos), units(step)), whole as i128) else {
+            // Not a number: the voice ends.
+            self.pos = f64::NAN;
+            return;
+        };
+        if on.signum() as f64 != step.signum() {
+            self.step = -self.step;
         }
-        self.pos += self.step * ratio * frames;
+        self.pos = pos as f64 * self.grid + on_grid(self.step * ratio * (frames - whole), self.grid);
     }
 
     /// Takes the head, past an edge of its loop, to where the loop goes on.
@@ -334,6 +334,7 @@ impl Playhead {
         let rate = f64::from(buf.sample_rate);
         self.step = self.step.abs() * rate / f64::from(self.buf.sample_rate.max(1));
         (self.span, self.pos, self.looped) = ((0.0, buf.frames() as f64), secs.max(0.0) * rate, None);
+        self.grid = 0.0;
         self.fade_out = if self.step > 0.0 { f64::from(self.fade) / self.step } else { 0.0 };
         self.buf = buf;
     }
@@ -347,14 +348,19 @@ impl Playhead {
             ms if ms > 0.0 => 1000.0 / (ms * sr),
             _ => 0.0,
         };
+        // A loop needs at least two frames to go around.
+        let looped = cut.looped.filter(|(a, b, _)| b - a >= 2.0);
+        let grid = if looped.is_some() { fineness(buf.frames()) } else { 0.0 };
+        let on_grid = |place: f64| on_grid(place, grid);
+        let (span, skip) = ((on_grid(span.0), on_grid(span.1)), on_grid(skip));
         let (pos, step) = if reverse { (span.1 - 1.0 - skip, -speed) } else { (span.0 + skip, speed) };
         Playhead {
             buf,
             pos,
             step,
             span,
-            // A loop needs at least two frames to go around.
-            looped: cut.looped.filter(|(a, b, _)| b - a >= 2.0),
+            looped: looped.map(|(a, b, bounce)| (on_grid(a), on_grid(b), bounce)),
+            grid,
             gain: cut.gain,
             last: (0.0, 0.0),
             seam: (0.0, 0.0, 0.0),
@@ -412,7 +418,7 @@ impl Playhead {
             gain *= (self.age * self.fade).min(out).min(1.0);
             self.age += 1.0;
         }
-        self.pos += self.step * f64::from(bend);
+        self.pos += on_grid(self.step * f64::from(bend), self.grid);
         Some((l * gain, r * gain))
     }
 }

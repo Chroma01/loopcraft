@@ -30,6 +30,7 @@ mod offline;
 mod pdc;
 pub mod perform;
 pub mod realtime;
+mod rounds;
 mod sculpt;
 mod slicer;
 mod stretch;
