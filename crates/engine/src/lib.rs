@@ -368,6 +368,7 @@ fn shown_in_panels(a: &Project, b: &Project) -> (bool, bool) {
         play_cut_notes,
         // The file's own, and the playlist's.
         version: _,
+        read_in_part: _,
         title: _,
         info: _,
         tracks: _,
