@@ -568,7 +568,8 @@ fn file_save_as(s: &mut Session, p: &Value) -> Result<Value> {
     file_save(s, p)
 }
 
-fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
+/// Where [`file_save`] writes the project.
+fn save_path(s: &Session, p: &Value) -> Result<String> {
     let mut path = match p.get("path") {
         None | Some(Value::Null) => s.path.clone().ok_or_else(|| Error::BadParam("'path' is required for a project that was never saved".into()))?,
         // A path that is given but is none is an error, not a save in place.
@@ -577,6 +578,11 @@ fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
     if std::path::Path::new(&path).extension().is_none() {
         path = format!("{path}.{PROJECT_EXTENSION}");
     }
+    Ok(path)
+}
+
+fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
+    let path = save_path(s, p)?;
     let json = project_bytes(s)?;
     // The file this save replaces is kept as a backup first.
     let out = crate::workspace::back_up(&path);
@@ -585,8 +591,24 @@ fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(finish_save(s, path, out))
 }
 
-fn project_bytes(s: &mut Session) -> Result<Vec<u8>> {
-    crate::hosting::store_states(s);
+/// The commands that write the project file. The session stores the installed plugins' current
+/// state into the open project before it runs one, outside the step the command is compared with,
+/// so the file holds what is heard without that counting as an edit.
+const SAVES: [&str; 3] = ["file.save", "file.saveAs", "file.saveNewVersion"];
+
+/// Whether command `id` with `params` is one of [`SAVES`] and has a file to write to: without one
+/// it is refused, and no installed plugin is asked for its state.
+pub(crate) fn saves(s: &Session, id: &str, params: &Value) -> bool {
+    SAVES.contains(&id)
+        && match id {
+            "file.save" => save_path(s, params).is_ok(),
+            "file.saveAs" => path_of(params).is_ok(),
+            _ => s.path.is_some(),
+        }
+}
+
+/// The project as saved: the session has stored the plugins' state into it (see [`SAVES`]).
+fn project_bytes(s: &Session) -> Result<Vec<u8>> {
     serde_json::to_vec_pretty(&*s.project).map_err(|e| Error::Io(e.to_string()))
 }
 
