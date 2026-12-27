@@ -4,6 +4,8 @@
 //! not know was left out"); what named a part left out is cleared by the same pass. A file of this
 //! version or an older one is held to the format as it stands: one it does not fit is damaged.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 
@@ -174,11 +176,19 @@ impl LeftOut {
         // A parameter of an instrument this version does not know is none of the Sampler in its
         // place: what drove one drives nothing, which `sanitise` then clears. The channel's own
         // volume, pan, pitch and settings stay driven. A target goes to the first channel of its id.
-        let rows: Vec<usize> = self.stood_in.iter().map(|row| row - self.channels.partition_point(|gone| gone < row)).collect();
-        let stood_in = |id: u32| project.channels.iter().position(|c| c.id == id).is_some_and(|row| rows.contains(&row));
+        let mut stood = vec![false; project.channels.len()];
+        for row in self.stood_in.iter().map(|row| row - self.channels.partition_point(|gone| gone < row)) {
+            if let Some(stood) = stood.get_mut(row) {
+                *stood = true;
+            }
+        }
+        let mut first: HashMap<u32, bool> = HashMap::with_capacity(stood.len());
+        for (channel, stood) in project.channels.iter().zip(stood) {
+            first.entry(channel.id).or_insert(stood);
+        }
         let unplug = |target: &mut Target| {
             if let Target::ChannelParam { channel, param } = target
-                && stood_in(*channel)
+                && first.get(channel) == Some(&true)
             {
                 *param = usize::MAX;
             }
@@ -305,6 +315,31 @@ mod tests {
             assert!(opened.controllers.is_empty(), "version {version}: {:?}", opened.controllers);
             assert_eq!((opened.surface.len(), &opened.surface[0].target), (1, &None), "version {version}");
         }
+    }
+
+    /// Many channels with an unknown instrument and many curves on a known one: each target is
+    /// looked up once, not by scanning the rack, and the known channel stays driven.
+    #[test]
+    fn many_stand_ins_and_many_curves_open_in_time() {
+        const MANY: usize = 40_000;
+        let mut p = Project::default();
+        let template = p.channels[0].clone();
+        p.channels = (0..=MANY as u32).map(|id| crate::Channel { id: id + 1, ..template.clone() }).collect();
+        p.automation = (0..MANY).map(|_| curve("known", Target::ChannelParam { channel: 1, param: 0 })).collect();
+        p.automation.push(curve("unknown", Target::ChannelParam { channel: 2, param: 0 }));
+        let unknown = newer(&p, |doc| {
+            for channel in &mut doc["channels"].as_array_mut().unwrap()[1..] {
+                channel["plugin"]["kind"] = json!("future-synth");
+            }
+        });
+        let started = std::time::Instant::now();
+        let opened = Project::from_json(&unknown).unwrap_or_else(|e| panic!("refused: {e}"));
+        let took = started.elapsed();
+        assert_eq!(opened.channels.len(), MANY + 1);
+        let known = opened.automation.iter().filter(|c| c.target == Target::ChannelParam { channel: 1, param: 0 }).count();
+        assert_eq!(known, MANY, "the curves of the known channel stay connected");
+        assert_eq!(opened.automation.last().map(|c| c.target.clone()), Some(Target::ChannelParam { channel: 2, param: usize::MAX }));
+        assert!(took < std::time::Duration::from_secs(60), "took {took:?}");
     }
 
     /// Places are counted within their own mixer track, past every one left out before them.
