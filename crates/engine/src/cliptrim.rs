@@ -195,6 +195,11 @@ impl Session {
     /// `clip` without its untrimmed play where it plays the same without.
     fn simplest(&self, clip: &Clip) -> Clip {
         let Some(play) = self.backwards(clip) else { return clip.clone() };
+        let trimmed = clip.untrimmed() != Untrimmed { lead: 0.0, len: f64::from(clip.len) };
+        // (It may start past the end of a missing sample, which only shows once that is back.)
+        if trimmed && self.clip_audio(clip).is_none() {
+            return clip.clone();
+        }
         let ends = self.position(&play, clip.end());
         let offsets = [Some(clip.offset), whole_tick(ends - play.shift).filter(|end| *end > clip.offset)];
         let plain = offsets.into_iter().flatten().map(|offset| Clip { offset, audio: AudioProps { untrimmed: None, ..clip.audio }, ..clip.clone() });
@@ -1096,6 +1101,25 @@ mod tests {
         run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": 3 * BEAT / 2}));
         let first = s.project.clips.iter().find(|part| part.start == clip.start).unwrap();
         assert_eq!(first.audio.untrimmed, clip.audio.untrimmed);
+    }
+
+    #[test]
+    fn a_reversed_clip_trimmed_without_its_sample_plays_the_rest_where_it_was_once_it_is_back() {
+        // The clip outlasts its three seconds of sample by one.
+        for (offset, at) in [(0, 2 * BEAT), (0, 5 * BEAT / 2), (48, 2 * BEAT)] {
+            let mut s = later_clip(4 * BEAT, &[]);
+            s.edit().clips[0].offset = offset;
+            let (whole, before) = (s.project.clips[0].clone(), played(&s));
+            let sample = std::mem::replace(&mut s.edit().channels.last_mut().unwrap().plugin.sample, "gone.wav".into());
+            let trims = [s.trim_start(&whole, at, 1), s.trim_end(&whole, at, 1), s.trim_start(&whole, whole.start, 1)];
+            s.edit().channels.last_mut().unwrap().plugin.sample = sample;
+            assert_eq!(trims[2], whole, "nothing was trimmed off it");
+            for (cut, beats) in trims.into_iter().zip([at as f64 / 96.0..3.4, 1.0..at as f64 / 96.0]) {
+                s.edit().clips[0] = cut;
+                let off = difference(&s, &before, beats);
+                assert!(off < 0.01, "offset {offset}, trimmed at {at}: {off}, {:?}", s.project.clips[0]);
+            }
+        }
     }
 
     #[test]

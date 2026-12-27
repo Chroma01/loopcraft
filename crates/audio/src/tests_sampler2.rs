@@ -500,6 +500,39 @@ fn a_voice_turned_around_far_into_a_tiny_ping_pong_loop_plays_what_the_whole_doe
     }
 }
 
+/// The same at speeds that add up with rounding noise, where a round can take a frame more or less.
+#[test]
+fn a_voice_turned_around_far_into_a_loop_counts_its_rounds_as_the_whole_does() {
+    let sample: Vec<f32> = (0..64).map(|i| (i * 7 % 64) as f32 / 64.0).collect();
+    let mut bank = SampleBank::new();
+    bank.insert("s".into(), Arc::new(AudioBuffer { sample_rate: SR, channels: vec![sample] }));
+    for (mode, frames, speed) in [1.0, 2.0]
+        .into_iter()
+        .flat_map(|mode| [4.0, 9.0, 30.0].into_iter().flat_map(move |frames| [0.1, 0.3, 0.7, 1.1, 2.3].map(|speed| (mode, frames, speed))))
+    {
+        // (One of them is long: from its loop's ends its rounds repeat.)
+        let (len, starts) = if (mode, frames, speed) == (1.0, 4.0, 0.1) { (4_600_000, vec![1000, 4_500_007]) } else { (30_000, vec![1000, 5003, 19_000]) };
+        for cross in [0.0, 1000.0 / SR as f32] {
+            let starts = starts.iter().filter(|played| cross == 0.0 || **played < 1_000_000);
+            let around = [(sm::LOOP, mode), (sm::LOOP_START, 0.0), (sm::LOOP_END, frames / 64.0), (sm::CROSSFADE, cross), (sm::ATTACK, 0.0)];
+            let channel = Shot::held(vec![], &around).channel();
+            let from = |played: usize| {
+                let mut voice = Voice::new(0, &channel, &bank, None, SR as f32 / speed, 60, 1.0, 0.0, 0, f64::INFINITY, 0.0).unwrap();
+                voice.reverse(0, (played as f64, 0.0), len as f64);
+                std::iter::from_fn(move || voice.next()).take(len - played).map(|(l, _)| l).collect::<Vec<f32>>()
+            };
+            let whole = from(0);
+            for &played in starts {
+                // (Past the attack and the fades of the seams, which take many short rounds to settle.)
+                let (rest, want) = (from(played), &whole[played..]);
+                let what = format!("mode {mode}, {frames} frames crossed by {cross} at {speed} from {played}");
+                assert_eq!(rest.len(), want.len(), "{what}");
+                assert!(rest.iter().zip(want).skip(8000).all(|(a, b)| near(*a, *b, 0.001)), "{what}");
+            }
+        }
+    }
+}
+
 /// What the shaping costs: an eight-note chord of the plain sampler and of one with everything
 /// on, in milliseconds of one core per second of audio (see [`super::bench`]).
 #[test]

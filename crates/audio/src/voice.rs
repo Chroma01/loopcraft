@@ -75,8 +75,8 @@ const ACCENT_SWEEP: f32 = 2.0;
 const ACCENT_FEEDBACK: f32 = 0.3;
 const ACCENT_LEVEL: f32 = 0.5;
 
-/// The rounds of a loop that are followed one by one to find where it is after a while.
-const MAX_LAPS: usize = 1000;
+/// The frames that a looping voice is followed through to find where it is after a while.
+const FOLLOWED: f64 = 2_000_000.0;
 
 /// What a read head plays of its buffer.
 struct Cut {
@@ -273,53 +273,46 @@ impl Playhead {
     }
 
     /// Moves the head to where it is after `frames` output frames at `ratio` times its step, round
-    /// its loop as [`Playhead::next`] goes.
+    /// its loop as [`Playhead::next`] goes: frame by frame, so that both round alike.
     fn skip(&mut self, mut frames: f64, ratio: f64) {
-        let pace = (self.step * ratio).abs();
-        let Some((a, b, bounce)) = self.looped.filter(|_| pace > 0.0) else {
+        let Some((a, b, bounce)) = self.looped.filter(|_| self.step * ratio != 0.0) else {
             self.pos += self.step * ratio * frames;
             return;
         };
+        let mut far = frames - FOLLOWED;
         let mut laps = [None; 2];
-        for round in 0.. {
-            // The frames until it is past the loop's edge, the last of them still inside.
-            let up = self.step > 0.0;
-            let room = if up { ((b - self.pos) / pace).ceil() } else { ((self.pos - a) / pace).floor() + 1.0 }.max(0.0);
-            if frames < room {
-                self.pos += self.step.signum() * pace * frames;
-                return;
+        while frames >= 1.0 {
+            if self.step > 0.0 && self.pos >= b || self.step < 0.0 && self.pos < a {
+                self.go_round((a, b, bounce));
+                // From an end of the loop each lap is like the last one that left it the same way.
+                if self.pos == a || self.pos == b - 1.0 {
+                    let lap = &mut laps[usize::from(self.step > 0.0)];
+                    match *lap {
+                        Some((from, left)) if from == self.pos => {
+                            frames %= f64::max(left - frames, 1.0);
+                            far = 0.0;
+                        }
+                        _ => *lap = Some((self.pos, frames)),
+                    }
+                }
+                // Where none repeats for long, the rest count as long as the loop.
+                if frames < far {
+                    frames %= (if bounce { 2.0 * (b - a) } else { b - a - self.cross }) / (self.step * ratio).abs();
+                    far = 0.0;
+                }
+                if frames < 1.0 {
+                    break;
+                }
             }
-            let last = self.pos + self.step.signum() * pace * (room - 1.0);
-            // (Rounding noise takes it no further than the edge.)
-            let last = if room < 1.0 {
-                last
-            } else if up {
-                last.min(b.next_down())
-            } else {
-                last.max(a)
-            };
-            self.pos = last + self.step.signum() * pace;
-            frames -= room;
-            let ended = room > 0.0 && !(self.span.0..self.span.1).contains(&last);
-            self.go_round((a, b, bounce));
-            if ended || !(self.span.0..self.span.1).contains(&self.pos) {
+            if !(self.span.0..self.span.1).contains(&self.pos) {
                 // Not a number: the voice ends.
                 self.pos = f64::NAN;
                 return;
             }
-            // From an end of the loop each lap is like the last one that left it the same way. Where
-            // none is found to repeat, every lap counts as long as the loop.
-            if self.pos == a || self.pos == b - 1.0 {
-                let lap = &mut laps[usize::from(self.step > 0.0)];
-                match *lap {
-                    Some((from, left)) if from == self.pos => frames %= f64::max(left - frames, 1.0),
-                    _ => *lap = Some((self.pos, frames)),
-                }
-            }
-            if round == MAX_LAPS {
-                frames %= (if bounce { 2.0 * (b - a) } else { b - a - self.cross }) / pace;
-            }
+            self.pos += self.step * ratio;
+            frames -= 1.0;
         }
+        self.pos += self.step * ratio * frames;
     }
 
     /// Takes the head, past an edge of its loop, to where the loop goes on.

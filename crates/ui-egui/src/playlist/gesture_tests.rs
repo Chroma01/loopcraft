@@ -425,8 +425,10 @@ fn a_reversed_clip_slides_its_sample_the_way_the_pointer_goes() {
 
 #[test]
 fn dragging_an_edge_of_a_reversed_clip_cuts_the_sound_at_that_edge() {
-    let mut rig = crate::rig::Rig::with(Session::default(), 0.1);
-    let channel = rig.run("channel.add", json!({"kind": "sampler"}))["channel"].clone();
+    let mut session = Session::default();
+    session.add_sample("take.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![vec![0.4; 24_000]] });
+    let mut rig = crate::rig::Rig::with(session, 0.1);
+    let channel = rig.run("channel.add", json!({"kind": "sampler", "sample": "take.wav"}))["channel"].clone();
     rig.run("playlist.addClip", json!({"audio": channel, "start": 0, "len": 384}));
     rig.run("playlist.clipProps", json!({"clip": 0, "reversed": true}));
     let shape = |rig: &crate::rig::Rig| rig.app().session.project.clips.iter().map(|c| (c.start, c.len, c.offset)).collect::<Vec<_>>();
