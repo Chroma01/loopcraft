@@ -7,7 +7,7 @@
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 
-use crate::{AutomationClip, Channel, Clip, ClipSource, ControllerLink, EffectSlot, Marker, Project, SurfaceControl, Target, VERSION};
+use crate::{AutomationClip, Channel, Clip, ClipSource, ControllerLink, EffectSlot, Marker, Plugin, PluginKind, Project, SurfaceControl, Target, VERSION};
 
 impl Project {
     /// Reads a project file: open, a backup, a package, a template. Fails for what is no project, and for
@@ -18,12 +18,18 @@ impl Project {
             Err(e) => e,
         };
         let Ok(mut doc) = serde_json::from_slice::<Value>(bytes) else { return Err(strict) };
-        if doc.get("version").and_then(Value::as_u64).is_none_or(|version| version <= u64::from(VERSION)) {
+        let Some(version) = doc.get("version").and_then(Value::as_u64).filter(|version| *version >= u64::from(VERSION)) else {
+            return Err(strict);
+        };
+        let mut left = LeftOut::take(&mut doc);
+        // A later build can add an instrument, an effect or another kind without a new format
+        // number: in a file of this format only a name this version does not know is left out.
+        if version == u64::from(VERSION) && left.damaged {
             return Err(strict);
         }
-        let left = LeftOut::take(&mut doc);
         let Ok(mut project) = serde_json::from_value::<Project>(doc) else { return Err(strict) };
         left.follow(&mut project);
+        project.read_in_part = Some(std::mem::take(&mut left.notes));
         Ok(project)
     }
 }
@@ -36,17 +42,27 @@ struct LeftOut {
     slots: Vec<(usize, usize)>,
     /// The automation clips left out, in order.
     automation: Vec<usize>,
+    /// Whether an element did not fit for another reason than a name this version does not know.
+    damaged: bool,
+    /// What the user is told beyond "what this one does not know was left out".
+    notes: Vec<String>,
 }
 
 fn fits<T: DeserializeOwned>(value: &Value) -> bool {
     T::deserialize(value).is_ok()
 }
 
+/// Whether `value` is a `T` but for a name (an instrument, an effect, a target…) this version does not know.
+fn unknown<T: DeserializeOwned>(value: &Value) -> bool {
+    T::deserialize(value).is_err_and(|e| e.to_string().starts_with("unknown variant"))
+}
+
 /// Leaves out of the list at `key` each element that is no `T` once `repair` has had its go at it; returns the places of those left out.
-fn keep<T: DeserializeOwned>(doc: &mut Value, key: &str, repair: impl Fn(&mut Value)) -> Vec<usize> {
+fn keep<T: DeserializeOwned>(doc: &mut Value, key: &str, repair: impl Fn(&mut Value), damaged: &mut bool) -> Vec<usize> {
     let Some(Value::Array(items)) = doc.get_mut(key) else { return Vec::new() };
     let (mut gone, mut at) = (Vec::new(), 0);
     items.retain_mut(|item| {
+        *damaged |= !fits::<T>(item) && !unknown::<T>(item);
         repair(item);
         let fits = fits::<T>(item);
         if !fits {
@@ -78,27 +94,46 @@ fn effect(item: &mut Value) {
 
 fn as_is(_: &mut Value) {}
 
+/// A channel whose instrument this version does not know keeps its place, its notes, its clips and
+/// what drives it: muted, with a Sampler in the instrument's place. Returns what to tell the user.
+fn stand_in(channel: &mut Value) -> Option<String> {
+    if fits::<Channel>(channel) || channel.get("plugin").is_none_or(|plugin| !unknown::<Plugin>(plugin)) {
+        return None;
+    }
+    let mut kept = channel.clone();
+    kept["plugin"] = serde_json::to_value(Plugin::new(PluginKind::Sampler)).ok()?;
+    kept["muted"] = Value::Bool(true);
+    let name = Channel::deserialize(&kept).ok()?.name;
+    *channel = kept;
+    Some(format!("the channel '{name}' plays an instrument this LoopCraft does not know: it is muted, with its notes, and a Sampler in its place"))
+}
+
 impl LeftOut {
     fn take(doc: &mut Value) -> Self {
-        let channels = keep::<Channel>(doc, "channels", as_is);
+        let mut damaged = false;
+        let mut notes = Vec::new();
+        if let Some(Value::Array(channels)) = doc.get_mut("channels") {
+            notes.extend(channels.iter_mut().filter_map(stand_in));
+        }
+        let channels = keep::<Channel>(doc, "channels", as_is, &mut damaged);
         let mut slots = Vec::new();
         if let Some(Value::Array(mixer)) = doc.get_mut("mixer") {
             for (insert, track) in mixer.iter_mut().enumerate() {
-                slots.extend(keep::<EffectSlot>(track, "effects", effect).into_iter().map(|slot| (insert, slot)));
+                slots.extend(keep::<EffectSlot>(track, "effects", effect, &mut damaged).into_iter().map(|slot| (insert, slot)));
             }
         }
-        let automation = keep::<AutomationClip>(doc, "automation", as_is);
-        keep::<ControllerLink>(doc, "controllers", as_is);
-        keep::<SurfaceControl>(doc, "surface", unlink);
-        keep::<Clip>(doc, "clips", as_is);
-        keep::<Marker>(doc, "markers", as_is);
+        let automation = keep::<AutomationClip>(doc, "automation", as_is, &mut damaged);
+        keep::<ControllerLink>(doc, "controllers", as_is, &mut damaged);
+        keep::<SurfaceControl>(doc, "surface", unlink, &mut damaged);
+        keep::<Clip>(doc, "clips", as_is, &mut damaged);
+        keep::<Marker>(doc, "markers", as_is, &mut damaged);
         if let Some(Value::Array(arrangements)) = doc.get_mut("arrangements") {
             for arrangement in arrangements {
-                keep::<Clip>(arrangement, "clips", as_is);
-                keep::<Marker>(arrangement, "markers", as_is);
+                keep::<Clip>(arrangement, "clips", as_is, &mut damaged);
+                keep::<Marker>(arrangement, "markers", as_is, &mut damaged);
             }
         }
-        LeftOut { channels, slots, automation }
+        LeftOut { channels, slots, automation, damaged, notes }
     }
 
     /// Renumbers what names an effect slot or an automation clip by its place, so it names the same
@@ -145,7 +180,7 @@ impl LeftOut {
 mod tests {
     use serde_json::json;
 
-    use crate::{AutomationClip, Clip, ClipSource, EffectSlot, Plugin, PluginKind, Project, Target, VERSION};
+    use crate::{AutomationClip, Clip, ClipSource, EffectSlot, Note, Plugin, PluginKind, Project, Target, VERSION};
 
     fn newer(project: &Project, change: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
         let mut doc = serde_json::to_value(project).unwrap();
@@ -162,8 +197,9 @@ mod tests {
         AutomationClip { name: name.into(), target, ..AutomationClip::default() }
     }
 
-    /// An unknown instrument, effect, clip source and automation target are each left out on their
-    /// own, and what named them by their place is renumbered or cleared, not pointed at another.
+    /// An unknown effect, clip source and automation target are each left out on their own, and
+    /// what named them by their place is renumbered or cleared, not pointed at another. The channel
+    /// of an unknown instrument stays, muted, and so does what drives it.
     #[test]
     fn a_newer_file_loses_only_what_this_version_does_not_know() {
         let mut p = Project::default();
@@ -188,15 +224,37 @@ mod tests {
         let warnings = opened.sanitise();
         assert!(warnings.iter().any(|w| w.contains("newer LoopCraft")), "{warnings:?}");
 
-        assert_eq!(opened.channels.len() + 1, p.channels.len(), "only the unknown instrument is left out");
-        assert!(opened.channels.iter().all(|c| c.id != last));
+        assert_eq!(opened.channels.len(), p.channels.len(), "the channel of the unknown instrument stays");
+        let kept = opened.channels.last().unwrap();
+        assert!(kept.id == last && kept.muted && !p.channels.last().unwrap().muted, "muted: {kept:?}");
         assert_eq!(opened.mixer[1].effects.len(), 1, "only the unknown effect is left out");
         assert_eq!(opened.mixer[1].effects[0].plugin.kind, PluginKind::Delay);
-        // Of the curves only the one of the delay is left: it names the delay at its new place.
+        // The curve of the delay names the delay at its new place; the one of the kept channel stays.
         let curves: Vec<_> = opened.automation.iter().map(|c| (c.name.as_str(), c.target.clone())).collect();
-        assert_eq!(curves, [("delay", Target::EffectMix { insert: 1, slot: 0 })]);
-        // Its playlist clip follows it; the clips of the curves left out and of the unknown source go.
-        assert_eq!(opened.clips.iter().map(|c| (c.start, c.source.clone())).collect::<Vec<_>>(), [(2 * 96, ClipSource::Automation { index: 0 })]);
+        assert_eq!(curves, [("delay", Target::EffectMix { insert: 1, slot: 0 }), ("synth", Target::ChannelVolume { channel: last })]);
+        // Their playlist clips follow them; the clips of the curves left out and of the unknown source go.
+        let clips: Vec<_> = opened.clips.iter().map(|c| (c.start, c.source.clone())).collect();
+        assert_eq!(clips, [(2 * 96, ClipSource::Automation { index: 0 }), (3 * 96, ClipSource::Automation { index: 1 })]);
+    }
+
+    /// A later build can add an instrument or an effect without a new format number: a file of this
+    /// format that names one still opens, read in part, and the notes on that channel stay.
+    #[test]
+    fn a_new_instrument_in_a_file_of_this_format_keeps_its_notes() {
+        let mut p = Project::default();
+        let id = p.channels[0].id;
+        p.patterns[0].notes.insert(id, vec![Note { start: 0, len: 24, key: 60, ..Note::default() }]);
+        p.mixer[1].effects = vec![EffectSlot { plugin: Plugin::new(PluginKind::Delay), ..EffectSlot::default() }];
+        let mut doc = serde_json::to_value(&p).unwrap();
+        doc["channels"][0]["plugin"]["kind"] = json!("future-synth");
+        doc["mixer"][1]["effects"][0]["plugin"]["kind"] = json!("future-effect");
+        let mut opened = Project::from_json(&serde_json::to_vec(&doc).unwrap()).unwrap_or_else(|e| panic!("refused: {e}"));
+        assert!(opened.read_in_part.is_some(), "it says it was read in part");
+        let warnings = opened.sanitise();
+        assert!(warnings.iter().any(|w| w.contains("newer LoopCraft")) && warnings.iter().any(|w| w.contains("muted")), "{warnings:?}");
+        assert!(opened.channels[0].muted && opened.mixer[1].effects.is_empty());
+        assert_eq!(opened.patterns[0].notes, p.patterns[0].notes, "the notes on the channel stay");
+        assert_eq!(opened.read_in_part, None, "said once");
     }
 
     /// Places are counted within their own mixer track, past every one left out before them.
@@ -245,7 +303,8 @@ mod tests {
             plugin.set(ev::CHANNEL, row as f32);
             p.mixer[1].effects = vec![EffectSlot { plugin, ..EffectSlot::default() }];
             let unknown = newer(&p, |doc| {
-                doc["channels"][0]["plugin"]["kind"] = json!("future-synth");
+                // A channel of a shape this version does not know.
+                doc["channels"][0]["volume"] = json!("future-volume");
                 if row > 1 {
                     for channel in [1, 2] {
                         doc["channels"][channel].as_object_mut().unwrap().remove("id");
@@ -275,14 +334,21 @@ mod tests {
         assert_eq!((opened.surface.len(), &opened.surface[0].target), (1, &None));
     }
 
-    /// Only a file from a later version gets this: one of this version that names an unknown
-    /// instrument is damaged, as is what is no project at all, whatever its version says.
+    /// Only a file from a later version gets this: one of an older format that names an unknown
+    /// instrument is damaged, as is one of this format with a channel of another shape, and what
+    /// is no project at all, whatever its version says.
     #[test]
     fn a_damaged_file_is_still_refused() {
         let p = Project::default();
         let mut doc = serde_json::to_value(&p).unwrap();
         doc["channels"][0]["plugin"]["kind"] = json!("future-synth");
+        doc["version"] = json!(VERSION - 1);
+        assert!(Project::from_json(&serde_json::to_vec(&doc).unwrap()).is_err(), "an older version");
+        let mut doc = serde_json::to_value(&p).unwrap();
+        doc["channels"][1]["volume"] = json!("loud");
         assert!(Project::from_json(&serde_json::to_vec(&doc).unwrap()).is_err(), "this version");
+        doc["channels"][0]["plugin"]["kind"] = json!("future-synth");
+        assert!(Project::from_json(&serde_json::to_vec(&doc).unwrap()).is_err(), "this version, with an unknown instrument too");
         let later = VERSION + 1;
         for text in [format!(r#"{{"version": {later}, "tempo": "fast"}}"#), format!(r#"[{{"version": {later}}}]"#), format!(r#"{{"version": {later}, "#)] {
             assert!(Project::from_json(text.as_bytes()).is_err(), "{text}");

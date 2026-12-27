@@ -1239,6 +1239,10 @@ pub struct Project {
     /// The file format the project was written in ([`VERSION`]); 0 for a file from before it was kept.
     #[serde(default)]
     pub version: u32,
+    /// `Some` for a file [`Project::from_json`] could read only in part, as a later LoopCraft wrote
+    /// it: what it says about that beyond what [`Project::sanitise`] says, which also clears it.
+    #[serde(skip)]
+    pub read_in_part: Option<Vec<String>>,
     pub title: String,
     pub tempo: f32,
     /// 0..1: how late every second sixteenth plays (1 = a full triplet shuffle).
@@ -1294,6 +1298,7 @@ impl Default for Project {
     fn default() -> Self {
         let mut p = Project {
             version: VERSION,
+            read_in_part: None,
             title: String::new(),
             tempo: 130.0,
             swing: 0.0,

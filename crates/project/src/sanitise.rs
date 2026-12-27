@@ -270,8 +270,14 @@ impl Project {
     /// does not have. Returns what it changed, for the user to read; nothing for a sound project.
     pub fn sanitise(&mut self) -> Vec<String> {
         let mut r = Report::default();
-        let newer = (self.version > VERSION).then(|| {
-            format!("the file was written by a newer LoopCraft (format {}, this one writes {VERSION}): what this one does not know was left out", self.version)
+        let in_part = self.read_in_part.take();
+        let newer = (self.version > VERSION || in_part.is_some()).then(|| match self.version > VERSION {
+            true => format!(
+                "the file was written by a newer LoopCraft (format {}, this one writes {VERSION}): what this one does not know was left out",
+                self.version
+            ),
+            // A later build added an instrument, effect or other kind without a new format number.
+            false => "the file was written by a newer LoopCraft: what this one does not know was left out".to_string(),
         });
         if self.version < 2 {
             // Format 1 named a send by its place among its track's sends: before any send is
@@ -362,7 +368,11 @@ impl Project {
             self.playlist(&mut r, &places, &ids);
             self.swap_playlist(i);
         }
-        newer.into_iter().chain(r.0.into_iter().map(|(what, times)| if times == 1 { what.to_string() } else { format!("{what} ({times} times)") })).collect()
+        newer
+            .into_iter()
+            .chain(in_part.into_iter().flatten())
+            .chain(r.0.into_iter().map(|(what, times)| if times == 1 { what.to_string() } else { format!("{what} ({times} times)") }))
+            .collect()
     }
 
     /// The tracks, clips and markers of the playlist: what [`Project::sanitise`] holds every

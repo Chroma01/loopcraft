@@ -553,7 +553,7 @@ fn file_open(s: &mut Session, p: &Value) -> Result<Value> {
     let project = Project::from_json(&bytes).map_err(|e| Error::Io(format!("{path} is not a LoopCraft project: {e}")))?;
     // Saving over a newer file would lose what this version left out of it: it opens untitled, so
     // a save asks where to.
-    let newer = project.version > loopcraft_project::VERSION;
+    let newer = project.version > loopcraft_project::VERSION || project.read_in_part.is_some();
     let mut warnings = s.replace_project(project, (!newer).then(|| path.to_string()));
     if newer {
         warnings.push("it opens untitled, so that saving does not replace the newer file".into());
@@ -1867,26 +1867,30 @@ mod tests {
     fn a_newer_project_with_an_unknown_instrument_still_opens() {
         let mut s = Session::default();
         s.execute("channel.step", &json!({"channel": 0, "step": 4})).unwrap();
-        let mut doc = serde_json::to_value(&*s.project).unwrap();
-        doc["version"] = json!(loopcraft_project::VERSION + 1);
-        let channels = doc["channels"].as_array_mut().unwrap();
-        let last = channels.len() - 1;
-        channels[last]["plugin"]["kind"] = json!("future-synth");
-        let dir = std::env::temp_dir().join(format!("loopcraft-newer-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("from-a-newer-version.loopproj");
-        std::fs::write(&path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+        // A later format, and a later build that added the instrument without a new format number.
+        for version in [loopcraft_project::VERSION + 1, loopcraft_project::VERSION] {
+            let mut doc = serde_json::to_value(&*s.project).unwrap();
+            doc["version"] = json!(version);
+            // The instrument of the channel the notes are on.
+            doc["channels"][0]["plugin"]["kind"] = json!("future-synth");
+            let dir = std::env::temp_dir().join(format!("loopcraft-newer-{}-{version}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("from-a-newer-version.loopproj");
+            std::fs::write(&path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
 
-        let mut opened = Session::default();
-        let out = opened.execute("file.open", &json!({"path": path}));
-        std::fs::remove_dir_all(&dir).unwrap();
-        let out = out.unwrap_or_else(|e| panic!("the whole project is refused: {e}"));
-        assert!(out["warnings"].to_string().contains("newer LoopCraft"), "{out}");
-        assert_eq!(opened.project.patterns[0].notes, s.project.patterns[0].notes, "the notes the user wrote are there");
-        assert!(opened.project.channels.len() < s.project.channels.len(), "only the unknown instrument is left out");
-        // Saving does not silently replace the newer file with what is left of it.
-        assert_eq!(opened.path, None);
-        assert!(opened.execute("file.save", &json!({})).is_err(), "a save asks where to");
+            let mut opened = Session::default();
+            let out = opened.execute("file.open", &json!({"path": path}));
+            std::fs::remove_dir_all(&dir).unwrap();
+            let out = out.unwrap_or_else(|e| panic!("format {version}: the whole project is refused: {e}"));
+            assert!(out["warnings"].to_string().contains("newer LoopCraft"), "{out}");
+            assert!(!opened.project.patterns[0].notes.is_empty(), "{out}");
+            assert_eq!(opened.project.patterns[0].notes, s.project.patterns[0].notes, "the notes the user wrote are there");
+            assert_eq!(opened.project.channels.len(), s.project.channels.len(), "their channel stays");
+            assert!(opened.project.channels[0].muted, "and plays nothing in place of the unknown instrument");
+            // Saving does not silently replace the newer file with what is left of it.
+            assert_eq!(opened.path, None, "format {version}");
+            assert!(opened.execute("file.save", &json!({})).is_err(), "a save asks where to");
+        }
     }
 
     /// The playlist's Lengthen and Shorten keys: one command changes every taken clip's length, a

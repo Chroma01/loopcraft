@@ -148,6 +148,7 @@ impl Live {
                 controllers: Vec::new(),
                 surface: Vec::new(),
                 arrangements: Vec::new(),
+                read_in_part: None,
                 ..*project
             };
             // A plugin from a file may hold fewer parameters than its kind has, and writing one of
