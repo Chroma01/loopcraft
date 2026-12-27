@@ -98,16 +98,13 @@ pub struct Console {
     left: usize,
     /// How many times the history was stepped (undone or redone): a script that did is not one step.
     pub(crate) stepped: usize,
-    /// The project before and after each save in the scripts running now stored the plugins' state.
-    pub(crate) stored: Vec<(Arc<loopcraft_project::Project>, Arc<loopcraft_project::Project>)>,
+    /// The project each script running now started from, outermost first, with the plugins'
+    /// state the saves it ran stored: where its one undo step starts. One per script, however
+    /// many times it saves.
+    pub(crate) bases: Vec<Arc<loopcraft_project::Project>>,
 }
 
 impl Console {
-    /// Whether a script is running now.
-    pub(crate) fn running(&self) -> bool {
-        self.depth > 0
-    }
-
     /// The lines that ran, oldest first.
     pub fn entries(&self) -> &VecDeque<Entry> {
         &self.entries
@@ -499,18 +496,16 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let pattern_ids = s.pattern_ids.clone();
     let (program, pending) = (s.controllers.program, s.controllers.outbox.len());
     let (armed, track_edits, mixer_edits) = (s.view.arrange.armed, s.track_edits, s.mixer_edits);
-    let (path, dirty, stepped, saves) = (s.path.clone(), s.dirty, s.scripts.stepped, s.scripts.stored.len());
+    let (path, dirty, stepped) = (s.path.clone(), s.dirty, s.scripts.stepped);
     if s.scripts.depth == 0 {
         s.scripts.left = MAX_STEPS;
     }
     let mut runner = Runner { vars: if typed { std::mem::take(&mut s.scripts.vars) } else { BTreeMap::new() }, ..Runner::default() };
     s.scripts.depth += 1;
+    s.scripts.bases.push(before.clone());
     let outcome = runner.block(s, &script.lines);
     s.scripts.depth -= 1;
-    let stored = s.scripts.stored.get(saves..).unwrap_or_default().to_vec();
-    if s.scripts.depth == 0 {
-        s.scripts.stored.clear();
-    }
+    let base = s.scripts.bases.pop().unwrap_or_else(|| before.clone());
     for entry in &runner.entries {
         s.scripts.keep(entry.clone());
     }
@@ -546,10 +541,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     if !script.each && s.path == path && s.scripts.stepped == stepped {
         // The plugins' own state a save stored on the way is no edit either: the step starts from
         // it. A state the script loaded is one, and stays in the step.
-        let mut before = before;
-        for (unstored, saved) in &stored {
-            crate::hosting::carry_stored(unstored, saved, Arc::make_mut(&mut before));
-        }
+        let before = base;
         // A script that only took the armed track elsewhere among tracks like it changed it too.
         let changed =
             !Arc::ptr_eq(&before, &s.project) && (!crate::same_project(&before, &s.project) || s.view.arrange.armed != armed || s.pattern_ids != pattern_ids);

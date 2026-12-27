@@ -6,7 +6,24 @@ use loopcraft_audio::hosted::{self, Loader, Note, Transport};
 use loopcraft_engine::Session;
 use loopcraft_project::{Hosted, Plugin, Project};
 use serde_json::json;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// Whether the plugin gives a large state, another at each save, two in turn.
+static LARGE: AtomicBool = AtomicBool::new(false);
+
+/// How many large states the plugin gave, and the process's resident bytes when it was asked for
+/// each (none where the system does not tell).
+static GIVEN: AtomicUsize = AtomicUsize::new(0);
+static RESIDENT_AT: [AtomicUsize; 64] = [const { AtomicUsize::new(0) }; 64];
+
+/// The size of a large state.
+const LARGE_STATE: usize = 4 << 20;
+
+/// The process's resident bytes, where the system tells them (Linux).
+fn resident() -> usize {
+    let pages = std::fs::read_to_string("/proc/self/statm").ok().and_then(|statm| statm.split_whitespace().nth(1)?.parse::<usize>().ok());
+    pages.unwrap_or(0) * 4096
+}
 
 /// A plugin whose state, once changed in its editor, is `tweaked`, until it stops giving one.
 struct Tweaked;
@@ -24,6 +41,13 @@ impl hosted::Plugin for Tweaked {
     fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {}
     fn save(&mut self) -> Option<Vec<u8>> {
         ASKED.store(true, Ordering::SeqCst);
+        if LARGE.load(Ordering::SeqCst) {
+            let n = GIVEN.fetch_add(1, Ordering::SeqCst);
+            if let Some(at) = RESIDENT_AT.get(n) {
+                at.store(resident(), Ordering::SeqCst);
+            }
+            return Some(vec![if n % 2 == 0 { b'a' } else { b'b' }; LARGE_STATE]);
+        }
         let state: &[u8] = if RETWEAKED.load(Ordering::SeqCst) { b"retweaked" } else { b"tweaked" };
         (!SILENT.load(Ordering::SeqCst)).then(|| state.to_vec())
     }
@@ -170,5 +194,24 @@ fn saving_an_installed_plugins_changed_state_is_no_edit() {
     assert_ne!(states(&s), was, "the script loads the state");
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!((states(&s), s.project.tempo), (was, tempo), "undo takes the loaded state back with the tempo");
+
+    // A script saving over and over keeps no project per save: what it holds stays bounded.
+    let mut s = playing(12);
+    let saved = dir.join("repeated.loopcraft");
+    s.execute("file.save", &json!({"path": saved.to_str().unwrap()})).unwrap();
+    s.execute("transport.tempo", &json!({"bpm": 99})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let history = s.history();
+    LARGE.store(true, Ordering::SeqCst);
+    s.execute("script.run", &json!({"text": "repeat 48 {\nfile.save\n}"})).unwrap();
+    LARGE.store(false, Ordering::SeqCst);
+    assert_eq!(GIVEN.load(Ordering::SeqCst), 48, "each turn asks the plugin");
+    let resident_at = |n: usize| RESIDENT_AT[n].load(Ordering::SeqCst);
+    let grown = resident_at(47).saturating_sub(resident_at(7));
+    assert!(grown < 16 * LARGE_STATE, "40 more saves of a changed state held {grown} bytes more");
+    let on_disk: Project = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    assert_eq!(on_disk.hosted().next().map(Hosted::state_bytes), Some(vec![b'b'; LARGE_STATE]), "the last save keeps the last state");
+    assert!(!s.dirty, "the script leaves the project saved");
+    assert_eq!(s.history(), history, "the script is no edit: no undo step, the redo kept");
     let _ = std::fs::remove_dir_all(&dir);
 }

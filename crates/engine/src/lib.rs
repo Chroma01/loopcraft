@@ -987,8 +987,11 @@ impl Session {
             return result;
         }
         // A script running starts its one step from what was saved too, the states it loaded aside.
-        if !Arc::ptr_eq(&unstored, &before) && self.scripts.running() {
-            self.scripts.stored.push((unstored.clone(), before.clone()));
+        // It is carried into each script's start as it happens: nothing is kept per save.
+        if !Arc::ptr_eq(&unstored, &before) {
+            for base in &mut self.scripts.bases {
+                hosting::carry_stored(&unstored, &before, Arc::make_mut(base));
+            }
         }
         // A gesture under way goes on from the project as it began, but with what was just saved.
         if !Arc::ptr_eq(&unstored, &before)
