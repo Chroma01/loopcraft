@@ -375,7 +375,13 @@ fn take_turn(dir: &Path) -> std::io::Result<std::fs::File> {
 /// The lock on the file `name` in `dir`, waited for `tries` times 20 ms; a file system without locks
 /// goes without.
 fn lock_in(dir: &Path, name: &str, tries: u32, busy: &str) -> std::io::Result<std::fs::File> {
-    let file = std::fs::File::options().create(true).truncate(false).write(true).open(dir.join(name))?;
+    let at = dir.join(name);
+    // Only a file is opened: opening anything else may wait for good (a FIFO, for a reader).
+    // shortcut: one put there between this look and the open is opened all the same.
+    if std::fs::metadata(&at).is_ok_and(|meta| !meta.is_file()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is not a lock file", at.display())));
+    }
+    let file = std::fs::File::options().create(true).truncate(false).write(true).open(at)?;
     for _ in 0..tries {
         match file.try_lock() {
             Ok(()) => return Ok(file),
@@ -464,9 +470,14 @@ fn remove_backup(path: &Path) -> std::io::Result<()> {
     std::fs::remove_file(path)
 }
 
-/// `path` as the file system names it, as far as it is there: the rest, not there yet, as spelled.
+/// `path` as the file system names it, as far as it is there: the rest, not there yet, as spelled. A
+/// link to a file not there yet stands for that file, which a write through it creates.
 fn real(path: &Path) -> PathBuf {
-    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    for _ in 0..40 {
+        let Ok(to) = std::fs::read_link(&path) else { break };
+        path = path.parent().map_or_else(|| to.clone(), |dir| dir.join(&to));
+    }
     for there in path.ancestors() {
         if let (Ok(real), Ok(rest)) = (std::fs::canonicalize(there), path.strip_prefix(there)) {
             return if rest.as_os_str().is_empty() { real } else { real.join(rest) };
@@ -689,11 +700,10 @@ fn write_project_with(fs: &Replacing, path: &str, json: &[u8]) -> std::io::Resul
     // Held until the backups are settled, and taken before looking for the file: another save to the
     // same place, also a first one, comes before or after this one, never in between. While another
     // LoopCraft is saving, this save waits, and is refused when it waits too long: written meanwhile,
-    // it could replace that one's version with none kept, or drop that one's backup.
-    let turn = take_save_turn(file);
-    if let Some(e) = turn.as_ref().err().filter(|e| e.kind() == std::io::ErrorKind::TimedOut) {
-        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{e}; the project was not saved, try again")));
-    }
+    // it could replace that one's version with none kept, or drop that one's backup. So is a save
+    // without the lock for any other reason (a file system without locks goes without).
+    let refused = |e: std::io::Error| std::io::Error::new(e.kind(), format!("{e}; the project was not saved, try again"));
+    let _turn = take_save_turn(file).map_err(refused)?;
     // A first save replaces nothing. The file is copied as it stands, never read whole.
     let replacing = file.is_file();
     let (kept, noted) = match if replacing { make_backup(path, Some(written(file)), |part| std::fs::copy(file, part).map(drop)) } else { Ok(None) } {
@@ -706,15 +716,12 @@ fn write_project_with(fs: &Replacing, path: &str, json: &[u8]) -> std::io::Resul
         // under way could otherwise remove it by a look at the backup it replaced.
         let folder = real(file).parent().map(Path::to_path_buf).filter(|dir| dir.join(MADE).exists() || dir.join(TURN).exists());
         match folder.map(|dir| take_turn(&dir)) {
-            Some(Err(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
-                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{e}; the project was not saved, try again")))
-            }
+            Some(Err(e)) => Err(refused(e)),
             // Atomic: a failed save never truncates the previous file.
             _ => craft_atomic::atomic_write_custom(fs, RenameRetry::platform(), file, json),
         }
     };
     (fs.written)();
-    let unturned = turn.as_ref().err();
     if let Err(e) = wrote {
         if let Ok(Some(kept)) = &kept {
             // The version just kept was not replaced, unless the error came after the new one took
@@ -725,11 +732,7 @@ fn write_project_with(fs: &Replacing, path: &str, json: &[u8]) -> std::io::Resul
     }
     let mut out = match kept {
         Ok(Some(kept)) => match drop_old_backups(&kept) {
-            Ok(true) => match unturned {
-                None => json!({"backup": kept.name}),
-                // Another save may have replaced the file between the copy and this write.
-                Some(e) => json!({"backup": kept.name, "warning": format!("the backup may be of a version older than the one replaced: {e}")}),
-            },
+            Ok(true) => json!({"backup": kept.name}),
             Ok(false) => json!({"backup": null, "warning": "no backup: it was removed while the project was saved"}),
             Err(e) if !backup_folder().is_some_and(|dir| dir.join(&kept.name).is_file()) => json!({"backup": null, "warning": format!("no backup: {e}")}),
             Err(e) => json!({"backup": kept.name, "warning": format!("older backups were not removed: {e}")}),
@@ -1569,6 +1572,44 @@ pub(crate) mod tests {
         }
         run(s, "options.set", json!({"backups_keep": 1, "backup_folder": ""}));
         drop(held);
+        // So is one that cannot take the lock for another reason, the save lock or that of the list
+        // of the folder it saves into: the project and its backups stay as they were.
+        keep_backup(path, |part| std::fs::write(part, "kept")).unwrap();
+        let kept = mine();
+        let listed = data_folder().unwrap().join("listed");
+        std::fs::create_dir_all(listed.join(TURN)).unwrap();
+        std::fs::write(listed.join(MADE), "[]").unwrap();
+        let in_listed = listed.join("listed-test.loopproj");
+        std::fs::write(&in_listed, "before").unwrap();
+        let _ = std::fs::remove_file(saving_lock(&file));
+        std::fs::create_dir_all(saving_lock(&file)).unwrap();
+        for (at, was) in [(&file, "second"), (&in_listed, "before")] {
+            assert!(write_project(at.to_str().unwrap(), b"refused").is_err(), "{}", at.display());
+            assert_eq!(std::fs::read_to_string(at).unwrap(), was);
+            assert_eq!(mine(), kept);
+            assert!(!backups().iter().any(|b| b.project == "listed-test"));
+        }
+        std::fs::remove_dir(saving_lock(&file)).unwrap();
+        std::fs::remove_dir_all(&listed).unwrap();
+        // A lock that is no file is refused, not waited for: a FIFO's opening waits for a reader.
+        #[cfg(unix)]
+        {
+            let fifo = |at: &Path| {
+                let _ = std::fs::remove_file(at);
+                assert!(std::process::Command::new("mkfifo").arg(at).status().unwrap().success());
+            };
+            fifo(&saving_lock(&file));
+            assert!(write_project(path, b"refused").is_err());
+            assert_eq!((std::fs::read_to_string(&file).unwrap().as_str(), mine()), ("second", kept.clone()));
+            std::fs::remove_file(saving_lock(&file)).unwrap();
+            fifo(&folder.join(TURN));
+            assert!(keep_backup(path, |part| std::fs::write(part, "refused")).is_err());
+            assert_eq!(mine(), kept);
+            std::fs::remove_file(folder.join(TURN)).unwrap();
+        }
+        for name in mine() {
+            std::fs::remove_file(folder.join(name)).unwrap();
+        }
 
         // A backup the list names stays, though its folder could not be flushed after the list was,
         // and the save says why.
@@ -1590,24 +1631,42 @@ pub(crate) mod tests {
         }
         assert!(over().is_empty());
 
-        // A project saved over a backup while a rotation that drops it is under way stays.
-        keep_backup(path, |part| std::fs::write(part, "old")).unwrap();
-        let over_it = folder.join(&mine()[0]);
-        let (told, rotating) = std::sync::mpsc::channel();
-        *ROTATING.lock().unwrap() = Some((folder.clone(), told));
-        let state = crate::scope::current();
-        std::thread::scope(|scope| {
-            scope.spawn(move || {
-                crate::scope::share(state);
-                keep_backup(path, |part| std::fs::write(part, "new")).unwrap();
+        // A project saved over a backup while a rotation that drops it is under way stays, also when
+        // saved through a link from another folder: the save takes the lock of the file it names.
+        let link = data_folder().unwrap().join("over-link.loopproj");
+        for linked in [false, true] {
+            if linked && !cfg!(unix) {
+                continue;
+            }
+            keep_backup(path, |part| std::fs::write(part, "old")).unwrap();
+            let over_it = folder.join(&mine()[0]);
+            #[cfg(unix)]
+            if linked {
+                std::os::unix::fs::symlink(&over_it, &link).unwrap();
+            }
+            let to = if linked { link.clone() } else { over_it.clone() };
+            let (told, rotating) = std::sync::mpsc::channel();
+            *ROTATING.lock().unwrap() = Some((folder.clone(), told));
+            let state = crate::scope::current();
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    crate::scope::share(state);
+                    keep_backup(path, |part| std::fs::write(part, "new")).unwrap();
+                });
+                rotating.recv().unwrap();
+                std::fs::remove_file(&over_it).unwrap();
+                write_project(to.to_str().unwrap(), b"saved over").unwrap();
             });
-            rotating.recv().unwrap();
-            std::fs::remove_file(&over_it).unwrap();
-            write_project(over_it.to_str().unwrap(), b"saved over").unwrap();
-        });
-        assert_eq!(std::fs::read_to_string(&over_it).unwrap(), "saved over");
-        for name in mine() {
-            std::fs::remove_file(folder.join(name)).unwrap();
+            assert_eq!(std::fs::read_to_string(&over_it).unwrap(), "saved over", "linked {linked}");
+            if linked {
+                // A first save through a link takes the same turn as one to the file it names.
+                std::fs::remove_file(&over_it).unwrap();
+                assert_eq!(saving_lock(&link), saving_lock(&over_it));
+                std::fs::remove_file(&link).unwrap();
+            }
+            for name in mine() {
+                std::fs::remove_file(folder.join(name)).unwrap();
+            }
         }
 
         let since = save();
