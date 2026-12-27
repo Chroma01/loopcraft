@@ -232,9 +232,11 @@ impl Session {
         plugin.map_or(0.0, |(_, p)| start_drawn(p))
     }
 
-    /// Whether the sampler of an audio clip's channel moves its pitch as it plays.
+    /// Whether the sampler of an audio clip's channel moves its pitch as it plays: as set, with
+    /// the automation playing where the clip starts written over it, as its voice starts.
     fn pitch_moves(&self, clip: &Clip) -> bool {
-        matches!(clip.source, ClipSource::Audio { channel } if self.project.channels.iter().any(|c| c.id == channel && loopcraft_audio::pitch_moves(&c.plugin)))
+        let ClipSource::Audio { channel } = clip.source else { return false };
+        loopcraft_audio::plugin_at(&self.project, channel, f64::from(clip.start)).is_some_and(|p| loopcraft_audio::pitch_moves(&p))
     }
 
     /// Whether a reversed clip goes round its sampler's loop: played back from `top` (offset
@@ -863,6 +865,38 @@ mod tests {
             s.edit().clips = vec![Clip { offset: 960, len: 192, ..s.project.clips[0].clone() }];
             run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": 96}));
         }
+    }
+
+    #[test]
+    fn a_reversed_clip_whose_sampler_automation_moves_its_pitch_is_left_whole() {
+        use loopcraft_project::{AutoPoint, AutomationClip, Target};
+        let (mut s, i) = session((0..4 * RATE as usize).map(|i| (i as f32 * 0.02).sin() * 0.5).collect());
+        // Stored with an envelope of no depth; a curve holds it at +12 semitones across the clip.
+        assert!(s.edit().channels[i].plugin.set(sampler::PITCH_DECAY, 1.0));
+        run(&mut s, "playlist.addClip", json!({"audio": i, "track": 0, "start": 0, "len": 192}));
+        run(&mut s, "playlist.clipProps", json!({"clip": 0, "reversed": true}));
+        let target = Target::ChannelParam { channel: s.project.channels[i].id, param: sampler::PITCH_ENV };
+        let level = s.project.automation_scale(&target).unwrap().level(12.0);
+        let project = s.edit();
+        project.automation.push(AutomationClip { target, points: vec![AutoPoint::at(0, level), AutoPoint::at(192, level)], ..AutomationClip::default() });
+        project.clips.push(Clip {
+            track: 1,
+            start: 0,
+            len: 192,
+            offset: 0,
+            source: ClipSource::Automation { index: 0 },
+            muted: false,
+            group: 0,
+            audio: Default::default(),
+        });
+        let before = s.project.clips.clone();
+        let err = s.execute("playlist.sliceClip", &json!({"clip": 0, "tick": 96})).expect_err("refused");
+        assert!(format!("{err:?}").contains("pitch"), "it says why: {err:?}");
+        assert_eq!(s.project.clips, before);
+        // With the curve muted, it is cut as any other.
+        s.edit().clips[1].muted = true;
+        run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": 96}));
+        assert!(s.project.clips.len() > 2);
     }
 
     #[test]
