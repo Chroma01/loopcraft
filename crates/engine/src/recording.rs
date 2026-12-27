@@ -61,7 +61,7 @@ pub const COMMANDS: &[Command] = &[
         "Place an audio file as a take",
         "",
         "",
-        "path, tick? (0), track? (the first unlocked track that plays (neither it nor its track group muted; a soloed track plays even when its group is muted) with no clips, else the first unlocked one that plays, else the first unlocked one with no clips, else the first unlocked one), muted?, group? (the clip's group), insert? (the mixer track its channel plays into; the one the track is linked to when omitted, its own when null)",
+        "path, tick? (0), track? (the first unlocked track that plays (neither it nor its track group muted; a soloed track plays even when its group is muted) with no clips, else the first unlocked one that plays, else the first unlocked one with no clips, else the first unlocked one), muted?, group? (the clip's group), insert? (the mixer track its channel plays into; the one the track is linked to when omitted, its own when null), offset? (ticks into the file the clip starts at; 0), len? (ticks; as long as the file)",
         record_import,
     ),
     no_history(cmd("options.monitorInput", "Monitor input", "Options/Monitor input", "", "on? (toggles when omitted)", |s, p| {
@@ -461,6 +461,9 @@ fn fitting(audio: &AudioBuffer, format: WavFormat, room: u64) -> Option<(AudioBu
 fn write_over<F: Read + Write + Seek>(file: &mut F, bytes: &[u8]) -> std::result::Result<(), (std::io::Error, bool)> {
     let mut was = Vec::with_capacity(bytes.len());
     file.rewind().and_then(|()| Read::take(&mut *file, bytes.len() as u64).read_to_end(&mut was)).and_then(|_| file.rewind()).map_err(|e| (e, true))?;
+    // Those bytes are written over themselves first, which changes nothing: storage that will not
+    // take the writes (a full disk that must find room even to overwrite) is met before the take is.
+    file.write_all(&was).and_then(|()| file.flush()).and_then(|()| file.rewind()).map_err(|e| (e, true))?;
     let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) else { return Ok(()) };
     // (The bytes go back where they were: a full disk has room for what it already held.)
     let back = file.rewind().and_then(|()| file.write_all(&was)).and_then(|()| file.flush()).is_ok();
@@ -482,6 +485,20 @@ impl Drop for TakeFile {
 struct Pass {
     start: Tick,
     frames: std::ops::Range<usize>,
+    /// The times the loop had wrapped when it began.
+    lap: u32,
+}
+
+/// A pass of a take on its way to the playlist ([`Session::commit_take`]).
+struct Kept {
+    start: Tick,
+    /// What its file holds, for the sample bank (none for a pass sharing an earlier one's file).
+    audio: Option<AudioBuffer>,
+    /// The pass at the take's own rate, when it was brought to another and found no room on the disk.
+    own: Option<AudioBuffer>,
+    path: Option<String>,
+    /// The part of the file it plays, when it shares one: ticks in, and ticks long.
+    part: Option<(Tick, Tick)>,
 }
 
 /// The passes `frames` of audio at `rate`, captured from `start` on, are kept as.
@@ -497,7 +514,7 @@ fn passes(project: &Project, frames: usize, rate: u32, start: Tick, take: &Take)
                 let wraps = passes.len();
                 // (A loop too short to hold a frame still moves on.)
                 let last = (((way_in + wraps as f64 * lap) * f64::from(rate)).round() as usize).max(first.saturating_add(1)).min(frames);
-                passes.push(Pass { start: if wraps == 0 { start } else { from }, frames: first..last });
+                passes.push(Pass { start: if wraps == 0 { start } else { from }, frames: first..last, lap: u32::try_from(wraps).unwrap_or(u32::MAX) });
                 first = last;
                 if !take.stack {
                     break;
@@ -508,7 +525,7 @@ fn passes(project: &Project, frames: usize, rate: u32, start: Tick, take: &Take)
             }
             passes.drain(..passes.len().saturating_sub(MAX_PASSES));
         }
-        None => passes.push(Pass { start, frames: 0..frames }),
+        None => passes.push(Pass { start, frames: 0..frames, lap: 0 }),
     }
     if let Some((from, to)) = take.punch.filter(|(from, to)| from < to) {
         for pass in &mut passes {
@@ -627,8 +644,13 @@ fn record_import(s: &mut Session, p: &Value) -> Result<Value> {
         ch.plugin.set(sampler::ONE_SHOT, 0.0);
         ch.insert = insert.unwrap_or(ch.insert);
     }
-    let clip = core(s, "playlist.addClip", &json!({"audio": channel, "track": track, "start": tick(p, "tick").unwrap_or(0)}))?;
+    let mut placed = json!({"audio": channel, "track": track, "start": tick(p, "tick").unwrap_or(0)});
+    if let Some(len) = tick(p, "len") {
+        placed["len"] = json!(len);
+    }
+    let clip = core(s, "playlist.addClip", &placed)?;
     if let Some(added) = s.edit().clips.last_mut() {
+        added.offset = tick(p, "offset").unwrap_or(0);
         added.muted = muted;
         added.group = p.get("group").and_then(Value::as_u64).and_then(|group| u32::try_from(group).ok()).unwrap_or(0);
     }
@@ -699,14 +721,14 @@ impl Session {
         let (last, mut out, mut clips, mut step) = (passes.len() - 1, Value::Null, Vec::new(), String::new());
         let named = |n: u32| name.as_ref().map_or_else(|| format!("Take {n}.wav"), |name| format!("{name} take {n}.wav"));
         // Every pass is written before any is placed, so a full disk is met before the file the
-        // take was captured into is given up: it can hold one pass, not several.
-        let (mut kept_passes, mut unstored, mut failure) = (Vec::with_capacity(passes.len()), 0usize, None);
-        let written = |kept_passes: &[(Tick, AudioBuffer, Option<String>)]| {
-            for path in kept_passes.iter().filter_map(|(_, _, path)| path.as_ref()) {
+        // take was captured into is given up.
+        let (mut kept_passes, mut unstored, mut failure) = (Vec::<Kept>::with_capacity(passes.len()), 0usize, None);
+        let written = |kept_passes: &mut [Kept]| {
+            for path in kept_passes.iter_mut().filter_map(|kept| kept.path.take()) {
                 let _ = std::fs::remove_file(path);
             }
         };
-        for pass in passes {
+        for pass in &passes {
             // A take of one whole pass (the usual) is kept as it is, not copied: a long one is large.
             let piece = if pass.frames == (0..audio.frames()) {
                 std::mem::take(&mut audio.channels)
@@ -715,7 +737,7 @@ impl Session {
             };
             let piece = AudioBuffer { sample_rate: audio.sample_rate, channels: piece };
             let rate = kept_rate(piece.frames(), piece.sample_rate, take.rate);
-            let kept = if rate == piece.sample_rate { piece } else { loopcraft_dsp::resample(&piece, rate) };
+            let (kept, own) = if rate == piece.sample_rate { (piece, None) } else { (loopcraft_dsp::resample(&piece, rate), Some(piece)) };
             let path = match self.keep_bytes(&encode_wav(&kept, format), named) {
                 Ok(path) => Some(path),
                 Err(Error::Io(e)) => {
@@ -724,52 +746,80 @@ impl Session {
                     None
                 }
                 Err(e) => {
-                    written(&kept_passes);
+                    written(&mut kept_passes);
                     return Err(e);
                 }
             };
-            kept_passes.push((pass.start, kept, path));
+            // (At its own rate it may fit the file it was captured into where at the output's it does not.)
+            let own = own.filter(|_| path.is_none());
+            kept_passes.push(Kept { start: pass.start, audio: Some(kept), own, path, part: None });
         }
         if let Some(e) = failure {
             // A take the playlist would refuse (every track locked) is not written over the file it
             // was captured into: that stays the take as recorded, and the refusal is told with the disk's.
-            let new = ClipSource::Audio { channel: u32::try_from(self.project.channels.len()).unwrap_or(u32::MAX) };
-            if let Err(refused) = fits_track(&self.project, track, &new) {
-                written(&kept_passes);
+            // (Its channel's id is the one `Project::add_channel` will give it.)
+            let id = self.project.channels.iter().map(|c| c.id).max().map_or(1, |m| m.saturating_add(1));
+            if let Err(refused) = fits_track(&self.project, track, &ClipSource::Audio { channel: id }) {
+                written(&mut kept_passes);
                 let refused = if let Error::BadParam(why) = refused { why } else { refused.to_string() };
                 return Err(Error::Io(format!("{e}. {refused}")));
             }
-            let lone = unstored == 1;
-            let several = capture.is_some() && !lone;
+            let Some(capture) = capture else {
+                written(&mut kept_passes);
+                return Err(Error::Io(e));
+            };
             // No room for a file of its own (a full disk): the take is kept in the one it was captured into.
-            let unkept = kept_passes.iter_mut().find(|(_, _, path)| path.is_none());
-            let kept_in = match (capture.filter(|_| lone), unkept) {
-                (Some(capture), Some((start, kept, path))) => self.keep_in(capture, kept, *start, format, named).map(|(at, audio, from)| {
-                    (*path, *kept, *start) = (Some(at), audio, from);
-                }),
-                _ if several => Err(format!(
-                    "{unstored} passes of the take have no room for files of their own, and the file it was captured into holds only one: it is left as it was recorded"
-                )),
-                _ => {
-                    written(&kept_passes);
-                    return Err(Error::Io(e));
-                }
+            let kept_in = if unstored == 1 {
+                let Some(kept) = kept_passes.iter_mut().find(|kept| kept.path.is_none()) else { return Err(Error::Io(e)) };
+                let candidates: Vec<AudioBuffer> = kept.audio.take().into_iter().chain(kept.own.take()).collect();
+                self.keep_in(capture, &candidates, kept.start, format, named).map(|(at, audio, from)| {
+                    (kept.path, kept.audio, kept.start) = (Some(at), Some(audio), from);
+                })
+            } else {
+                // Several passes with no room: the whole take goes into that one file, and each pass
+                // plays its part of it, as far in as the song had gone round the loop by then.
+                written(&mut kept_passes);
+                let lap = take.lap.map_or(0, |(from, to)| to.saturating_sub(from));
+                let unwrapped = |pass: &Pass| pass.start.saturating_add(pass.lap.saturating_mul(lap));
+                let span = passes.first().map_or(0, |p| p.frames.start)..passes.last().map_or(0, |p| p.frames.end);
+                let channels = audio.channels.iter().map(|c| c.get(span.clone()).unwrap_or_default().to_vec()).collect();
+                let whole = AudioBuffer { sample_rate: audio.sample_rate, channels };
+                let rate = kept_rate(whole.frames(), whole.sample_rate, take.rate);
+                let candidates = if rate == whole.sample_rate { vec![whole] } else { vec![loopcraft_dsp::resample(&whole, rate), whole] };
+                let (origin, tick_secs) = (passes.first().map_or(start_tick, unwrapped), loopcraft_audio::ticks_to_secs(&self.project, 1));
+                self.keep_in(capture, &candidates, origin, format, named).map(|(at, whole, from)| {
+                    let mut whole = Some(whole);
+                    kept_passes = passes
+                        .iter()
+                        .map(|pass| {
+                            let len = (pass.frames.len() as f64 / f64::from(audio.sample_rate) / tick_secs).ceil() as Tick;
+                            // (Silence left out of the head of the file starts the clip later.)
+                            let late = from.saturating_sub(unwrapped(pass));
+                            let part = (unwrapped(pass).saturating_add(late).saturating_sub(from), len.saturating_sub(late).max(1));
+                            Kept { start: pass.start.saturating_add(late), audio: whole.take(), own: None, path: Some(at.clone()), part: Some(part) }
+                        })
+                        .collect();
+                })
             };
             if let Err(why) = kept_in {
-                written(&kept_passes);
-                let why = if several { why } else { format!("Nor could the take be kept in the file it was captured into: {why}") };
-                return Err(Error::Io(format!("{e}. {why}")));
+                written(&mut kept_passes);
+                return Err(Error::Io(format!("{e}. Nor could the take be kept in the file it was captured into: {why}")));
             }
         }
-        for (n, (start, kept, path)) in kept_passes.into_iter().enumerate() {
-            let Some(path) = path else { continue };
+        for (n, kept) in kept_passes.into_iter().enumerate() {
+            let Some(path) = kept.path else { continue };
             // Saves decoding it again, and replaces audio the bank may still hold under a reused name.
-            self.add_sample(&path, kept);
+            if let Some(audio) = kept.audio {
+                self.add_sample(&path, audio);
+            }
             if step.is_empty() {
                 step.clone_from(&path);
             }
             // The passes of one take share its undo step.
-            let placed = json!({"path": path, "tick": start, "track": track, "muted": n != last, "group": group, "insert": insert, "drag": step});
+            let mut placed = json!({"path": path, "tick": kept.start, "track": track, "muted": n != last, "group": group, "insert": insert, "drag": step});
+            if let Some((offset, len)) = kept.part {
+                (placed["offset"], placed["len"]) = (json!(offset), json!(len));
+            }
             out = self.execute("record.import", &placed)?;
             clips.push(out["clip"].clone());
         }
@@ -827,33 +877,35 @@ impl Session {
         written.map_err(|e| io(&file, e))
     }
 
-    /// Writes `audio` over the file `capture` was captured into, as a WAV that fits it ([`fitting`]),
-    /// and keeps it, renamed as [`Session::keep_bytes`] would name it where it can be; its path,
-    /// the audio the file holds, and the tick it goes at (`start`, or later by silence left out).
+    /// Writes the first of `audios` (the take, then the same at another rate) that fits the file
+    /// `capture` was captured into as a WAV ([`fitting`]) over it, and keeps it, renamed as
+    /// [`Session::keep_bytes`] would name it where it can be; its path, the audio the file holds,
+    /// and the tick it goes at (`start`, or later by silence left out).
     fn keep_in(
         &self,
         capture: &mut TakeFile,
-        audio: &AudioBuffer,
+        audios: &[AudioBuffer],
         start: Tick,
         format: WavFormat,
         name: impl Fn(u32) -> String,
     ) -> std::result::Result<(String, AudioBuffer, Tick), String> {
         let room = capture.room().map_err(|e| format!("{}: {e}", capture.path().display()))?;
         let longer = || "the take is longer than the file it was captured into".to_string();
-        let (audio, bytes, start) = match fitting(audio, format, room) {
-            Some((audio, bytes)) => (audio, bytes, start),
-            None => {
-                // The silence at its head (a negative recording offset) need not be in the file:
-                // the clip starts later instead, by the whole ticks it lasts.
-                let (later, quiet) = self.later_by_silence(audio, start);
-                let rest = AudioBuffer {
-                    sample_rate: audio.sample_rate,
-                    channels: audio.channels.iter().map(|c| c.get(quiet..).unwrap_or_default().to_vec()).collect(),
-                };
-                let (audio, bytes) = fitting(&rest, format, room).ok_or_else(longer)?;
-                (audio, bytes, later)
-            }
-        };
+        let whole = audios.iter().find_map(|audio| fitting(audio, format, room).map(|(audio, bytes)| (audio, bytes, start)));
+        let (audio, bytes, start) = whole
+            .or_else(|| {
+                audios.iter().find_map(|audio| {
+                    // The silence at its head (a negative recording offset) need not be in the file:
+                    // the clip starts later instead, by the whole ticks it lasts.
+                    let (later, quiet) = self.later_by_silence(audio, start);
+                    let rest = AudioBuffer {
+                        sample_rate: audio.sample_rate,
+                        channels: audio.channels.iter().map(|c| c.get(quiet..).unwrap_or_default().to_vec()).collect(),
+                    };
+                    fitting(&rest, format, room).map(|(audio, bytes)| (audio, bytes, later))
+                })
+            })
+            .ok_or_else(longer)?;
         let to = self.recordings_dir().and_then(|dir| Self::free_file(&dir, name)).unwrap_or_else(|_| capture.path().to_path_buf());
         let kept = capture.hand_over(&bytes, &to).map_err(|e| e.to_string())?;
         let path = kept.to_str().map(str::to_string).ok_or_else(|| format!("{}: the path is not valid Unicode", kept.display()))?;
@@ -1473,6 +1525,10 @@ mod tests {
     #[test]
     fn a_take_no_track_takes_leaves_its_capture_as_recorded_on_a_full_disk() {
         let (mut s, dir) = session("noroom-locked");
+        // (A take already there gives its channel the id the next one would get were ids counted.)
+        s.commit_take(sine(4800), 0, &Take::default()).unwrap();
+        let next = u32::try_from(s.project.channels.len()).unwrap();
+        assert!(s.project.clips.iter().any(|c| c.source == ClipSource::Audio { channel: next }), "the case this guards");
         for track in &mut s.edit().tracks {
             track.locked = true;
         }
@@ -1491,7 +1547,7 @@ mod tests {
             let Err(Error::Io(e)) = committed else { panic!("not refused for want of disk: {committed:?}") };
             assert!(e.contains("locked"), "{e}");
             assert!(!handed && after == raw, "the capture is the take as recorded");
-            assert!(s.project.clips.is_empty(), "nothing is placed");
+            assert_eq!(s.project.clips.len(), 1, "nothing is placed");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1542,32 +1598,81 @@ mod tests {
         assert!(fitting(&audio, WavFormat::Float32, float).unwrap().0.peak() > 1.0, "float keeps the peak");
     }
 
-    /// Two passes of a loop with no room for a file of either: the file they were captured into
-    /// can hold only one, so it is left as it was recorded, every pass in it, and nothing is placed.
+    /// Two passes of a loop that a full disk cut short, with no room for a file of either: the
+    /// whole take is kept in the file it was captured into, and each pass is a clip of its own
+    /// part of it, the last one playing, so either can be chosen.
     #[cfg(unix)]
     #[test]
-    fn loop_passes_with_no_room_for_their_files_leave_the_capture_as_it_was() {
+    fn loop_passes_with_no_room_for_their_files_are_kept_in_their_capture_and_placed() {
         let (mut s, dir) = session("noroom-passes");
         let lap = (song_secs(&s.project, 384.0) * 48000.0).round() as usize;
         let mut capture = s.take_file().unwrap();
         capture.begin(1, 48000);
         let played: Vec<f32> = (0..2 * lap).map(|i| if i < lap { 0.25 } else { -0.5 }).collect();
         capture.write(&played);
+        capture.out.as_mut().unwrap().flush().unwrap();
+        capture.fail(&std::io::Error::other("the disk is full"));
         let audio = capture.read().unwrap();
         let recordings = capture.path().parent().unwrap().to_path_buf();
         let refused = refuse_new_files(&recordings, true);
         let take = Take { lap: Some((0, 384)), stack: true, ..Take::default() };
         let committed = s.commit_captured_take(audio, 0, &take, &mut capture);
-        let at = capture.path().to_path_buf();
-        let kept = capture.keep();
+        let at = capture.path().to_str().unwrap().to_string();
+        let trouble = capture.trouble().unwrap_or_default().to_string();
+        drop(capture);
         refuse_new_files(&recordings, false);
         if refused {
-            let e = committed.map(|_| ()).unwrap_err().to_string();
-            assert!(e.contains("left as it was recorded"), "{e}");
-            assert!(s.project.clips.is_empty(), "no pass is placed muted with none to play");
-            assert_eq!(kept, at.to_str().unwrap());
+            committed.unwrap_or_else(|e| panic!("the passes are not placed: {e}"));
+            assert!(trouble.contains("What was recorded before that is kept"), "{trouble}");
             let file = loopcraft_audiofile::decode(std::fs::read(&at).unwrap(), Some("wav")).unwrap();
-            assert_eq!(file.channels[0], played, "both passes are still in the file");
+            let clips = s.project.clips.clone();
+            assert_eq!(clips.len(), 2, "a clip for each pass");
+            assert!(clips[0].group != 0 && clips[0].group == clips[1].group && clips[0].muted && !clips[1].muted, "one take group, the last pass playing");
+            for (clip, value) in clips.iter().zip([0.25, -0.5]) {
+                let ClipSource::Audio { channel } = clip.source else { panic!("not an audio clip") };
+                assert_eq!(s.project.channels.iter().find(|c| c.id == channel).unwrap().plugin.sample, at, "played from the capture");
+                // What the clip plays: the file from its offset on, for its length.
+                let from = (ticks_secs(&s, clip.offset) * 48000.0).round() as usize;
+                let to = (ticks_secs(&s, clip.offset + clip.len) * 48000.0).round() as usize;
+                assert!(clip.start == 0 && to.abs_diff(from + lap) <= 1, "the pass plays as long as it was");
+                assert!(file.channels[0][from..to.min(file.frames())].iter().all(|s| (s - value).abs() < 1e-4), "the pass plays what was played in it");
+            }
+            // The other pass can be chosen, and then it plays.
+            s.execute("playlist.useTake", &json!({"clip": 0})).unwrap();
+            assert!(s.project.clips.iter().filter(|c| !c.muted).all(|c| c.offset == 0));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn ticks_secs(s: &Session, ticks: Tick) -> f64 {
+        loopcraft_audio::ticks_to_secs(&s.project, ticks)
+    }
+
+    /// A take from an input at a lower rate than the output, with no room for a file of its own,
+    /// whose WAV at the output's rate is larger than its capture: it is kept in the capture at its
+    /// own rate, and plays as long as it was.
+    #[cfg(unix)]
+    #[test]
+    fn a_take_larger_at_the_output_rate_than_its_capture_is_kept_there_at_its_own() {
+        let (mut s, dir) = session("noroom-rate");
+        let mut capture = s.take_file().unwrap();
+        capture.begin(1, 44100);
+        let played: Vec<f32> = (0..4410).map(|i| (i as f32 * 0.03).sin() * 0.5 + 0.25).collect();
+        capture.write(&played);
+        let audio = capture.read().unwrap();
+        let recordings = capture.path().parent().unwrap().to_path_buf();
+        let refused = refuse_new_files(&recordings, true);
+        let committed = s.commit_captured_take(audio, 0, &Take { rate: 96000, ..Take::default() }, &mut capture);
+        let at = capture.path().to_path_buf();
+        drop(capture);
+        refuse_new_files(&recordings, false);
+        if refused {
+            committed.unwrap_or_else(|e| panic!("the take is not placed: {e}"));
+            let clip = s.project.clips.first().expect("the take has its clip").clone();
+            let kept = loopcraft_audiofile::decode(std::fs::read(&at).unwrap(), Some("wav")).unwrap();
+            assert!(kept.sample_rate == 44100 && kept.frames() == played.len(), "kept at its own rate");
+            assert!(kept.channels[0].iter().zip(&played).all(|(k, p)| (k - p).abs() < 1e-3), "the file plays the take");
+            assert!((ticks_secs(&s, clip.len) - 0.1).abs() <= ticks_secs(&s, 1), "the clip lasts as long as the take");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1591,10 +1696,11 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A file a write fails on part way, once.
+    /// A file a write fails on part way: once, or (`heals` off) from then on.
     struct Brittle {
         inner: std::io::Cursor<Vec<u8>>,
         left: Option<usize>,
+        heals: bool,
     }
 
     impl Read for Brittle {
@@ -1613,7 +1719,9 @@ mod tests {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             match self.left {
                 Some(0) => {
-                    self.left = None;
+                    if self.heals {
+                        self.left = None;
+                    }
                     Err(std::io::Error::other("the disk is full"))
                 }
                 Some(left) => {
@@ -1630,16 +1738,23 @@ mod tests {
         }
     }
 
-    /// Writing a take over its capture that fails after its header and some of its audio puts
-    /// back what the capture held: it still reads back as the take as it was recorded.
+    /// Writing a take over its capture on storage that fails after its header and some of its
+    /// audio leaves the capture as it held, even when the storage takes no write after that: it
+    /// still reads back as the take as it was recorded.
     #[test]
     fn a_take_written_over_its_capture_that_fails_part_way_leaves_the_capture_as_it_was() {
         let captured: Vec<u8> = float_wav_head(1, 48000, 4000).into_iter().chain((0..4000u32).map(|i| (i % 251) as u8)).collect();
         let replacement = encode_wav(&AudioBuffer { sample_rate: 48000, channels: vec![vec![0.5; 1000]] }, WavFormat::Pcm16);
-        let mut file = Brittle { inner: std::io::Cursor::new(captured.clone()), left: Some(WAV_HEAD as usize + 600) };
-        let (e, back) = write_over(&mut file, &replacement).unwrap_err();
-        assert!(back && e.to_string().contains("full"), "{e}");
-        assert_eq!(file.inner.into_inner(), captured);
+        for heals in [true, false] {
+            let mut file = Brittle { inner: std::io::Cursor::new(captured.clone()), left: Some(WAV_HEAD as usize + 600), heals };
+            let (e, back) = write_over(&mut file, &replacement).unwrap_err();
+            assert!(back && e.to_string().contains("full"), "{e}");
+            assert_eq!(file.inner.into_inner(), captured, "a disk that takes no more writes after the failure (heals: {heals})");
+        }
+        // Storage that takes every write is written over.
+        let mut file = Brittle { inner: std::io::Cursor::new(captured.clone()), left: None, heals: true };
+        write_over(&mut file, &replacement).unwrap();
+        assert_eq!(file.inner.into_inner()[..replacement.len()], replacement[..]);
     }
 
     /// Records a take of `frames` frames, written `block` samples at a time (0: all at once), in a

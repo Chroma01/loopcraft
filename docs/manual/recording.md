@@ -224,8 +224,9 @@ unfinished one goes; a cancelled take leaves nothing behind. A take is as long a
 back of a file at the output's rate, some 93 minutes at 48 kHz: there it stops, the hint bar says
 so and the take is kept. If the output comes back from an outage at a higher rate, a take that would
 be too long at it is kept at half that rate (or half again). If the disk fills while a take is recorded, what came before is kept and
-the hint bar says why. If there is no room to keep it as its own file, the unfinished one stays
-where it is and the hint bar says where.
+the hint bar says why. If there is no room to keep it as its own file, it is kept in the unfinished
+one, which the project then uses (each pass of a loop recording a clip of its own part of it);
+where even that cannot be done, the unfinished one stays where it is and the hint bar says where.
 
 ## The score log
 
