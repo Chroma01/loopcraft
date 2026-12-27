@@ -1,6 +1,7 @@
 //! Arrangement commands: working on playlist clips as blocks of song, time markers, and tidying
 //! the channel list.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use loopcraft_project::{
@@ -740,13 +741,38 @@ fn select_clips_in_time(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(select_clips(s, clips))
 }
 
+/// Add a clip to the disjoint spans already covered on its track. Only the nearest span to
+/// the left can cross its start. Each span we absorb leaves the map just once.
+fn cover(spans: &mut BTreeMap<Tick, Tick>, mut start: Tick, mut end: Tick) -> bool {
+    if let Some((&from, &to)) = spans.range(..=start).next_back()
+        && to > start
+    {
+        if to >= end {
+            // In a project supplied directly a clip can have zero length. It must be strictly inside.
+            return from < end;
+        }
+        start = from;
+    }
+    let mut overlaps = false;
+    while let Some((&from, &to)) = spans.range(start..end).next() {
+        spans.remove(&from);
+        end = end.max(to);
+        // An earlier zero-length clip at the new start gives way without overlapping.
+        overlaps |= to > start;
+    }
+    spans.insert(start, end);
+    overlaps
+}
+
 /// Later clips are drawn above earlier clips on their track. Hidden freeze originals occupy no layer.
 fn select_excess(s: &mut Session, exact: bool) -> Value {
-    let clips = &s.project.clips;
+    let mut stacks = BTreeSet::new();
+    let mut tracks = BTreeMap::new();
     let mut selected = Vec::new();
-    for (i, clip) in clips.iter().enumerate().filter(|(_, clip)| !clip.frozen_original()) {
-        let mut lower = clips[..i].iter().filter(|lower| lower.track == clip.track && !lower.frozen_original());
-        if lower.any(|lower| if exact { (lower.start, lower.len) == (clip.start, clip.len) } else { lower.start < clip.end() && clip.start < lower.end() }) {
+    for (i, clip) in s.project.clips.iter().enumerate().filter(|(_, clip)| !clip.frozen_original()) {
+        let above =
+            if exact { !stacks.insert((clip.track, clip.start, clip.len)) } else { cover(tracks.entry(clip.track).or_default(), clip.start, clip.end()) };
+        if above {
             selected.push(i);
         }
     }
@@ -759,13 +785,13 @@ fn select_clips(s: &mut Session, clips: Vec<usize>) -> Value {
 }
 
 fn copy_clips(s: &mut Session, p: &Value, cut: bool) -> Result<Value> {
-    let list = clip_list(s, p)?;
+    let list = if cut { clips_to_remove(s, p)? } else { clip_list(s, p)? };
     let chosen = || list.iter().filter_map(|i| s.project.clips.get(*i));
     let from = chosen().map(|c| c.start).min().unwrap_or(0);
     let len = chosen().map(Clip::end).max().unwrap_or(0).saturating_sub(from);
     let clipboard = Clipboard { clips: chosen().map(|c| Clip { start: c.start - from, ..c.clone() }).collect(), len, from: Some(s.project.clone()) };
     if cut {
-        remove_clips(s, p)?;
+        remove_at(s, &list);
     }
     s.clips = clipboard;
     Ok(json!({"copied": list.len()}))
@@ -1060,14 +1086,22 @@ fn quantize_clips(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"quantized": moved.len()}))
 }
 
+fn clips_to_remove(s: &Session, p: &Value) -> Result<Vec<usize>> {
+    clips_for_edit(s, p, flag(p, "alone")?.unwrap_or(false))
+}
+
 fn remove_clips(s: &mut Session, p: &Value) -> Result<Value> {
-    let list = clips_for_edit(s, p, flag(p, "alone")?.unwrap_or(false))?;
+    let list = clips_to_remove(s, p)?;
+    remove_at(s, &list);
+    Ok(json!({"removed": list.len()}))
+}
+
+fn remove_at(s: &mut Session, list: &[usize]) {
     let mut at = 0;
     s.edit().clips.retain(|_| {
         at += 1;
         list.binary_search(&(at - 1)).is_err()
     });
-    Ok(json!({"removed": list.len()}))
 }
 
 /// Copies a group of clips later by the length of the time selection, else to just after the span
@@ -1623,6 +1657,31 @@ mod tests {
             assert_eq!(run(&mut s, id, json!({}))["clips"], json!(expected));
             assert_eq!(s.view.composer.select.take(), Some(expected));
         }
+    }
+
+    #[test]
+    fn a_clip_bridging_earlier_clips_covers_the_gaps_for_later_layers() {
+        let mut s = Session::default();
+        // The rightmost clip was drawn first. The fourth reaches across both gaps.
+        for (start, len) in [(600, 120), (0, 120), (240, 120), (48, 600), (360, 24), (720, 24), (48, 24), (48, 600)] {
+            run(&mut s, "playlist.addClip", json!({"track": 0, "start": start, "len": len}));
+        }
+        assert_eq!(run(&mut s, "playlist.selectOverlapping", json!({}))["clips"], json!([3, 4, 6, 7]));
+        assert_eq!(run(&mut s, "playlist.selectStacked", json!({}))["clips"], json!([7]));
+    }
+
+    #[test]
+    fn an_empty_clip_overlaps_only_strictly_inside_another_in_either_order() {
+        let mut s = Session::default();
+        // Loading a file clamps lengths. An in-memory project can have empty clips.
+        for (start, len) in [(48, 0), (48, 24), (48, 0), (60, 0), (72, 0), (72, 24), (120, 0), (108, 24)] {
+            run(&mut s, "playlist.addClip", json!({"start": start}));
+            if let Some(clip) = s.edit().clips.last_mut() {
+                clip.len = len;
+            }
+        }
+        assert_eq!(run(&mut s, "playlist.selectOverlapping", json!({}))["clips"], json!([3, 7]));
+        assert_eq!(run(&mut s, "playlist.selectStacked", json!({}))["clips"], json!([2]));
     }
 
     #[test]
