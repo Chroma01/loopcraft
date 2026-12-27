@@ -6,13 +6,16 @@ use loopcraft_audio::hosted::{self, Loader, Note, Transport};
 use loopcraft_engine::{Session, autosave};
 use loopcraft_project::{Hosted, Plugin, Project};
 use serde_json::json;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// A plugin whose state, once changed in its editor, is `tweaked`.
 struct Tweaked;
 
-/// Whether the plugin's state has grown past what a project keeps.
-static LARGE: AtomicBool = AtomicBool::new(false);
+/// The length of the plugin's state once it has grown large, 0 while it is `tweaked`.
+static LARGE: AtomicUsize = AtomicUsize::new(0);
+
+/// The most bytes of state a project keeps: their padded base64 is just the cap.
+const MOST: usize = loopcraft_project::hosted::MAX_STATE / 4 * 3;
 
 /// Whether the plugin gives no state then, as one whose own calls overflow does.
 static NONE: AtomicBool = AtomicBool::new(false);
@@ -23,8 +26,10 @@ impl hosted::Plugin for Tweaked {
         if NONE.load(Ordering::SeqCst) {
             return None;
         }
-        // One byte more than fits: the padding of its base64 takes it past the cap.
-        Some(if LARGE.load(Ordering::SeqCst) { vec![0; loopcraft_project::hosted::MAX_STATE / 4 * 3 + 1] } else { b"tweaked".to_vec() })
+        Some(match LARGE.load(Ordering::SeqCst) {
+            0 => b"tweaked".to_vec(),
+            len => vec![0; len],
+        })
     }
     fn too_large(&self) -> bool {
         NONE.load(Ordering::SeqCst)
@@ -85,9 +90,18 @@ fn the_template_and_the_package_keep_an_installed_plugins_state_as_save_does() {
     let saved = root.join("saved.loopcraft");
     s.execute("file.save", &json!({"path": saved.to_str().unwrap()})).unwrap();
     let on_disk: Project = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
-    // A state too large to keep: each file says so, and has the one the project kept.
-    LARGE.store(true, Ordering::SeqCst);
+    // A state just as large as fits: the package keeps it whole, and says nothing.
+    LARGE.store(MOST, Ordering::SeqCst);
+    let most = root.join("most.zip");
+    let at_most = s.execute("file.exportZip", &json!({"path": most.to_str().unwrap()})).unwrap();
+    let mut most_reopened = Session::default();
+    most_reopened.execute("file.openZip", &json!({"path": most.to_str().unwrap()})).unwrap();
+    // A state too large to keep, by one or two bytes the padding of its base64 takes past the cap:
+    // each file says so, and has the one the project kept.
     let large = root.join("large.zip");
+    LARGE.store(MOST + 2, Ordering::SeqCst);
+    let two_over = s.execute("file.exportZip", &json!({"path": large.to_str().unwrap()})).unwrap();
+    LARGE.store(MOST + 1, Ordering::SeqCst);
     let exported = s.execute("file.exportZip", &json!({"path": large.to_str().unwrap()})).unwrap();
     let again = s.execute("file.save", &json!({})).unwrap();
     let version = s.execute("file.saveNewVersion", &json!({})).unwrap();
@@ -97,11 +111,13 @@ fn the_template_and_the_package_keep_an_installed_plugins_state_as_save_does() {
     NONE.store(false, Ordering::SeqCst);
     let resaved: Project = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
     let mut reopened = Session::default();
-    LARGE.store(false, Ordering::SeqCst);
+    LARGE.store(0, Ordering::SeqCst);
     reopened.execute("file.openZip", &json!({"path": large.to_str().unwrap()})).unwrap();
     let _ = std::fs::remove_dir_all(&root);
 
-    for answer in [exported, again, version, template, none] {
+    assert_eq!(at_most["warnings"], json!([]), "a state just as large as fits is kept");
+    assert_eq!(kept(&most_reopened.project).map(|state| state.len()), Some(MOST), "reopening keeps it whole");
+    for answer in [two_over, exported, again, version, template, none] {
         let warnings = answer["warnings"].as_array().unwrap_or_else(|| panic!("no warning: {answer}"));
         assert!(warnings.len() == 1 && warnings[0].as_str().unwrap().starts_with("Synth: its settings are too large"), "{warnings:?}");
     }
