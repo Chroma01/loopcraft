@@ -1571,7 +1571,7 @@ fn note_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let picked: Vec<Note> = note_indexes(p, notes.len())?.into_iter().filter_map(|i| notes.get(i).cloned()).collect();
     let (first, last) = picked.iter().fold((u32::MAX, 0), |(a, b), n| (a.min(n.start), b.max(n.start.saturating_add(n.len))));
     // By default the copy follows the original, on the step grid.
-    let offset = tick(p, "offset").unwrap_or_else(|| last.saturating_sub(first).div_ceil(STEP).max(1) * STEP);
+    let offset = tick(p, "offset").unwrap_or_else(|| last.saturating_sub(first).div_ceil(STEP).max(1).saturating_mul(STEP));
     let from = notes.len();
     notes.extend(picked.into_iter().map(|n| Note { start: n.start.saturating_add(offset).min(MAX_TICK), ..n }));
     Ok(json!({"indexes": (from..notes.len()).collect::<Vec<_>>()}))
