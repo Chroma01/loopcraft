@@ -341,20 +341,36 @@ fn an_exit_the_user_was_not_asked_about_keeps_the_unsaved_work() {
     let song = dir.join("song.loopproj").to_string_lossy().into_owned();
     // A project changed twice: the timed recovery copy holds the first change only.
     let changed = || {
-        let mut rig = Rig::hosted(bare(), 1.0 / 60.0, |app| app.with_recovery());
+        let mut session = bare();
+        // A render in the background goes on a slice a frame, and this song is a long one.
+        session.jobs.sliced = true;
+        session.execute("playlist.addClip", &json!({"track": 0, "start": 384 * 200, "len": 384})).unwrap();
+        let mut rig = Rig::hosted(session, 1.0 / 60.0, |app| app.with_recovery());
         rig.run("transport.tempo", json!({"bpm": 133}));
         assert!(rig.h.state_mut().session.autosave().unwrap());
         rig.run("transport.tempo", json!({"bpm": 134}));
         rig
     };
     type Steps<'a> = &'a dyn Fn(&mut Rig);
-    let cases: [(&str, Steps, Option<f32>); 6] = [
+    let cases: [(&str, Steps, Option<f32>); 7] = [
         ("never asked", &|_| {}, Some(134.0)),
         (
             "asked, and cancelled",
             &|rig| {
                 assert!(!closes(rig, "engine.execute", json!({"command": "file.exit", "params": {}})));
                 rig.key("Escape");
+            },
+            Some(134.0),
+        ),
+        (
+            "let go, but kept working for a render",
+            &|rig| {
+                let exit = json!({"command": "file.exit", "params": {}});
+                assert!(!closes(rig, "engine.execute", exit));
+                rig.run("file.export", json!({"path": dir.join("song.wav"), "mode": "song", "background": true}));
+                rig.click("confirm.dontSave");
+                rig.click("confirm.keepworking");
+                assert!(rig.app().session.jobs.busy());
             },
             Some(134.0),
         ),

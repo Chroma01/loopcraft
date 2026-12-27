@@ -1196,6 +1196,8 @@ impl LoopcraftApp {
         // The answer to the unsaved question, or a pick's word that the guard passed before it, is
         // for this call only.
         let confirmed = self.pending.take_confirmed();
+        // Read before a take ends below: what it recorded was not asked about.
+        let let_go = confirmed.then_some(self.session.revision);
         // Anything that throws the open project away asks first when there is unsaved work.
         // (Every demo song and starter template has a command of its own under these two ids.)
         let discards = matches!(id, "file.new" | "file.open" | "file.openZip" | "file.revert" | "file.exit" | "file.recent" | "file.restoreBackup")
@@ -1309,7 +1311,7 @@ impl LoopcraftApp {
         }
         let result = self.exec(id, params);
         match id {
-            "file.exit" => self.pending.request_exit(),
+            "file.exit" => self.pending.request_exit(let_go),
             "edit.cut" => self.piano.selected.clear(),
             "tools.lastTweaked" => {
                 let label = result.as_ref().and_then(|tweak| tweak["label"].as_str());
@@ -2084,17 +2086,15 @@ impl eframe::App for LoopcraftApp {
     fn on_exit(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         self.updates.start_pending_update();
-        // Read before the take and the options below change the session.
-        let let_go = dialogs::work_let_go(self);
         // The window closed mid-take: the recording is still written to disk.
         self.end_take();
+        // Work that was offered and not answered stays, and so does another window's.
+        if self.recovery {
+            dialogs::settle_recovery(self);
+        }
         // Options switched from the toolbar and the menus are remembered too.
         if self.settings.persistent() {
             self.exec("options.set", json!({}));
-        }
-        // Work that was offered and not answered stays, and so does another window's.
-        if self.recovery {
-            dialogs::settle_recovery(self, let_go);
         }
     }
 
@@ -4403,6 +4403,26 @@ mod tests {
         assert!(held && app.dialogs.shows_modal(), "the window waits for an answer");
         assert!(app.take.is_none() && app.session.project.clips.len() == 1 && app.session.dirty);
         assert_eq!(app.session.project.channels.last().unwrap().name, "Take 1");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_take_begun_after_dont_save_is_kept_for_the_next_start() {
+        let dir = rig::sandbox("take-after-answer");
+        let mut rig = rig::Rig::hosted(Session::default(), 1.0 / 60.0, |mut app| {
+            app.attach_audio_recorder(Box::new(Input(true, Default::default(), None)));
+            app.with_recovery()
+        });
+        rig.run("transport.tempo", json!({"bpm": 133}));
+        rig.h.state_mut().invoke("file.exit");
+        rig.frames(3);
+        rig.click("confirm.dontSave");
+        let app = rig.h.state_mut();
+        (app.session.song_mode, app.session.record_audio) = (true, true);
+        frame(app, true);
+        assert!(app.take.is_some(), "capturing: {}", app.status);
+        eframe::App::on_exit(app);
+        assert_eq!(loopcraft_engine::autosave::recovery().map(|project| project.clips.len()), Some(1));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

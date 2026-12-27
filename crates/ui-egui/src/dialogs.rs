@@ -151,7 +151,7 @@ pub(crate) struct Pending {
     exit: bool,
     /// The close the app sent itself, which the close guard lets through.
     leaving: bool,
-    /// The revision whose unsaved work the user answered Don't Save for on leaving (`work_let_go`).
+    /// The revision whose unsaved work the user let go by that exit (`work_let_go`).
     let_go: Option<u64>,
 }
 
@@ -177,9 +177,10 @@ impl Pending {
         std::mem::take(&mut self.confirmed)
     }
 
-    /// File ▸ Exit ran: the window closes at the end of the pass.
-    pub(crate) fn request_exit(&mut self) {
-        self.exit = true;
+    /// File ▸ Exit ran: the window closes at the end of the pass. `let_go`: the revision the user
+    /// answered Don't Save for, if that was asked.
+    pub(crate) fn request_exit(&mut self, let_go: Option<u64>) {
+        (self.exit, self.let_go) = (true, let_go);
     }
 
     /// Asks for a file for `dialog`; the next root pass sends the request, and a pick asked for
@@ -249,14 +250,14 @@ pub(crate) fn autosave(app: &mut LoopcraftApp, ctx: &Context) {
 
 /// Whether the user agreed to leave with the project as it is now. A quit by macOS (⌘Q, the Dock,
 /// logging out) reaches `on_exit` without asking.
-pub(crate) fn work_let_go(app: &LoopcraftApp) -> bool {
+fn work_let_go(app: &LoopcraftApp) -> bool {
     app.pending.let_go == Some(app.session.revision)
 }
 
 /// The recovery copy at exit: kept for the next start, with the last changes to the project, while
 /// there is unsaved work the user did not let go, else removed.
-pub(crate) fn settle_recovery(app: &mut LoopcraftApp, let_go: bool) {
-    if let_go || !app.session.dirty {
+pub(crate) fn settle_recovery(app: &mut LoopcraftApp) {
+    if work_let_go(app) || !app.session.dirty {
         app.session.clear_autosave();
     } else if let Err(e) = app.session.autosave() {
         // The window is gone, so the status line can't say it. An earlier timed copy stays.
@@ -418,9 +419,6 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
             }
             (Some(CloseAnswer::DontSave), Some((id, params))) => {
                 app.pending.confirmed = true;
-                if id == "file.exit" {
-                    app.pending.let_go = Some(app.session.revision);
-                }
                 app.invoke_with(&id, params);
             }
             _ => {}
