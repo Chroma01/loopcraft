@@ -729,7 +729,8 @@ fn cover(spans: &mut BTreeMap<Tick, Tick>, mut start: Tick, mut end: Tick) -> bo
         && to > start
     {
         if to >= end {
-            return true;
+            // In a project supplied directly a clip can have zero length. It must be strictly inside.
+            return from < end;
         }
         start = from;
     }
@@ -737,7 +738,8 @@ fn cover(spans: &mut BTreeMap<Tick, Tick>, mut start: Tick, mut end: Tick) -> bo
     while let Some((&from, &to)) = spans.range(start..end).next() {
         spans.remove(&from);
         end = end.max(to);
-        overlaps = true;
+        // An earlier zero-length clip at the new start gives way without overlapping.
+        overlaps |= to > start;
     }
     spans.insert(start, end);
     overlaps
@@ -1639,6 +1641,20 @@ mod tests {
         }
         assert_eq!(run(&mut s, "playlist.selectOverlapping", json!({}))["clips"], json!([3, 4, 6, 7]));
         assert_eq!(run(&mut s, "playlist.selectStacked", json!({}))["clips"], json!([7]));
+    }
+
+    #[test]
+    fn an_empty_clip_overlaps_only_strictly_inside_another_in_either_order() {
+        let mut s = Session::default();
+        // Loading a file clamps lengths. An in-memory project can have empty clips.
+        for (start, len) in [(48, 0), (48, 24), (48, 0), (60, 0), (72, 0), (72, 24), (120, 0), (108, 24)] {
+            run(&mut s, "playlist.addClip", json!({"start": start}));
+            if let Some(clip) = s.edit().clips.last_mut() {
+                clip.len = len;
+            }
+        }
+        assert_eq!(run(&mut s, "playlist.selectOverlapping", json!({}))["clips"], json!([3, 7]));
+        assert_eq!(run(&mut s, "playlist.selectStacked", json!({}))["clips"], json!([2]));
     }
 
     #[test]
