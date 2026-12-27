@@ -375,13 +375,7 @@ fn take_turn(dir: &Path) -> std::io::Result<std::fs::File> {
 /// The lock on the file `name` in `dir`, waited for `tries` times 20 ms; a file system without locks
 /// goes without.
 fn lock_in(dir: &Path, name: &str, tries: u32, busy: &str) -> std::io::Result<std::fs::File> {
-    let at = dir.join(name);
-    // Only a file is opened: opening anything else may wait for good (a FIFO, for a reader).
-    // shortcut: one put there between this look and the open is opened all the same.
-    if std::fs::metadata(&at).is_ok_and(|meta| !meta.is_file()) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is not a lock file", at.display())));
-    }
-    let file = std::fs::File::options().create(true).truncate(false).write(true).open(at)?;
+    let file = open_lock(&dir.join(name))?;
     for _ in 0..tries {
         match file.try_lock() {
             Ok(()) => return Ok(file),
@@ -391,6 +385,63 @@ fn lock_in(dir: &Path, name: &str, tries: u32, busy: &str) -> std::io::Result<st
         }
     }
     Err(std::io::Error::new(std::io::ErrorKind::TimedOut, busy.to_string()))
+}
+
+/// The lock file `at`, made when not there. Only a file is opened, in one step: not what a symbolic
+/// link names (it may be outside the folder, and not there yet), and never waited on (a FIFO's opening
+/// waits for a reader).
+fn open_lock(at: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags};
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        std::fs::File::from(rustix::fs::open(at, flags, Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH)?)
+    };
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: a link is opened itself, and refused below.
+        std::fs::File::options().create(true).truncate(false).write(true).custom_flags(0x0020_0000).open(at)?
+    };
+    #[cfg(not(any(unix, windows)))]
+    let file = std::fs::File::options().create(true).truncate(false).write(true).open(at)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is not a lock file", at.display())));
+    }
+    Ok(file)
+}
+
+/// The folder of the save locks: on Unix one of the user's own in the temporary folder, which others
+/// share, so that no one else can make, take or hold a lock of the user's saves.
+#[cfg(unix)]
+fn saving_folder() -> PathBuf {
+    std::env::temp_dir().join(format!("loopcraft-{}", rustix::process::getuid().as_raw()))
+}
+
+#[cfg(not(unix))]
+fn saving_folder() -> PathBuf {
+    std::env::temp_dir()
+}
+
+/// [`saving_folder`], made when not there, or why it is not the user's own.
+fn own_saving_folder() -> std::io::Result<PathBuf> {
+    let dir = saving_folder();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        let meta = std::fs::symlink_metadata(&dir)?;
+        if !meta.is_dir() || meta.uid() != rustix::process::getuid().as_raw() {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{} is not a folder of this user's", dir.display())));
+        }
+        if meta.mode() & 0o077 != 0 {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(dir)
 }
 
 /// How the files whose locks say who may save a project file begin ([`SAVING`] `<key>` [`LOCK`]): one
@@ -406,7 +457,7 @@ const LOCK: &str = ".lock";
 fn saving_lock(file: &Path) -> PathBuf {
     let key = real(file).to_string_lossy().to_lowercase();
     let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-    std::env::temp_dir().join(format!("{SAVING}{hash:016x}{LOCK}"))
+    saving_folder().join(format!("{SAVING}{hash:016x}{LOCK}"))
 }
 
 /// The turn to save a project over `file`, backups kept or not, or why there is none; waited for a few
@@ -414,8 +465,8 @@ fn saving_lock(file: &Path) -> PathBuf {
 /// [`std::io::ErrorKind::TimedOut`].
 fn take_save_turn(file: &Path) -> std::io::Result<std::fs::File> {
     let lock = saving_lock(file);
-    let (Some(dir), Some(name)) = (lock.parent(), lock.file_name()) else { return Err(std::io::Error::other("no temporary folder")) };
-    lock_in(dir, &name.to_string_lossy(), 150, "another LoopCraft is saving this project")
+    let Some(name) = lock.file_name() else { return Err(std::io::Error::other("no temporary folder")) };
+    lock_in(&own_saving_folder()?, &name.to_string_lossy(), 150, "another LoopCraft is saving this project")
 }
 
 /// Backups whose save is over though the list could not be changed to say so: the next change to the
@@ -1606,6 +1657,22 @@ pub(crate) mod tests {
             assert!(keep_backup(path, |part| std::fs::write(part, "refused")).is_err());
             assert_eq!(mine(), kept);
             std::fs::remove_file(folder.join(TURN)).unwrap();
+            // Nor is a lock a dangling link: what it names, maybe outside the folder, is not made.
+            let outside = data_folder().unwrap().join("outside.lock");
+            for (lock, saving) in [(saving_lock(&file), true), (folder.join(TURN), false)] {
+                std::os::unix::fs::symlink(&outside, &lock).unwrap();
+                let refused =
+                    if saving { write_project(path, b"refused").is_err() } else { keep_backup(path, |part| std::fs::write(part, "refused")).is_err() };
+                assert!(refused, "{}", lock.display());
+                assert_eq!((std::fs::read_to_string(&file).unwrap().as_str(), mine(), outside.exists()), ("second", kept.clone(), false));
+                std::fs::remove_file(&lock).unwrap();
+            }
+            // The save locks are in a folder of the user's own, made so again when others may use it.
+            use std::os::unix::fs::PermissionsExt;
+            let saving = saving_lock(&file).parent().unwrap().to_path_buf();
+            std::fs::set_permissions(&saving, std::fs::Permissions::from_mode(0o777)).unwrap();
+            write_project(path, b"second").unwrap();
+            assert_eq!(std::fs::metadata(&saving).unwrap().permissions().mode() & 0o777, 0o700);
         }
         for name in mine() {
             std::fs::remove_file(folder.join(name)).unwrap();
