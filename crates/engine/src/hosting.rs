@@ -269,6 +269,19 @@ pub(crate) fn copy_states(from: &loopcraft_project::Project, to: &mut loopcraft_
     }
 }
 
+/// Gives the plugins of `to` the state a save stored in `stored` over the one they had in
+/// `unstored`; a plugin whose state in `to` is another one (loaded before or after) keeps it.
+pub(crate) fn carry_stored(unstored: &loopcraft_project::Project, stored: &loopcraft_project::Project, to: &mut loopcraft_project::Project) {
+    let same = |a: &Hosted, b: &Hosted| (a.uid, a.format, &a.path, &a.id) == (b.uid, b.format, &b.path, &b.id);
+    for entry in to.hosted_mut() {
+        if let (Some(was), Some(now)) = (unstored.hosted().find(|h| same(h, entry)), stored.hosted().find(|h| same(h, entry)))
+            && entry.state == was.state
+        {
+            entry.state.clone_from(&now.state);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

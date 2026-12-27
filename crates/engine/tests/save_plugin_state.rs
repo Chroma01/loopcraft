@@ -156,5 +156,19 @@ fn saving_an_installed_plugins_changed_state_is_no_edit() {
     assert_eq!(s.history(), history, "the script is no edit: no undo step, the redo kept");
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(s.project.tempo, 100.0, "the redo still replays the edit");
+
+    // A state a script loads is an edit: its undo step takes it back with the rest.
+    let mut s = playing(11);
+    s.execute("file.save", &json!({"path": dir.join("loading.loopcraft").to_str().unwrap()})).unwrap();
+    let mut state = s.project.channels[0].clone();
+    state.plugin.hosted.as_deref_mut().unwrap().set_state(b"loaded");
+    let file = dir.join("loaded.loopchan");
+    std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+    let (was, tempo) = (states(&s), s.project.tempo);
+    let load = json!({"channel": 0, "path": file.to_str().unwrap()});
+    s.execute("script.run", &json!({"text": format!("channel.loadState {load}\ntransport.tempo {{\"bpm\": 90}}")})).unwrap();
+    assert_ne!(states(&s), was, "the script loads the state");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((states(&s), s.project.tempo), (was, tempo), "undo takes the loaded state back with the tempo");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -98,9 +98,16 @@ pub struct Console {
     left: usize,
     /// How many times the history was stepped (undone or redone): a script that did is not one step.
     pub(crate) stepped: usize,
+    /// The project before and after each save in the scripts running now stored the plugins' state.
+    pub(crate) stored: Vec<(Arc<loopcraft_project::Project>, Arc<loopcraft_project::Project>)>,
 }
 
 impl Console {
+    /// Whether a script is running now.
+    pub(crate) fn running(&self) -> bool {
+        self.depth > 0
+    }
+
     /// The lines that ran, oldest first.
     pub fn entries(&self) -> &VecDeque<Entry> {
         &self.entries
@@ -492,7 +499,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let pattern_ids = s.pattern_ids.clone();
     let (program, pending) = (s.controllers.program, s.controllers.outbox.len());
     let (armed, track_edits, mixer_edits) = (s.view.arrange.armed, s.track_edits, s.mixer_edits);
-    let (path, dirty, stepped) = (s.path.clone(), s.dirty, s.scripts.stepped);
+    let (path, dirty, stepped, saves) = (s.path.clone(), s.dirty, s.scripts.stepped, s.scripts.stored.len());
     if s.scripts.depth == 0 {
         s.scripts.left = MAX_STEPS;
     }
@@ -500,6 +507,10 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     s.scripts.depth += 1;
     let outcome = runner.block(s, &script.lines);
     s.scripts.depth -= 1;
+    let stored = s.scripts.stored.get(saves..).unwrap_or_default().to_vec();
+    if s.scripts.depth == 0 {
+        s.scripts.stored.clear();
+    }
     for entry in &runner.entries {
         s.scripts.keep(entry.clone());
     }
@@ -533,10 +544,11 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     // another file (opened one, saved it under another name): what is undone stays with its file.
     // A script that undid or redid leaves the history as it would be by hand: an undo is no edit.
     if !script.each && s.path == path && s.scripts.stepped == stepped {
-        // The plugins' own state a save stored on the way is no edit either: the step starts from it.
+        // The plugins' own state a save stored on the way is no edit either: the step starts from
+        // it. A state the script loaded is one, and stays in the step.
         let mut before = before;
-        if !Arc::ptr_eq(&before, &s.project) {
-            crate::hosting::copy_states(&s.project, Arc::make_mut(&mut before));
+        for (unstored, saved) in &stored {
+            crate::hosting::carry_stored(unstored, saved, Arc::make_mut(&mut before));
         }
         // A script that only took the armed track elsewhere among tracks like it changed it too.
         let changed =

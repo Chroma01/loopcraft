@@ -986,6 +986,10 @@ impl Session {
             self.pattern_ids = pattern_ids;
             return result;
         }
+        // A script running starts its one step from what was saved too, the states it loaded aside.
+        if !Arc::ptr_eq(&unstored, &before) && self.scripts.running() {
+            self.scripts.stored.push((unstored.clone(), before.clone()));
+        }
         // A gesture under way goes on from the project as it began, but with what was just saved.
         if !Arc::ptr_eq(&unstored, &before)
             && self.last_drag.is_some()
