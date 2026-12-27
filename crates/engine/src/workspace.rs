@@ -357,7 +357,11 @@ fn made_in(dir: &Path) -> std::result::Result<Vec<Made>, String> {
 
 fn list_made(dir: &Path, made: &[Made]) -> std::result::Result<(), String> {
     let json = serde_json::to_vec(made).map_err(|e| e.to_string())?;
-    craft_atomic::atomic_write(&dir.join(MADE), &json).map_err(|e| format!("{}: {e}", dir.display()))
+    let written = craft_atomic::atomic_write(&dir.join(MADE), &json);
+    // Tests fail the flush of the folder, after the list took its place.
+    #[cfg(test)]
+    let written = written.and_then(|()| if tests::unflushed().iter().any(|d| d == dir) { Err(std::io::Error::other("not flushed")) } else { Ok(()) });
+    written.map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 /// The lock on the list of the backups in `dir`, or why there is none; a file system without locks
@@ -387,10 +391,17 @@ fn lock_in(dir: &Path, name: &str, tries: u32, busy: &str) -> std::io::Result<st
 /// replace, not both the one before, and the backups go in the order the files were written.
 const SAVING: &str = "loopcraft-saves.lock";
 
+/// Where [`SAVING`] is: the data folder, which every LoopCraft of the user shares whatever backup
+/// folder each was set to.
+fn saving_folder() -> Option<PathBuf> {
+    data_folder().or_else(backup_folder)
+}
+
 /// The turn to save a project over the file there (`None` when no backups are kept), or why there is
-/// none; waited for a few seconds.
+/// none; waited for a few seconds. When another LoopCraft holds it all that time, the error is
+/// [`std::io::ErrorKind::TimedOut`].
 fn take_save_turn() -> std::io::Result<Option<std::fs::File>> {
-    let Some(dir) = backup_folder().filter(|_| prefs::with(|p| p.workspace.backups_keep) > 0) else { return Ok(None) };
+    let Some(dir) = saving_folder().filter(|_| prefs::with(|p| p.workspace.backups_keep) > 0) else { return Ok(None) };
     std::fs::create_dir_all(&dir)?;
     lock_in(&dir, SAVING, 150, "another LoopCraft is saving").map(Some)
 }
@@ -447,14 +458,26 @@ fn remove_backup(path: &Path) -> std::io::Result<()> {
     std::fs::remove_file(path)
 }
 
-/// Whether a write to `file` would replace [`MADE`], [`TURN`] or [`SAVING`] in the backup folder, there already
-/// or not, also through a symbolic link (a save keeps the link and replaces what it names).
+/// `path` as the file system names it, as far as it is there: the rest, not there yet, as spelled.
+fn real(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    for there in path.ancestors() {
+        if let (Ok(real), Ok(rest)) = (std::fs::canonicalize(there), path.strip_prefix(there)) {
+            return if rest.as_os_str().is_empty() { real } else { real.join(rest) };
+        }
+    }
+    path
+}
+
+/// Whether a write to `file` would replace [`MADE`], [`TURN`] or [`SAVING`] in the backup folder or
+/// the folder of [`SAVING`], there already or not (nor their folder), also through a symbolic link (a
+/// save keeps the link and replaces what it names).
 fn is_list(file: &Path) -> bool {
-    let Some(dir) = backup_folder().and_then(|dir| std::fs::canonicalize(dir).ok()) else { return false };
+    let dirs: Vec<PathBuf> = [backup_folder(), saving_folder()].into_iter().flatten().map(|dir| real(&dir)).collect();
     let kept = |file: &Path| {
         let named = file.file_name().is_some_and(|name| [MADE, TURN, SAVING].iter().any(|kept| name.eq_ignore_ascii_case(kept)));
         let folder = file.parent().map(|dir| if dir.as_os_str().is_empty() { Path::new(".") } else { dir });
-        named && folder.and_then(|folder| std::fs::canonicalize(folder).ok()).is_some_and(|folder| folder == dir)
+        named && folder.is_some_and(|folder| dirs.contains(&real(folder)))
     };
     // A link to a file not there yet is followed by hand: the write would create what it names.
     let mut at = file.to_path_buf();
@@ -503,20 +526,28 @@ fn make_backup(path: &str, saved: Option<u64>, write: impl FnOnce(&Path) -> std:
     let _ = std::fs::remove_file(&part);
     let (name, print_made) = published.map_err(io)?;
     let as_made = || print(&dir.join(&name)) == Some(print_made);
+    let kept = Made { project: identity(path), name: name.clone(), print: print_made, pending: true };
 
     let listed = change_made(&dir, true, |made| {
         if !as_made() {
             return Err(format!("{name} was removed or saved over"));
         }
-        let kept = Made { project: identity(path), name: name.clone(), print: print_made, pending: true };
         made.push(kept.clone());
-        Ok(Some(kept))
+        Ok(Some(kept.clone()))
     });
-    if listed.is_err() && as_made() {
-        // Unlisted, nothing would ever remove it.
-        let _ = std::fs::remove_file(dir.join(&name));
+    match listed {
+        // The list may have taken its place all the same, its folder not flushed: then it names the
+        // backup, which stays.
+        Err(_) if as_made() && made_in(&dir).is_ok_and(|made| made.iter().any(|m| m.is(&kept))) => Ok(Some(kept)),
+        Err(e) => {
+            if as_made() {
+                // Unlisted, nothing would ever remove it.
+                let _ = std::fs::remove_file(dir.join(&name));
+            }
+            Err(e)
+        }
+        listed => listed,
     }
-    listed
 }
 
 /// Drops the oldest backups of the project file that `kept`, the one just made, is of beyond the
@@ -637,8 +668,13 @@ fn write_project_with(fs: &Replacing, path: &str, json: &[u8]) -> std::io::Resul
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "LoopCraft keeps its list of backups with this file"));
     }
     // Held until the backups are settled, and taken before looking for the file: another save to the
-    // same place, also a first one, comes before or after this one, never in between.
+    // same place, also a first one, comes before or after this one, never in between. While another
+    // LoopCraft is saving, this save waits, and is refused when it waits too long: written meanwhile,
+    // it could replace that one's version with none kept, or drop that one's backup.
     let turn = take_save_turn();
+    if let Some(e) = turn.as_ref().err().filter(|e| e.kind() == std::io::ErrorKind::TimedOut) {
+        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{e}; the project was not saved, try again")));
+    }
     // A first save replaces nothing. The file is copied as it stands, never read whole.
     let replacing = file.is_file();
     let kept = if replacing { make_backup(path, Some(written(file)), |part| std::fs::copy(file, part).map(drop)) } else { Ok(None) };
@@ -824,6 +860,13 @@ pub(crate) mod tests {
 
     pub(super) fn unremovable() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
         UNREMOVABLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Folders whose list of backups [`list_made`] writes and then fails to flush.
+    static UNFLUSHED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(super) fn unflushed() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+        UNFLUSHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn run(s: &mut Session, id: &str, p: Value) -> Value {
@@ -1444,6 +1487,30 @@ pub(crate) mod tests {
             }
         }
         run(s, "options.set", json!({"backups_keep": 1}));
+
+        // While another LoopCraft saves, whatever backup folder it was set to, a save waits for it, and
+        // is refused rather than write in between.
+        let held = std::fs::File::options().create(true).truncate(false).write(true).open(data_folder().unwrap().join(SAVING)).unwrap();
+        held.lock().unwrap();
+        let elsewhere = data_folder().unwrap().join("other-backups");
+        for other in [false, true] {
+            run(s, "options.set", json!({"backup_folder": if other { elsewhere.to_str().unwrap() } else { "" }}));
+            let refused = write_project(path, b"refused");
+            assert!(refused.is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut), "other folder {other}");
+            assert_eq!((std::fs::read_to_string(&file).unwrap().as_str(), mine().len(), elsewhere.exists()), ("second", 0, false), "other folder {other}");
+        }
+        run(s, "options.set", json!({"backup_folder": ""}));
+        drop(held);
+
+        // A backup the list names stays, though its folder could not be flushed after the list was.
+        unflushed().push(folder.clone());
+        let listed = make_backup(path, None, |part| std::fs::write(part, "listed"));
+        unflushed().clear();
+        let listed = listed.unwrap().unwrap();
+        assert!(mine().contains(&listed.name) && made_in(&folder).unwrap().iter().any(|m| m.is(&listed)));
+        take_back(&listed).unwrap();
+        assert!(mine().is_empty() && over().is_empty());
+
         let since = save();
 
         // A list that cannot be read is left as it is, and nothing is dropped by it.
@@ -1458,7 +1525,17 @@ pub(crate) mod tests {
         assert!(matches!(s.execute("file.save", &json!({"path": list.to_str().unwrap()})), Err(Error::Io(_))));
         assert_eq!(std::fs::read(&list).unwrap(), listed);
         // Nor through a link to it, and nor is the file next to it.
-        assert!(matches!(s.execute("file.save", &json!({"path": folder.join(TURN).to_str().unwrap()})), Err(Error::Io(_))));
+        for next in [folder.join(TURN), data_folder().unwrap().join(SAVING)] {
+            assert!(matches!(s.execute("file.save", &json!({"path": next.to_str().unwrap()})), Err(Error::Io(_))), "{}", next.display());
+        }
+        // Nor in a backup folder not made yet: the save would make it.
+        let unmade = data_folder().unwrap().join("unmade-backups");
+        run(s, "options.set", json!({"backup_folder": unmade.to_str().unwrap()}));
+        for name in [MADE, TURN, SAVING] {
+            let refused = s.execute("file.save", &json!({"path": unmade.join(name).to_str().unwrap()}));
+            assert!(refused.is_err_and(|e| e.to_string().contains("list of backups")) && !unmade.exists(), "{name}");
+        }
+        run(s, "options.set", json!({"backup_folder": ""}));
         #[cfg(unix)]
         {
             let link = data_folder().unwrap().join("shared-link.loopproj");
