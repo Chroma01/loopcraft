@@ -1125,9 +1125,11 @@ impl Instance {
 
     /// Its state as it saves it: the component's, then a separate controller's. Main thread. None,
     /// with `too_large` set, where either is more than a state may be: a part of it is not its state.
+    /// None too where either fails, but for a controller that has no state of its own.
     pub fn save(&self) -> Option<Vec<u8>> {
         self.too_large.store(false, Ordering::Release);
-        let state = |save: &dyn Fn(*mut IBStream) -> tresult| -> Option<Vec<u8>> {
+        // The bytes, or what it answered instead; None where it crashed or gave too much.
+        let state = |save: &dyn Fn(*mut IBStream) -> tresult| -> Option<Result<Vec<u8>, tresult>> {
             let stream = Stream::of(Vec::new());
             let s = stream.as_com_ref::<IBStream>()?;
             let saved = self.call(|| save(s.as_ptr()));
@@ -1136,17 +1138,21 @@ impl Instance {
                 self.too_large.store(true, Ordering::Release);
                 return None;
             }
-            (saved.ok()? == kResultOk).then(|| stream.bytes.take())
+            let saved = saved.ok()?;
+            Some(if saved == kResultOk { Ok(stream.bytes.take()) } else { Err(saved) })
         };
         let component = &self.component;
         // SAFETY: the component's own state call, into our stream.
-        let own = state(&|s| unsafe { component.getState(s) })?;
-        let controller = self.controller.as_ref().filter(|_| self.separate);
-        // SAFETY: as above, for the controller.
-        let theirs = controller.and_then(|controller| state(&|s| unsafe { controller.getState(s) })).unwrap_or_default();
-        if self.too_large.load(Ordering::Acquire) {
-            return None;
-        }
+        let own = state(&|s| unsafe { component.getState(s) })?.ok()?;
+        let theirs = match self.controller.as_ref().filter(|_| self.separate) {
+            // SAFETY: as above, for the controller.
+            Some(controller) => match state(&|s| unsafe { controller.getState(s) })? {
+                Ok(bytes) => bytes,
+                Err(answer) if answer == kNotImplemented => Vec::new(),
+                Err(_) => return None,
+            },
+            None => Vec::new(),
+        };
         let mut out = MAGIC.to_vec();
         out.extend_from_slice(&(own.len() as u32).to_le_bytes());
         out.extend(own);
