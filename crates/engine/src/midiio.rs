@@ -1735,10 +1735,10 @@ fn into_pattern(s: &mut Session, parts: Vec<Part>, feeds: &Feeds, o: &ImportOpti
     r.lost("pitch bend a pattern has no place for", bent.iter().filter_map(|source| Some(feeds.get(source)?.moves)).sum());
     let mut notes = Vec::new();
     for part in parts {
-        // (Only the notes of the percussion channel: a part can merge it with melodic ones.)
-        notes.extend(
-            part.keyed(is_drums(kind).then_some(kind), false, &mut r).into_iter().map(|n| Note { start: n.start.saturating_add(o.tick).min(MAX_TICK), ..n }),
-        );
+        // (A Drum Machine maps a whole part that is mostly drums, as it always has; Drum Pads and a
+        // Drum Synth only the notes of the percussion channel, since a part can merge it with melodic ones.)
+        let (map, all) = if kind == PluginKind::DrumMachine { (part.drums().then_some(kind), true) } else { (is_drums(kind).then_some(kind), false) };
+        notes.extend(part.keyed(map, all, &mut r).into_iter().map(|n| Note { start: n.start.saturating_add(o.tick).min(MAX_TICK), ..n }));
     }
     let into = s.edit().patterns.get_mut(pattern).ok_or_else(|| missing("pattern", pattern))?.notes.entry(id).or_default();
     let first = into.len();

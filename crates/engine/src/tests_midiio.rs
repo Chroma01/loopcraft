@@ -1330,6 +1330,24 @@ fn a_part_of_drums_and_melody_maps_only_the_percussion_channel_into_a_drum_chann
 }
 
 #[test]
+fn a_drum_machine_maps_a_part_of_drums_and_melody_whole_only_when_it_is_mostly_drums() {
+    let dir = folder("mixed-kit");
+    // One track: snares on the percussion channel, a melodic note on the first channel.
+    for (snares, want) in [(1, vec![38, 64]), (2, vec![61, 61, 65])] {
+        let mut notes: Vec<midi::Note> = (0..snares).map(|i| note(i * 480, 120, 38, 110, DRUMS)).collect();
+        notes.push(note(960, 120, 64, 100, 0));
+        let path = saved(&dir, &format!("kit{snares}.mid"), &Smf { ppq: 480, tracks: vec![Track { notes, ..Track::default() }], ..Smf::default() });
+        let mut s = Session::default();
+        run(&mut s, "channel.add", json!({"kind": "drum-machine"}));
+        let ch = s.channel;
+        run(&mut s, "file.importMidi", json!({"path": path, "mode": "intoPattern", "channel": ch}));
+        let keys: Vec<u8> = notes_of(&s, 0, ch).into_iter().map(|(_, _, key, _)| key).collect();
+        assert_eq!(keys, want, "{snares} snares");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn only_the_parts_chosen_come_into_a_project() {
     let dir = folder("parts");
     // Three named tracks; the middle one moves its volume after its first note (a curve).
