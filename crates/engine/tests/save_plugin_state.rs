@@ -117,5 +117,22 @@ fn saving_an_installed_plugins_changed_state_is_no_edit() {
     drag(&mut s, 2);
     assert_eq!(tracks(&s), twice, "the total counts from the start of the drag");
     assert_eq!(states(&s), [b"tweaked".to_vec()], "the drag keeps what was saved");
+
+    // Cancelling a take saved midway still takes its notes back.
+    let mut s = playing(9);
+    let notes = |s: &Session| serde_json::to_value(&s.project.patterns).unwrap();
+    let before = notes(&s);
+    s.execute("transport.record", &json!({})).unwrap();
+    for event in [json!({"from": 0}), json!({"key": 64, "start": 0})] {
+        let mut event = event;
+        event["drag"] = json!("take");
+        s.execute("record.pass", &event).unwrap();
+    }
+    assert_ne!(notes(&s), before, "a note is recorded");
+    s.execute("file.save", &json!({"path": dir.join("taken.loopcraft").to_str().unwrap()})).unwrap();
+    assert_eq!(states(&s), [b"tweaked".to_vec()]);
+    assert_eq!(s.execute("transport.cancelRecording", &json!({})).unwrap()["notes"], true);
+    assert_eq!(notes(&s), before, "the take is gone");
+    assert_eq!(states(&s), [b"tweaked".to_vec()], "what was saved stays");
     let _ = std::fs::remove_dir_all(&dir);
 }

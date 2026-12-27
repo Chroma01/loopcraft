@@ -991,7 +991,9 @@ impl Session {
             && self.last_drag.is_some()
             && let Some((began, ..)) = self.undo.last_mut()
         {
+            let was = began.clone();
             hosting::copy_states(&before, Arc::make_mut(began));
+            self.live.take_begins_at(&was, began);
         }
         // A parameter moved while automation is recorded writes its curve too: the whole pass is one step.
         let (pass, failed) = autoedit::follow(self, id, params, &before);

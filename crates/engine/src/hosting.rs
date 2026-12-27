@@ -263,7 +263,7 @@ pub(crate) fn store_states(s: &mut Session) {
 /// Gives the plugins of `to` the state they have in `from`.
 pub(crate) fn copy_states(from: &loopcraft_project::Project, to: &mut loopcraft_project::Project) {
     for entry in to.hosted_mut() {
-        if let Some(now) = from.hosted().find(|now| (now.uid, now.format, &now.id) == (entry.uid, entry.format, &entry.id)) {
+        if let Some(now) = from.hosted().find(|now| (now.uid, now.format, &now.path, &now.id) == (entry.uid, entry.format, &entry.path, &entry.id)) {
             entry.state.clone_from(&now.state);
         }
     }
@@ -281,6 +281,21 @@ mod tests {
     /// The same list for every test: they share the process's.
     fn install() {
         set_installed(vec![found("synth", true), found("verb", false)]);
+    }
+
+    #[test]
+    fn a_state_goes_only_to_the_same_plugin() {
+        let playing = |path: &str, state: &str| {
+            let mut project = loopcraft_project::Project::default();
+            let hosted = Hosted { path: path.into(), id: "synth".into(), state: state.into(), uid: 7, ..Hosted::default() };
+            project.channels[0].plugin = Plugin::of_hosted(hosted, true);
+            project
+        };
+        for (path, state) in [("a.clap", "bmV3"), ("b.clap", "b2xk")] {
+            let mut began = playing(path, "b2xk");
+            copy_states(&playing("a.clap", "bmV3"), &mut began);
+            assert_eq!(began.hosted().next().unwrap().state, state, "{path}");
+        }
     }
 
     #[test]
