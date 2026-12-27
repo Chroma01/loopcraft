@@ -622,6 +622,10 @@ fn step_of(s: &mut Session, p: &Value, (i, pad): (usize, usize), buf: &Arc<Audio
     let made = match op {
         "copy" | "cut" => {
             let (from, to) = picked()?;
+            // Work::push refuses an empty sample. Keep the last copy if the cut cannot go ahead.
+            if op == "cut" && (from, to) == (0, frames) {
+                return Err(Error::BadParam("that would leave no audio at all".into()));
+            }
             s.editing.clipboard = Some(Arc::new(edit::cut(buf, from, to)));
             if op == "copy" {
                 return Ok(Err(json!({"copied": to - from})));
