@@ -151,7 +151,7 @@ pub(crate) struct Pending {
     exit: bool,
     /// The close the app sent itself, which the close guard lets through.
     leaving: bool,
-    /// The revision whose unsaved work the user let go by leaving (`work_let_go`).
+    /// The revision whose unsaved work the user answered Don't Save for on leaving (`work_let_go`).
     let_go: Option<u64>,
 }
 
@@ -258,9 +258,9 @@ pub(crate) fn work_let_go(app: &LoopcraftApp) -> bool {
 pub(crate) fn settle_recovery(app: &mut LoopcraftApp, let_go: bool) {
     if let_go || !app.session.dirty {
         app.session.clear_autosave();
-    } else {
-        // If this fails, the last timed copy is still there.
-        let _ = app.session.autosave();
+    } else if let Err(e) = app.session.autosave() {
+        // The window is gone, so the status line can't say it. An earlier timed copy stays.
+        eprintln!("loopcraft: the unsaved work could not be kept in full: {e}");
     }
 }
 
@@ -297,7 +297,6 @@ pub(crate) fn close_requested(app: &mut LoopcraftApp) -> CloseDecision {
         return CloseDecision::Hold;
     }
     if std::mem::take(&mut app.pending.leaving) {
-        app.pending.let_go = Some(app.session.revision);
         return CloseDecision::Close;
     }
     if !app.session.jobs.busy() {
@@ -419,6 +418,9 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
             }
             (Some(CloseAnswer::DontSave), Some((id, params))) => {
                 app.pending.confirmed = true;
+                if id == "file.exit" {
+                    app.pending.let_go = Some(app.session.revision);
+                }
                 app.invoke_with(&id, params);
             }
             _ => {}

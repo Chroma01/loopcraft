@@ -281,12 +281,21 @@ fn exit_run_as_a_command_closes_the_window_after_the_question_about_unsaved_work
     assert!(closes(&mut rig, "ui.click", json!({"id": "confirm.dontSave"})), "Don't save closes it");
 }
 
-/// Answers File ▸ Exit's question with Don't Save. The close that sends is then let through, as when
-/// the window reports it.
-fn leave_without_saving(rig: &mut Rig) {
+/// Answers File ▸ Exit's question with Don't Save, which asks the window to close.
+fn answer_dont_save(rig: &mut Rig) {
     assert!(!closes(rig, "engine.execute", json!({"command": "file.exit", "params": {}})));
     assert!(closes(rig, "ui.click", json!({"id": "confirm.dontSave"})));
+}
+
+/// The close the app asked for, as the window reports it: it is let through.
+fn let_window_close(rig: &mut Rig) {
     assert!(matches!(crate::dialogs::close_requested(rig.h.state_mut()), craft::ui::shell::embed::CloseDecision::Close));
+}
+
+/// Leaves through File ▸ Exit and Don't Save.
+fn leave_without_saving(rig: &mut Rig) {
+    answer_dont_save(rig);
+    let_window_close(rig);
 }
 
 #[test]
@@ -339,7 +348,7 @@ fn an_exit_the_user_was_not_asked_about_keeps_the_unsaved_work() {
         rig
     };
     type Steps<'a> = &'a dyn Fn(&mut Rig);
-    let cases: [(&str, Steps, Option<f32>); 5] = [
+    let cases: [(&str, Steps, Option<f32>); 6] = [
         ("never asked", &|_| {}, Some(134.0)),
         (
             "asked, and cancelled",
@@ -348,6 +357,15 @@ fn an_exit_the_user_was_not_asked_about_keeps_the_unsaved_work() {
                 rig.key("Escape");
             },
             Some(134.0),
+        ),
+        (
+            "let go, then changed before the window closed",
+            &|rig| {
+                answer_dont_save(rig);
+                rig.run("transport.tempo", json!({"bpm": 135}));
+                let_window_close(rig);
+            },
+            Some(135.0),
         ),
         (
             "let go, then changed again",
