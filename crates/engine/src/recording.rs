@@ -151,6 +151,8 @@ pub struct TakeFile {
     longest: f64,
     /// What went wrong writing it, or that it reached its longest: what came before is kept.
     trouble: Option<String>,
+    /// Why the file's length could not be told after a write failed: reading it back says so.
+    unmeasured: Option<String>,
     kept: bool,
     /// Frames [`TakeFile::read`] leaves out, in order, and the frames of silence put in their place.
     left_out: Vec<(std::ops::Range<u64>, u64)>,
@@ -180,7 +182,7 @@ impl TakeFile {
     /// A take to be written to `path` once its input runs; the longest it is kept is `longest`
     /// seconds at the output's rate.
     pub fn new(path: PathBuf, longest: f64) -> TakeFile {
-        TakeFile { path, out: None, channels: 0, rate: 0, samples: 0, limit: 0, longest, trouble: None, kept: false, left_out: Vec::new() }
+        TakeFile { path, out: None, channels: 0, rate: 0, samples: 0, limit: 0, longest, trouble: None, unmeasured: None, kept: false, left_out: Vec::new() }
     }
 
     pub fn path(&self) -> &Path {
@@ -212,7 +214,7 @@ impl TakeFile {
         if let Some(out) = self.out.take() {
             let (mut file, _waiting) = out.into_parts();
             // (A length that cannot be told cuts nothing: reading the take back says what is wrong.)
-            let length = file.metadata().map(|m| m.len()).ok();
+            let length = file.metadata().map(|m| m.len()).map_err(|e| self.unmeasured = Some(format!("{}: {e}", self.path.display()))).ok();
             let channels = u64::from(self.channels.max(1));
             let kept = length.map_or(self.samples, |length| (length.saturating_sub(WAV_HEAD) / 4).min(self.samples));
             self.samples = kept - kept % channels;
@@ -242,8 +244,8 @@ impl TakeFile {
         if let Err(e) = written {
             return self.fail(&e);
         }
+        // (The writer stays until the take is read: what still waits in it may yet meet a full disk.)
         if wanted < interleaved.len() {
-            self.out = None;
             self.trouble.get_or_insert_with(|| {
                 format!("the take reached {} minutes, the longest LoopCraft keeps: what came after was not recorded", (self.longest / 60.0) as u64)
             });
@@ -286,6 +288,9 @@ impl TakeFile {
                 let mut file = out.into_inner().map_err(|e| io(e.into_error()))?;
                 file.rewind().and_then(|()| file.write_all(&float_wav_head(self.channels, self.rate, bytes))).and_then(|()| file.flush()).map_err(io)?;
             }
+        }
+        if let Some(e) = &self.unmeasured {
+            return Err(Error::Io(e.clone()));
         }
         let channels = usize::from(self.channels.max(1));
         let frames = usize::try_from(self.frames()).map_err(|_| Error::Io("the take is too long to read".into()))?;
@@ -1084,6 +1089,12 @@ mod tests {
     /// for a disk that fills up; what the child said.
     #[cfg(unix)]
     fn take_cut_short(channels: u16, frames: usize, block: usize, blocks: u32) -> String {
+        take_cut_short_at(channels, frames, block, blocks, 600.0)
+    }
+
+    /// [`take_cut_short`], of a take whose longest is `longest` seconds.
+    #[cfg(unix)]
+    fn take_cut_short_at(channels: u16, frames: usize, block: usize, blocks: u32, longest: f64) -> String {
         let exe = std::env::current_exe().unwrap();
         let script = r#"trap '' XFSZ; ulimit -f "$1"; exec "$0" --exact recording::tests::take_on_a_full_disk --ignored --nocapture"#;
         let out = std::process::Command::new("sh")
@@ -1095,6 +1106,7 @@ mod tests {
             .env("LOOPCRAFT_TAKE_FRAMES", frames.to_string())
             .env("LOOPCRAFT_TAKE_BLOCK", block.to_string())
             .env("LOOPCRAFT_TAKE_ROOM", (u64::from(blocks) * 512).to_string())
+            .env("LOOPCRAFT_TAKE_LONGEST", longest.to_string())
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
@@ -1123,6 +1135,14 @@ mod tests {
         take_cut_short(2, 24_000, 4800, 0);
     }
 
+    /// A take reaches its longest while what came before still waits in memory, and the disk fills
+    /// as that is written: what reached the disk is kept all the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_take_at_its_longest_that_meets_a_full_disk_keeps_what_was_recorded() {
+        take_cut_short_at(2, 48_000, 4800, 100, 0.5);
+    }
+
     /// The disk was full before the take's first frame reached it: an empty take, not an error.
     #[cfg(unix)]
     #[test]
@@ -1138,7 +1158,8 @@ mod tests {
         let (length, block) = (var("LOOPCRAFT_TAKE_FRAMES") as usize, var("LOOPCRAFT_TAKE_BLOCK") as usize);
         let dir = std::env::temp_dir().join(format!("loopcraft-recording-fulldisk-{}", std::process::id()));
         let path = dir.join("take.wav");
-        let mut take = TakeFile::new(path.clone(), 600.0);
+        let longest: f64 = std::env::var("LOOPCRAFT_TAKE_LONGEST").unwrap().parse().unwrap();
+        let mut take = TakeFile::new(path.clone(), longest);
         take.begin(channels as u16, 48_000);
         // A quiet tone, in blocks as an input delivers them.
         let signal: Vec<f32> = (0..length * channels).map(|i| (i as f32 * 0.05).sin() * 0.25).collect();
@@ -1151,9 +1172,9 @@ mod tests {
         let frames = take.frames() as usize;
         drop(take);
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(trouble.is_some_and(|t| t.contains("What was recorded before that is kept")), "the full disk is reported");
+        assert!(trouble.is_some_and(|t| t.contains("What was recorded before that is kept") || t.contains("longest")), "the full disk is reported");
         let audio = read.unwrap_or_else(|e| panic!("the take is lost ({frames} frames): {e}"));
-        let whole = (room.saturating_sub(WAV_HEAD) / 4) as usize / channels;
+        let whole = ((room.saturating_sub(WAV_HEAD) / 4) as usize / channels).min((longest * 48_000.0) as usize);
         assert_eq!(frames, whole, "every whole frame that reached the disk is kept, and no more");
         assert!(audio.channels.iter().all(|c| c.len() == frames));
         for (i, s) in signal.iter().take(frames * channels).enumerate() {

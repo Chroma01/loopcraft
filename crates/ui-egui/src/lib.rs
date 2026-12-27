@@ -991,7 +991,8 @@ impl LoopcraftApp {
                 Ok(_) => Ok(file.trouble().map(str::to_string)),
                 // Kept it could not be for want of disk: what was recorded stays where it is.
                 Err(loopcraft_engine::Error::Io(e)) if file.frames() > 0 => Err(format!("{e}. The take is kept as it was recorded, in {}", file.keep())),
-                Err(e) => Err(e.to_string()),
+                // (A take the disk left empty is still told why.)
+                Err(e) => Err(file.trouble().map_or_else(|| e.to_string(), |trouble| format!("{e}: {trouble}"))),
             }
         });
         match kept {
