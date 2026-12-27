@@ -383,8 +383,9 @@ pub(crate) struct View {
     /// Selected clip indexes, valid for the clips of the project `held` keeps.
     pub selected: Vec<usize>,
     dragged: Option<ClipDrag>,
-    /// The drag a fade handle is held in, by its merge key, and the clip as that drag found it.
-    fade_drag: Option<(String, AudioProps)>,
+    /// The drag a fade handle is held in, by its merge key, the clip as that drag found it, and
+    /// the time under the pointer where its press began.
+    fade_drag: Option<(String, AudioProps, Option<Tick>)>,
     /// The key of the Alt+wheel turn over a track header in progress, and the pointed track's height when it began.
     pub turn: Option<(String, f32)>,
     /// The Paint stroke in progress: where it lays its copies.

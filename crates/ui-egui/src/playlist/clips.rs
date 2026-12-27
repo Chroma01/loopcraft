@@ -426,7 +426,8 @@ pub(super) fn events(
     if let Some((id, edit)) = &event.handle
         && let Some(clip) = on_track(*id)
     {
-        handle(app, clip, edit);
+        let pointer = ctx.input(|input| (input.pointer.press_origin(), input.pointer.latest_pos()));
+        handle(app, clip, edit, pointer);
     }
     // The double click's second click may report a key added too: the click before it already added one, taken back here.
     let opened = event.open.and_then(on_track);
@@ -699,10 +700,14 @@ fn clip_edits(app: &mut LoopcraftApp, edits: &EditEvents<ClipEdit>, stretch_min:
 }
 
 /// Applies one handle edit of clip `clip` as `playlist.clipProps` steps, each with its gesture's merge key.
-fn handle(app: &mut LoopcraftApp, clip: usize, edit: &EditEvent<ClipHandleEdit>) {
+/// `pointer` is where the press began and where the pointer is now, if it is known.
+fn handle(app: &mut LoopcraftApp, clip: usize, edit: &EditEvent<ClipHandleEdit>, pointer: (Option<Pos2>, Option<Pos2>)) {
+    // The times under them, so a playlist that scrolled along with the drag counts too.
+    let view = app.playlist.view;
+    let (press, now) = (pointer.0.map(|at| view.time_at(at.x, 0.0)), pointer.1.map(|at| view.time_at(at.x, 0.0)));
     for (step, drag) in gesture::steps(&EditEvents::from(edit.clone()), "clipHandle") {
         // What the clip has now, after the steps before this one.
-        let Some(audio) = app.session.project.clips.get(clip).map(|c| c.audio) else { return };
+        let Some((audio, len)) = app.session.project.clips.get(clip).map(|c| (c.audio, c.len)) else { return };
         let mut params = json!({"clip": clip});
         if let Some(drag) = &drag {
             params["drag"] = json!(drag);
@@ -728,15 +733,28 @@ fn handle(app: &mut LoopcraftApp, clip: usize, edit: &EditEvent<ClipHandleEdit>)
                 // the clip, before or after, the fade is a new one, and ends at the clip's end.)
                 // It is the fade the drag found: taken to the clip's end and back, it is that one again,
                 // whatever other command ran meanwhile.
-                let held = app.playlist.fade_drag.take().filter(|(key, _)| drag.as_ref() == Some(key));
-                let began = held.map_or(audio, |(_, began)| began);
-                app.playlist.fade_drag = drag.map(|key| (key, began));
+                let held = app.playlist.fade_drag.take().filter(|(key, ..)| drag.as_ref() == Some(key));
+                let (began, from) = held.map_or((audio, press), |(_, began, from)| (began, from));
+                app.playlist.fade_drag = drag.map(|key| (key, began, from));
+                let back = from.zip(now).is_some_and(|(from, now)| now.seconds() <= from.seconds() + grid::tick(0.5).seconds());
                 let inside = |audio: &AudioProps| audio.fade_out.saturating_sub(audio.fade_out_past);
                 let (param, now, past) = match edge {
                     ClipEdge::In => ("fade_in", audio.fade_in, 0),
                     _ => ("fade_out", inside(&audio), if inside(&began) > 0 { began.fade_out_past } else { 0 }),
                 };
                 let length = grid::app_tick(length).round().clamp(0.0, u32::MAX as f32) as u32;
+                // A fade that began before the clip has its handle pinned at the clip's start: with
+                // the pointer back where the press began (or before it), it is the fade the drag
+                // found again, from where it began.
+                if edge != ClipEdge::In && inside(&began) > len && (back || length >= len) {
+                    if (audio.fade_out, audio.fade_out_past) == (began.fade_out, began.fade_out_past) {
+                        continue;
+                    }
+                    params["fade_out"] = json!(began.fade_out);
+                    params["fade_out_past"] = json!(began.fade_out_past);
+                    app.clip_command("playlist.clipProps", params);
+                    continue;
+                }
                 if length == now {
                     continue;
                 }
@@ -1358,6 +1376,33 @@ mod reversed_tests {
         rig.drag(handle, handle + egui::vec2(200.0 * per_tick, 0.0));
         let audio = rig.app().session.project.clips[part].audio;
         assert_eq!((audio.fade_out, audio.fade_out_past), (0, 0));
+    }
+
+    #[test]
+    fn a_fade_out_handle_taken_back_puts_back_a_fade_that_began_before_the_part() {
+        let mut session = looped(&[], json!({"fade_out": 576, "curve_out": "linear"}));
+        // Cut in the sound (two of its six seconds): the sounding tail's fade began before it and ends past it.
+        session.execute("playlist.sliceClip", &json!({"clip": 0, "tick": 48})).unwrap();
+        let part = session.project.clips.iter().position(|c| c.start == 48 && c.audio.fade_out_past > 0).unwrap();
+        let before = session.project.clips[part].clone();
+        assert!(before.audio.fade_out - before.audio.fade_out_past > before.len, "{before:?}");
+        session.view.browser = false;
+        let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+        rig.run("playlist.zoomSelection", json!({"clips": [part]}));
+        rig.frames(3);
+        let per_tick = rig.rect(&format!("playlist.clip.{part}")).width() / before.len as f32;
+        let handle = rig.rect(&format!("playlist.clip.{part}.fadeOut")).center();
+        rig.send("ui.pointer_down", json!({"x": handle.x, "y": handle.y}));
+        rig.send("ui.move", json!({"x": handle.x + 30.0 * per_tick, "y": handle.y}));
+        let audio = rig.app().session.project.clips[part].audio;
+        assert!(audio.fade_out < before.audio.fade_out && audio.fade_out_past == before.audio.fade_out_past, "moved: {audio:?}");
+        // Back where it started, and on before the clip's start: the fade it found, level at the start and all.
+        for x in [handle.x, handle.x - 20.0 * per_tick] {
+            rig.send("ui.move", json!({"x": x, "y": handle.y}));
+            assert_eq!(rig.app().session.project.clips[part].audio, before.audio, "at {x}");
+        }
+        rig.send("ui.pointer_up", json!({"x": handle.x, "y": handle.y}));
+        assert_eq!(rig.app().session.project.clips[part].audio, before.audio);
     }
 
     #[test]

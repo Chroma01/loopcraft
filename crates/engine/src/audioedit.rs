@@ -145,7 +145,7 @@ pub const COMMANDS: &[Command] = &[
         "Audio clip properties",
         "",
         "",
-        "clip (an audio clip), gain? (dB, -48–24), fade_in?, fade_out? (ticks), fade_out_past? (ticks past the clip's end the fade out reaches silence; 0 with a new fade_out), curve_in?, curve_out? (linear|equalPower|sCurve), reversed?, transpose? (semitones, -24–24), fine? (cents, -100–100), keep_length? (repitch at the clip's length at a stretch of 1), resample? (true changes speed and pitch together when stretched; false preserves pitch), stretch? (0.25–4 times as long; 1 = none) | len? (ticks the clip is stretched to last) | bars? (likewise, in bars) | reset_stretch? (reset the stretch while preserving the source span), anchor_end? (true keeps the clip's end fixed when stretching, moving start instead)",
+        "clip (an audio clip), gain? (dB, -48–24), fade_in?, fade_out? (ticks), fade_out_past? (ticks past the clip's end the fade out reaches silence; 0 with a new fade_out; given, fade_out may begin before the clip), curve_in?, curve_out? (linear|equalPower|sCurve), reversed?, transpose? (semitones, -24–24), fine? (cents, -100–100), keep_length? (repitch at the clip's length at a stretch of 1), resample? (true changes speed and pitch together when stretched; false preserves pitch), stretch? (0.25–4 times as long; 1 = none) | len? (ticks the clip is stretched to last) | bars? (likewise, in bars) | reset_stretch? (reset the stretch while preserving the source span), anchor_end? (true keeps the clip's end fixed when stretching, moving start instead)",
         clip_props,
     ),
 ];
@@ -1229,7 +1229,8 @@ fn clip_props(s: &mut Session, p: &Value) -> Result<Value> {
     // A fade out asked for ends at the clip's end, unless it is asked to end past it.
     let ends = tick(p, "fade_out").map(|_| 0);
     audio.fade_out_past = tick(p, "fade_out_past").or(ends).unwrap_or(audio.fade_out_past);
-    let out = len.saturating_add(audio.fade_out_past).min(MAX_TICK);
+    // Asked where it ends, it may begin before the clip, as a part cut inside its fade keeps it.
+    let out = if tick(p, "fade_out_past").is_some() { MAX_TICK } else { len.saturating_add(audio.fade_out_past).min(MAX_TICK) };
     // (A fade that is not asked about stays: the part of a clip cut inside its fade keeps one longer than itself.)
     for (key, fade, most) in [("fade_in", &mut audio.fade_in, len), ("fade_out", &mut audio.fade_out, out)] {
         *fade = tick(p, key).map_or(*fade, |ticks| ticks.min(most));
