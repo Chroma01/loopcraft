@@ -223,7 +223,7 @@ impl Session {
         let bound = if self.loops_reversed(clip, &audio, region, offset + ahead, top + ahead, rate) {
             Some(Bound::Loop)
         } else {
-            (top > offset && self.pitch_moves(clip)).then_some(Bound::Pitch)
+            (top > offset && self.pitch_moves(clip, clip.start)).then_some(Bound::Pitch)
         };
         Sound { heard: ((top - offset) / rate).round().clamp(0.0, len) as Tick, top, rate, bound, untrimmed: None }
     }
@@ -235,11 +235,11 @@ impl Session {
         plugin.map_or(0.0, |(_, p)| start_drawn(p))
     }
 
-    /// Whether the sampler of an audio clip's channel moves its pitch as it plays: as set, with
-    /// the automation playing where the clip starts written over it, as its voice starts.
-    fn pitch_moves(&self, clip: &Clip) -> bool {
+    /// Whether the sampler of an audio clip's channel moves its pitch as a voice of it started at
+    /// song tick `at` plays: as set, with the automation playing there written over it.
+    pub(crate) fn pitch_moves(&self, clip: &Clip, at: Tick) -> bool {
         let ClipSource::Audio { channel } = clip.source else { return false };
-        loopcraft_audio::plugin_at(&self.project, channel, f64::from(clip.start)).is_some_and(|p| loopcraft_audio::pitch_moves(&p))
+        loopcraft_audio::plugin_at(&self.project, channel, f64::from(at)).is_some_and(|p| loopcraft_audio::pitch_moves(&p))
     }
 
     /// Whether a reversed clip goes round its sampler's loop: played back from `top` (offset
@@ -249,9 +249,9 @@ impl Session {
     /// of the region and turns the clip forwards: there it comes to the loop's end.
     fn loops_reversed(&self, clip: &Clip, audio: &ClipAudio, ticks: f64, offset: f64, top: f64, rate: f64) -> bool {
         let ClipSource::Audio { channel } = clip.source else { return false };
-        let Some(plugin) = self.project.channels.iter().find(|c| c.id == channel).map(|c| &c.plugin) else { return false };
+        let Some(plugin) = loopcraft_audio::plugin_at(&self.project, channel, f64::from(clip.start)) else { return false };
         let Some(round) = sampler_loop(&self.project, clip, audio.buf) else { return false };
-        let ((lo, hi), _) = sampler::regions(plugin);
+        let ((lo, hi), _) = sampler::regions(&plugin);
         let (lo, hi) = (f64::from(lo), f64::from(hi));
         // The edge of the loop it comes to, as an offset into the region.
         let edge = if plugin.get(sampler::REVERSE) >= 0.5 { hi - round.to } else { round.from - lo } / (hi - lo) * ticks;
@@ -289,15 +289,17 @@ pub struct Round {
 }
 
 /// The loop the sampler of an audio clip's channel goes round in the copy of its sample (`buf`)
-/// the clip plays, as the voice does: `None` with the loop off or too short to play.
+/// the clip plays, as the voice does: with the automation playing where the clip starts written
+/// over its loop. `None` with the loop off or too short to play.
 pub fn sampler_loop(project: &loopcraft_project::Project, clip: &Clip, buf: &AudioBuffer) -> Option<Round> {
     let ClipSource::Audio { channel } = clip.source else { return None };
     let p = &project.channels.iter().find(|c| c.id == channel)?.plugin;
     // As the voice is given it: a frame more or less can make a loop long enough to play.
     let (frames, rate) = Stretched::copy_size(p, &clip.audio, project.tempo, buf);
     let frames = frames as f64;
-    let (a, b, bounce) = loopcraft_audio::loop_of(p, frames)?;
-    let cross = if bounce { 0.0 } else { loopcraft_audio::crossfade(p, (a, b), f64::from(rate)) };
+    let playing = loopcraft_audio::plugin_at(project, channel, f64::from(clip.start))?;
+    let (a, b, bounce) = loopcraft_audio::loop_of(&playing, frames)?;
+    let cross = if bounce { 0.0 } else { loopcraft_audio::crossfade(&playing, (a, b), f64::from(rate)) };
     Some(Round { from: a / frames, to: b / frames, cross: cross / frames, bounce })
 }
 
@@ -329,9 +331,9 @@ fn copy_time(project: &loopcraft_project::Project, clip: &Clip, p: &loopcraft_pr
 /// How the sampler of an audio clip's channel in `project` plays its sample: [`Session::sampler_pace`].
 pub fn sampler_pace(project: &loopcraft_project::Project, clip: &Clip) -> (f64, f64) {
     match clip.source {
-        ClipSource::Audio { channel } => project.channels.iter().find(|c| c.id == channel).map_or((1.0, 1.0), |c| {
-            (channel_rate(c), copy_time(project, clip, &c.plugin))
-        }),
+        ClipSource::Audio { channel } => {
+            project.channels.iter().find(|c| c.id == channel).map_or((1.0, 1.0), |c| (channel_rate(c), copy_time(project, clip, &c.plugin)))
+        }
         _ => (1.0, 1.0),
     }
 }
@@ -909,6 +911,55 @@ mod tests {
         s.edit().clips[1].muted = true;
         run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": 96}));
         assert!(s.project.clips.len() > 2);
+    }
+
+    /// Holds the parameter `param` of channel `i` of `s` at `units` with a curve placed from tick 0
+    /// for `len` ticks, as clip 1.
+    fn automate(s: &mut Session, i: usize, param: usize, units: f32, len: Tick) {
+        use loopcraft_project::{AutoPoint, AutomationClip, Target};
+        let target = Target::ChannelParam { channel: s.project.channels[i].id, param };
+        let level = s.project.automation_scale(&target).unwrap().level(units);
+        let project = s.edit();
+        project.automation.push(AutomationClip { target, points: vec![AutoPoint::at(0, level), AutoPoint::at(len, level)], ..AutomationClip::default() });
+        let source = ClipSource::Automation { index: project.automation.len() - 1 };
+        project.clips.push(Clip { track: 1, start: 0, len, offset: 0, source, muted: false, group: 0, audio: Default::default() });
+    }
+
+    #[test]
+    fn a_reversed_clip_is_not_cut_where_its_new_part_would_start_a_moving_pitch() {
+        let (mut s, i) = session((0..4 * RATE as usize).map(|i| (i as f32 * 0.02).sin() * 0.5).collect());
+        // Stored with a pitch envelope; a curve holds its depth at zero for the clip's first 48 ticks.
+        assert!(s.edit().channels[i].plugin.set(sampler::PITCH_ENV, 12.0) && s.edit().channels[i].plugin.set(sampler::PITCH_DECAY, 1.0));
+        run(&mut s, "playlist.addClip", json!({"audio": i, "track": 0, "start": 0, "len": 192}));
+        run(&mut s, "playlist.clipProps", json!({"clip": 0, "reversed": true}));
+        automate(&mut s, i, sampler::PITCH_ENV, 0.0, 48);
+        let before = s.project.clips.clone();
+        // A part from tick 96 would start the stored envelope over.
+        let err = s.execute("playlist.sliceClip", &json!({"clip": 0, "tick": 96})).expect_err("refused");
+        assert!(format!("{err:?}").contains("pitch"), "it says why: {err:?}");
+        assert_eq!(s.project.clips, before);
+        // One from tick 24 starts with no depth, as the clip did.
+        run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": 24}));
+        assert!(s.project.clips.len() > before.len());
+    }
+
+    #[test]
+    fn a_reversed_clip_is_not_cut_round_the_loop_its_automation_plays() {
+        // Stored, the loop is under two frames; automation stretches it to half the sample.
+        let (mut s, i) = session((0..2 * RATE as usize).map(|i| (i as f32 * 0.02).sin() * 0.5).collect());
+        let plugin = &mut s.edit().channels[i].plugin;
+        assert!(plugin.set(sampler::LOOP, 1.0) && plugin.set(sampler::LOOP_START, 0.25) && plugin.set(sampler::LOOP_END, 0.25003));
+        run(&mut s, "playlist.addClip", json!({"audio": i, "track": 0, "start": 0, "len": 960}));
+        run(&mut s, "playlist.clipProps", json!({"clip": 0, "reversed": true}));
+        automate(&mut s, i, sampler::LOOP_END, 0.75, 960);
+        let before = s.project.clips.clone();
+        let err = s.execute("playlist.sliceClip", &json!({"clip": 0, "tick": 96})).expect_err("refused");
+        assert!(format!("{err:?}").contains("loop"), "it says why: {err:?}");
+        assert_eq!(s.project.clips, before);
+        // With the curve muted the loop is too short to play, and the clip is cut as any other.
+        s.edit().clips[1].muted = true;
+        run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": 96}));
+        assert!(s.project.clips.len() > before.len());
     }
 
     #[test]

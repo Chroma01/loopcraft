@@ -468,7 +468,13 @@ fn uncut(s: &Session, clips: impl IntoIterator<Item = usize>, cuts: &[Tick]) -> 
         if !cuts.iter().any(|at| clip.start < *at && *at < clip.end()) {
             continue;
         }
-        let (how, off) = match s.sound(clip).bound {
+        let sound = s.sound(clip);
+        // A part that starts at a cut in what the clip plays starts its sampler anew, with the
+        // automation playing there.
+        let heard = clip.start.saturating_add(sound.heard);
+        let restarts = || clip.audio.reversed && sound.untrimmed.is_none() && cuts.iter().any(|at| clip.start < *at && *at < heard && s.pitch_moves(clip, *at));
+        let bound = sound.bound.or_else(|| restarts().then_some(Bound::Pitch));
+        let (how, off) = match bound {
             Some(Bound::Loop) => ("round its sampler's loop", "the loop"),
             Some(Bound::Pitch) => ("while its sampler moves its pitch", "the sampler's pitch envelope and pitch LFO"),
             None => continue,
