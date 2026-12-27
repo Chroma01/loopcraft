@@ -1098,7 +1098,7 @@ fn sample_ticks(project: &Project, clip: &Clip, buf: &AudioBuffer) -> f32 {
 fn played_window(p: &loopcraft_project::Plugin, clip: &Clip, ticks: f32, rate: f32) -> Option<(f32, f32)> {
     let (region, _) = sampler::regions(p);
     let ahead = loopcraft_engine::clips::start_drawn(p) as f32 * (region.1 - region.0) * ticks;
-    let whole = clip.untrimmed();
+    let whole = clip.untrimmed().from_clip();
     let (before, shown) = reversed_window(clip.offset as f32 + ahead, whole.len as f32, ticks, region, rate, p.get(sampler::REVERSE) >= 0.5)?;
     let shown = (shown - whole.lead as f32).min(clip.len as f32);
     (shown > 0.0).then_some((before + whole.lead as f32, shown))
@@ -1123,7 +1123,7 @@ fn reversed_window(offset: f32, len: f32, ticks: f32, region: (f32, f32), rate: 
 mod reversed_tests {
     use loopcraft_project::{AudioProps, Clip, ClipSource, Plugin, PluginKind, Untrimmed, sampler};
 
-    use super::{played_window, reversed_window};
+    use super::{lead, played_window, reversed_window};
 
     #[test]
     fn a_reversed_clip_is_drawn_from_where_the_random_start_puts_it() {
@@ -1142,11 +1142,11 @@ mod reversed_tests {
     #[test]
     fn a_trimmed_reversed_clip_is_drawn_where_it_was() {
         let p = Plugin::new(PluginKind::Sampler);
-        let part = |lead, len| {
+        let clip = |lead, len| {
             let audio = AudioProps { reversed: true, untrimmed: Some(Untrimmed { lead, len: 384.0 }), ..Default::default() };
-            let clip = Clip { track: 0, start: 0, len, offset: 0, source: ClipSource::Audio { channel: 0 }, muted: false, group: 0, audio };
-            played_window(&p, &clip, 768.0, 2.0)
+            Clip { track: 0, start: 0, len, offset: 0, source: ClipSource::Audio { channel: 0 }, muted: false, group: 0, audio }
         };
+        let part = |lead, len| played_window(&p, &clip(lead, len), 768.0, 2.0);
         // Two times as fast the whole plays the sample in its 384 ticks.
         assert_eq!(part(0.0, 384), Some((0.0, 384.0)));
         assert_eq!(part(96.0, 288), Some((96.0, 288.0)));
@@ -1154,6 +1154,9 @@ mod reversed_tests {
         // Grown past the sample's start it is silent there, and past that it draws nothing.
         assert_eq!(part(96.0, 480), Some((96.0, 288.0)));
         assert_eq!(part(384.0, 96), None);
+        // One that starts first plays on from there, but from no further up than its sample's end.
+        assert_eq!(part(-96.0, 480), Some((0.0, 384.0)));
+        assert_eq!([-96.0, 0.0, 96.0].map(|before| lead(&clip(before, 96), 384.0)), [0.0, 0.0, 96.0]);
     }
 
     #[test]
@@ -1193,7 +1196,7 @@ mod reversed_tests {
 /// shows forwards from the far end back, so the mirrored sample lies with the end of that part at
 /// the clip's start.
 fn lead(clip: &Clip, ticks: f32) -> f32 {
-    let whole = clip.untrimmed();
+    let whole = clip.untrimmed().from_clip();
     if clip.audio.reversed { ticks - (clip.offset as f32 + whole.len as f32).min(ticks) + whole.lead as f32 } else { clip.offset as f32 }
 }
 

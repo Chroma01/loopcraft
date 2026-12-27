@@ -402,25 +402,31 @@ pub struct AudioProps {
 pub struct Untrimmed {
     /// The ticks from its start to the clip's; negative where the clip starts first.
     pub lead: f64,
-    /// Its length in ticks.
+    /// Its length in ticks; negative where the clip starts first and is silent before it starts.
     pub len: f64,
 }
 
 impl Untrimmed {
     pub fn in_range(&self) -> bool {
         let limit = f64::from(MAX_TICK);
-        self.lead.abs() <= limit && (0.0..=limit).contains(&self.len)
+        self.lead.abs() <= limit && self.len.abs() <= limit
     }
 
     /// With both ends in the range a file keeps, as a clip's own ticks stop at its end.
     pub fn clamped(self) -> Self {
         let limit = f64::from(MAX_TICK);
-        Self { lead: self.lead.clamp(-limit, limit), len: self.len.clamp(0.0, limit) }
+        Self { lead: self.lead.clamp(-limit, limit), len: self.len.clamp(-limit, limit) }
     }
 
     /// The whole play of the part that starts `by` ticks later.
     pub fn after(self, by: Tick) -> Self {
         Self { lead: self.lead + f64::from(by), ..self }.clamped()
+    }
+
+    /// It from the clip's start on, where that comes first.
+    pub fn from_clip(self) -> Self {
+        let early = (-self.lead).max(0.0);
+        Self { lead: self.lead + early, len: self.len + early }
     }
 }
 

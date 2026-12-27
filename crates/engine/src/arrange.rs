@@ -520,7 +520,7 @@ fn piece(clip: &Clip, sound: Sound, heard: Tick, start: Tick, end: Tick) -> Opti
     let sliced = matches!(clip.source, ClipSource::Automation { .. }) && (start != clip.start || end != clip.end());
     let trims = (start - clip.start, clip.end().saturating_sub(end));
     let fades = (clip.audio.fade_in.saturating_sub(trims.0), fade_out);
-    let untrimmed = sound.untrimmed.map(|whole| whole.after(trims.0));
+    let untrimmed = if trims.0 == 0 { clip.audio.untrimmed } else { sound.untrimmed.map(|whole| whole.after(trims.0)) };
     let audio = AudioProps {
         untrimmed,
         automation_trimmed: if sliced { Some(true) } else { clip.audio.automation_trimmed },
