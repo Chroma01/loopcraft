@@ -2084,16 +2084,17 @@ impl eframe::App for LoopcraftApp {
     fn on_exit(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         self.updates.start_pending_update();
+        // Read before the take and the options below change the session.
+        let let_go = dialogs::work_let_go(self);
         // The window closed mid-take: the recording is still written to disk.
         self.end_take();
         // Options switched from the toolbar and the menus are remembered too.
         if self.settings.persistent() {
             self.exec("options.set", json!({}));
         }
-        // A clean exit: whatever was unsaved was let go on purpose. Work that was offered and not
-        // answered was not, nor was another window's.
+        // Work that was offered and not answered stays, and so does another window's.
         if self.recovery {
-            self.session.clear_autosave();
+            dialogs::settle_recovery(self, let_go);
         }
     }
 

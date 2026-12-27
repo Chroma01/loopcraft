@@ -281,6 +281,14 @@ fn exit_run_as_a_command_closes_the_window_after_the_question_about_unsaved_work
     assert!(closes(&mut rig, "ui.click", json!({"id": "confirm.dontSave"})), "Don't save closes it");
 }
 
+/// Answers File ▸ Exit's question with Don't Save. The close that sends is then let through, as when
+/// the window reports it.
+fn leave_without_saving(rig: &mut Rig) {
+    assert!(!closes(rig, "engine.execute", json!({"command": "file.exit", "params": {}})));
+    assert!(closes(rig, "ui.click", json!({"id": "confirm.dontSave"})));
+    assert!(matches!(crate::dialogs::close_requested(rig.h.state_mut()), craft::ui::shell::embed::CloseDecision::Close));
+}
+
 #[test]
 fn work_to_recover_stays_until_it_is_recovered_or_discarded() {
     use egui_kittest::kittest::Queryable as _;
@@ -301,6 +309,7 @@ fn work_to_recover_stays_until_it_is_recovered_or_discarded() {
         if edits {
             rig.run("transport.tempo", json!({"bpm": 99}));
             assert!(rig.h.state_mut().session.autosave().unwrap());
+            leave_without_saving(&mut rig);
         }
         eframe::App::on_exit(rig.h.state_mut());
         assert_eq!(autosave::recovery().map(|project| project.tempo), Some(133.0), "edits: {edits}");
@@ -312,6 +321,53 @@ fn work_to_recover_stays_until_it_is_recovered_or_discarded() {
         assert!(!rig.app().dialogs.shows_modal() && autosave::recovery().is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+/// A quit by macOS (⌘Q, the Dock, logging out) only reaches `on_exit`.
+#[test]
+fn an_exit_the_user_was_not_asked_about_keeps_the_unsaved_work() {
+    use loopcraft_engine::autosave;
+    let dir = crate::rig::sandbox("quit-from-outside");
+    std::fs::create_dir_all(&dir).unwrap();
+    let song = dir.join("song.loopproj").to_string_lossy().into_owned();
+    // A project changed twice: the timed recovery copy holds the first change only.
+    let changed = || {
+        let mut rig = Rig::hosted(bare(), 1.0 / 60.0, |app| app.with_recovery());
+        rig.run("transport.tempo", json!({"bpm": 133}));
+        assert!(rig.h.state_mut().session.autosave().unwrap());
+        rig.run("transport.tempo", json!({"bpm": 134}));
+        rig
+    };
+    type Steps<'a> = &'a dyn Fn(&mut Rig);
+    let cases: [(&str, Steps, Option<f32>); 5] = [
+        ("never asked", &|_| {}, Some(134.0)),
+        (
+            "asked, and cancelled",
+            &|rig| {
+                assert!(!closes(rig, "engine.execute", json!({"command": "file.exit", "params": {}})));
+                rig.key("Escape");
+            },
+            Some(134.0),
+        ),
+        (
+            "let go, then changed again",
+            &|rig| {
+                leave_without_saving(rig);
+                rig.run("transport.tempo", json!({"bpm": 135}));
+            },
+            Some(135.0),
+        ),
+        ("let go", &leave_without_saving, None),
+        ("saved", &|rig| _ = rig.run("file.save", json!({"path": song})), None),
+    ];
+    for (name, steps, kept) in cases {
+        let mut rig = changed();
+        steps(&mut rig);
+        eframe::App::on_exit(rig.h.state_mut());
+        assert_eq!(autosave::recovery().map(|project| project.tempo), kept, "{name}");
+        rig.run("file.discardRecovery", json!({}));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

@@ -70,8 +70,8 @@ Work down the list.
 ## After a crash
 
 While a project has unsaved changes, LoopCraft keeps a recovery copy and refreshes it every fifteen
-seconds (set under **Options ▸ General settings**). If the app did not close cleanly, the next start
-asks **Recover your work?** with **Recover** and **Discard**. Recovered work opens as an unsaved
+seconds (set under **Options ▸ General settings**). If the app closed without asking about them, the next
+start asks **Recover your work?** with **Recover** and **Discard**. Recovered work opens as an unsaved
 project: save it. Escape decides nothing: the copy stays, and the next start asks again.
 
 Each save also keeps the version it replaced as a backup. **Options ▸ File settings** lists them,

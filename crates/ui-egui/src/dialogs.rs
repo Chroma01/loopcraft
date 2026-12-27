@@ -151,6 +151,8 @@ pub(crate) struct Pending {
     exit: bool,
     /// The close the app sent itself, which the close guard lets through.
     leaving: bool,
+    /// The revision whose unsaved work the user let go by leaving (`work_let_go`).
+    let_go: Option<u64>,
 }
 
 /// An import behind a question must still be the one shown in its dialog.
@@ -226,7 +228,7 @@ pub(crate) fn ask_unsaved(app: &mut LoopcraftApp, id: &str, params: Value) {
 pub(crate) fn offer_recovery(app: &mut LoopcraftApp) {
     let Some((project, age)) = app.session.offer_recovery() else { return };
     let name = if project.title.trim().is_empty() { "Untitled project".to_owned() } else { project.title.clone() };
-    let document = RecoveredDocument::new("recovery", name, age).note("LoopCraft did not close cleanly last time. The work that was not saved has been kept.");
+    let document = RecoveredDocument::new("recovery", name, age).note("LoopCraft closed last time with work that was not saved. That work has been kept.");
     app.dialogs.open(RecoveryDialog::new(document));
 }
 
@@ -242,6 +244,23 @@ pub(crate) fn autosave(app: &mut LoopcraftApp, ctx: &Context) {
     }
     if app.session.dirty {
         ctx.request_repaint_after(Duration::from_secs_f64(every));
+    }
+}
+
+/// Whether the user agreed to leave with the project as it is now. A quit by macOS (⌘Q, the Dock,
+/// logging out) reaches `on_exit` without asking.
+pub(crate) fn work_let_go(app: &LoopcraftApp) -> bool {
+    app.pending.let_go == Some(app.session.revision)
+}
+
+/// The recovery copy at exit: kept for the next start, with the last changes to the project, while
+/// there is unsaved work the user did not let go, else removed.
+pub(crate) fn settle_recovery(app: &mut LoopcraftApp, let_go: bool) {
+    if let_go || !app.session.dirty {
+        app.session.clear_autosave();
+    } else {
+        // If this fails, the last timed copy is still there.
+        let _ = app.session.autosave();
     }
 }
 
@@ -278,6 +297,7 @@ pub(crate) fn close_requested(app: &mut LoopcraftApp) -> CloseDecision {
         return CloseDecision::Hold;
     }
     if std::mem::take(&mut app.pending.leaving) {
+        app.pending.let_go = Some(app.session.revision);
         return CloseDecision::Close;
     }
     if !app.session.jobs.busy() {
