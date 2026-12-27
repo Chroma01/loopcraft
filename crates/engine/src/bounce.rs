@@ -636,7 +636,16 @@ pub fn own_template(stem: &str) -> Option<Project> {
 
 /// A user template by name, if there is one.
 pub fn template(name: &str) -> Option<Project> {
-    Project::from_json(&crate::read_file(templates_dir()?.join(format!("{}.{PROJECT_EXTENSION}", template_name(name)))).ok()?).ok()
+    let own = templates();
+    let file = exact_among(&own, name).cloned().unwrap_or_else(|| template_name(name));
+    Project::from_json(&crate::read_file(templates_dir()?.join(format!("{file}.{PROJECT_EXTENSION}"))).ok()?).ok()
+}
+
+/// The template in `own` whose file is named `name` as given, or as [`safe_name`] makes it before
+/// any normalisation: a folder that tells `Å` (U+212B) from `Å` (U+00C5) can hold both.
+fn exact_among<'a>(own: &'a [String], name: &str) -> Option<&'a String> {
+    let cleaned = safe_name(name);
+    own.iter().find(|own| **own == name).or_else(|| own.iter().find(|own| **own == cleaned))
 }
 
 /// The file name (without extension) a template saved as `name` gets: [`safe_name`] of its
@@ -650,14 +659,15 @@ fn template_name(name: &str) -> String {
 /// name is made by [`template_name`], and one spelled otherwise is the same file where case is ignored.
 /// A file [`templates`] does not list (`Mixing.LOOPPROJ`, say) counts too where it is that file.
 pub fn template_taken(name: &str) -> Option<String> {
-    taken_among(&templates(), template_name(name)).map(|file| stem(&file))
+    taken_among(&templates(), name).map(|file| stem(&file))
 }
 
-/// [`template_taken`] for the file name `name`, with `own` the templates listed: the name of the
-/// file it would replace, extension and all.
-fn taken_among(own: &[String], name: String) -> Option<String> {
-    // Its own spelling first: a folder that tells case apart can hold both.
-    let listed = own.iter().find(|own| **own == name).or_else(|| own.iter().find(|own| folded(own) == folded(&name)));
+/// [`template_taken`] for `typed`, with `own` the templates listed: the name of the file it would
+/// replace, extension and all.
+fn taken_among(own: &[String], typed: &str) -> Option<String> {
+    let name = template_name(typed);
+    // Its own spelling first: a folder that tells case or normalisation apart can hold both.
+    let listed = exact_among(own, typed).or_else(|| own.iter().find(|own| **own == name)).or_else(|| own.iter().find(|own| folded(own) == folded(&name)));
     listed.map(|own| format!("{own}.{PROJECT_EXTENSION}")).or_else(|| {
         let dir = templates_dir()?;
         let file = format!("{name}.{PROJECT_EXTENSION}");
@@ -686,14 +696,15 @@ fn stem(file: &str) -> String {
 }
 
 fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
-    let name = template_name(text(p, "name").filter(|n| !n.trim().is_empty()).ok_or_else(|| Error::BadParam("'name' is required".into()))?);
+    let typed = text(p, "name").filter(|n| !n.trim().is_empty()).ok_or_else(|| Error::BadParam("'name' is required".into()))?;
+    let name = template_name(typed);
     let replace = flag(p, "replace")?.unwrap_or(false);
     let own = match listed_templates() {
         // Not known which names are in use: only what may be replaced is written.
         Err(e) if !replace => return Err(Error::Io(format!("cannot tell whether you already have a template called '{name}': {e}"))),
         own => own.unwrap_or_default(),
     };
-    let taken = taken_among(&own, name.clone());
+    let taken = taken_among(&own, typed);
     let refused = |own: &str| Error::BadParam(format!("you already have a template called '{own}': pass \"replace\": true to replace it"));
     if let Some(own) = &taken
         && !replace
@@ -1240,8 +1251,44 @@ mod tests {
         let found = spelled_in(&dir, &format!("{composed}.{PROJECT_EXTENSION}"));
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(found.as_deref(), Some(upper.as_str()));
-        let listed = taken_among(&[decomposed.to_string()], composed.to_string());
+        let listed = taken_among(&[decomposed.to_string()], composed);
         assert_eq!(listed, Some(format!("{decomposed}.{PROJECT_EXTENSION}")));
+    }
+
+    /// Where a folder tells them apart, `Å` (U+212B) and `Å` (U+00C5) are two templates: each name
+    /// opens and replaces its own, and leaves the other alone.
+    #[test]
+    fn a_template_spelled_exactly_as_typed_is_the_one_opened_and_replaced() {
+        let dir = templates_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = ["\u{212b}", "\u{c5}"];
+        let files = names.map(|name| dir.join(format!("{name}.{PROJECT_EXTENSION}")));
+        let mut s = Session::default();
+        for (file, bpm) in files.iter().zip([90.0, 140.0]) {
+            std::fs::write(file, serde_json::to_vec(&Project { tempo: bpm, ..Project::default() }).unwrap()).unwrap();
+        }
+        let tempo = |file: &PathBuf| std::fs::read(file).ok().and_then(|b| serde_json::from_slice::<Project>(&b).ok()).map(|p| p.tempo);
+        // A folder that normalises Unicode (HFS+, APFS) holds one file for both.
+        let apart = tempo(&files[0]) == Some(90.0);
+        let mut heard = Vec::new();
+        for (name, other) in names.iter().zip(files.iter().rev()) {
+            let before = std::fs::read(other).unwrap();
+            s.execute("file.newFromTemplate", &json!({"template": name})).unwrap();
+            let opened = s.project.tempo;
+            s.execute("transport.tempo", &json!({"bpm": opened + 1.0})).unwrap();
+            let replaced = s.execute("file.saveAsTemplate", &json!({"name": name, "replace": true})).map(|r| r["template"].clone()).ok();
+            heard.push((opened, replaced, template_taken(name), std::fs::read(other).unwrap() == before));
+        }
+        let after = files.each_ref().map(tempo);
+        for file in &files {
+            let _ = std::fs::remove_file(file);
+        }
+        if !apart {
+            return;
+        }
+        let expected = |name: &str, bpm: f32| (bpm, Some(json!(name)), Some(name.to_string()), true);
+        assert_eq!(heard, [expected(names[0], 90.0), expected(names[1], 140.0)]);
+        assert_eq!(after, [Some(91.0), Some(141.0)]);
     }
 
     /// A template the folder spells with a decomposed accent is found again by that spelling (the
