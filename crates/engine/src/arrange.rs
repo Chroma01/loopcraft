@@ -3531,10 +3531,12 @@ mod tests {
         run(&mut s, "arrangement.add", json!({}));
         run(&mut s, "playlist.track", json!({"track": 0, "insert": 8}));
         run(&mut s, "mixer.sidechain", json!({"insert": 4, "to": 9}));
-        let buses = s.project.mixer[5..10].to_vec();
+        run(&mut s, "options.set", json!({"metronome_track": 10, "monitor_track": 11}));
+        run(&mut s, "options.monitorInput", json!({"on": true}));
+        let buses = s.project.mixer[5..12].to_vec();
         let extra = run(&mut s, "channel.add", json!({"kind": "pluck", "name": "Harp"}))["channel"].as_u64().unwrap();
-        assert_eq!(run(&mut s, "channel.routeToFree", json!({"channel": extra}))["insert"], 10);
-        assert_eq!((s.project.mixer[10].name.as_str(), &s.project.mixer[5..10]), ("Harp", &buses[..]), "the tracks in use keep their names");
+        assert_eq!(run(&mut s, "channel.routeToFree", json!({"channel": extra}))["insert"], 12);
+        assert_eq!((s.project.mixer[12].name.as_str(), &s.project.mixer[5..12]), ("Harp", &buses[..]), "the tracks in use keep their names");
     }
 
     #[test]
