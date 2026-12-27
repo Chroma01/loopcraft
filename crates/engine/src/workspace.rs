@@ -9,9 +9,12 @@
 //! modification time, as the file system reports it. Only the backups LoopCraft lists as made for a
 //! project file ([`MADE`]) count against its limit, so nothing else is ever removed.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
+use craft_atomic::{AtomicFs, NewFilePermissions, RealFs, RenameRetry};
 use loopcraft_project::{Clip, PluginKind, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -249,9 +252,17 @@ struct Made {
     print: (u64, u64, u32),
     /// The save it was made for is not over: a save that fails takes it back, so until then it takes
     /// no other backup's place, and no other save drops it.
-    /// shortcut: one left by a LoopCraft that stopped mid-save stays until removed by hand.
+    /// shortcut: one left by a LoopCraft that stopped before it could say so stays until removed by
+    /// hand.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pending: bool,
+}
+
+impl Made {
+    /// The same backup, whether or not its save is over.
+    fn is(&self, other: &Made) -> bool {
+        (&self.project, &self.name, self.print) == (&other.project, &other.name, other.print)
+    }
 }
 
 /// `secs` since 1970 as `YYYY-MM-DD HH-MM-SS` (UTC): sorts by time, and is a file name everywhere.
@@ -365,6 +376,22 @@ fn take_turn(dir: &Path) -> std::io::Result<std::fs::File> {
     Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "another LoopCraft is changing the list of backups"))
 }
 
+/// Backups whose save is over though the list could not be changed to say so: the next change to the
+/// list does.
+static OVER: Mutex<Vec<Made>> = Mutex::new(Vec::new());
+
+fn over() -> std::sync::MutexGuard<'static, Vec<Made>> {
+    OVER.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `changed`, noting that the save `kept` was made for is over if the list could not say so.
+fn settle<T>(kept: &Made, changed: std::result::Result<T, String>) -> std::result::Result<T, String> {
+    if changed.is_err() {
+        over().push(kept.clone());
+    }
+    changed
+}
+
 /// Changes the list of the backups in `dir`. One LoopCraft at a time does so, or each would write
 /// what it read before the other's change. With `anew` a list that cannot be read starts again (the
 /// backups it named stay for good); without, it is left as it is and nothing is changed.
@@ -372,8 +399,11 @@ fn change_made<T>(dir: &Path, anew: bool, change: impl FnOnce(&mut Vec<Made>) ->
     // Held until the file is closed, also by a process that dies.
     let _turn = take_turn(dir).map_err(|e| format!("{}: {e}", dir.join(TURN).display()))?;
     let mut made = made_in(dir).or_else(|e| if anew { Ok(Vec::new()) } else { Err(e) })?;
+    let settled = over().clone();
+    made.iter_mut().filter(|m| settled.iter().any(|s| s.is(m))).for_each(|m| m.pending = false);
     let done = change(&mut made)?;
     list_made(dir, &made)?;
+    over().retain(|m| !settled.contains(m));
     Ok(done)
 }
 
@@ -416,17 +446,24 @@ fn make_backup(path: &str, saved: Option<u64>, write: impl FnOnce(&Path) -> std:
         }
     }
     let part = part.ok_or("too many backups being written")?;
-    let published = write(&part).and_then(|()| publish(&dir, &project, &part, saved));
+    // Known by what it is before it is published: anyone may save over it from then on.
+    let published = write(&part).and_then(|()| {
+        let made = print(&part).ok_or_else(|| std::io::Error::other("the file system does not tell when a file was written"))?;
+        publish(&dir, &project, &part, saved).map(|name| (name, made))
+    });
     let _ = std::fs::remove_file(&part);
-    let name = published.map_err(io)?;
+    let (name, print_made) = published.map_err(io)?;
+    let as_made = || print(&dir.join(&name)) == Some(print_made);
 
     let listed = change_made(&dir, true, |made| {
-        let print = print(&dir.join(&name)).ok_or_else(|| format!("{name} went missing"))?;
-        let kept = Made { project: identity(path), name: name.clone(), print, pending: true };
+        if !as_made() {
+            return Err(format!("{name} was removed or saved over"));
+        }
+        let kept = Made { project: identity(path), name: name.clone(), print: print_made, pending: true };
         made.push(kept.clone());
         Ok(Some(kept))
     });
-    if listed.is_err() {
+    if listed.is_err() && as_made() {
         // Unlisted, nothing would ever remove it.
         let _ = std::fs::remove_file(dir.join(&name));
     }
@@ -440,25 +477,29 @@ fn make_backup(path: &str, saved: Option<u64>, write: impl FnOnce(&Path) -> std:
 fn drop_old_backups(kept: &Made) -> std::result::Result<bool, String> {
     let keep = prefs::with(|p| p.workspace.backups_keep) as usize;
     let dir = backup_folder().ok_or("no user data folder to keep backups in")?;
-    change_made(&dir, false, |made| {
-        let there = made.contains(kept);
-        let mut ours: Vec<Backup> = made.iter().filter(|m| m.project == kept.project && !m.pending).filter_map(|m| parse(&m.name)).collect();
+    let changed = change_made(&dir, false, |made| {
+        let there = made.iter().any(|m| m.is(kept));
+        let mut ours: Vec<Backup> = made.iter().filter(|m| m.project == kept.project && !m.pending && !m.is(kept)).filter_map(|m| parse(&m.name)).collect();
         ours.sort_by(newest_first);
         let old: BTreeSet<String> = ours.into_iter().skip(keep.saturating_sub(usize::from(there))).map(|b| b.name).collect();
         // One that will not go stays listed for another round.
         made.retain(|m| !old.contains(&m.name) || std::fs::remove_file(dir.join(&m.name)).is_err());
-        made.iter_mut().filter(|m| *m == kept).for_each(|m| m.pending = false);
+        made.iter_mut().filter(|m| m.is(kept)).for_each(|m| m.pending = false);
         Ok(there)
-    })
+    });
+    settle(kept, changed)
 }
 
 /// Removes `kept`, a backup just made, if it is still the file it was then.
 fn take_back(kept: &Made) -> std::result::Result<(), String> {
     let dir = backup_folder().ok_or("no user data folder to keep backups in")?;
-    change_made(&dir, false, |made| {
-        made.retain(|m| m != kept || std::fs::remove_file(dir.join(&m.name)).is_err());
+    let changed = change_made(&dir, false, |made| {
+        made.retain(|m| !m.is(kept) || std::fs::remove_file(dir.join(&m.name)).is_err());
+        // One that will not go is an ordinary backup from now on.
+        made.iter_mut().filter(|m| m.is(kept)).for_each(|m| m.pending = false);
         Ok(())
-    })
+    });
+    settle(kept, changed)
 }
 
 /// Gives the written `part` its backup name: `<project> <stamp>`, numbered after every version of
@@ -481,24 +522,72 @@ fn publish(dir: &Path, project: &str, part: &Path, saved: Option<u64>) -> std::i
     Err(std::io::Error::other("too many backups in one second"))
 }
 
+/// The file system a project is written with. It tells whether the new file took the old one's place,
+/// which an error alone does not: the folder is flushed only after that, and may fail to.
+struct Replacing<'a> {
+    replaced: Cell<bool>,
+    rename: &'a dyn Fn(&Path, &Path) -> std::io::Result<()>,
+    sync_dir: &'a dyn Fn(&Path) -> std::io::Result<()>,
+}
+
+impl AtomicFs for Replacing<'_> {
+    fn create_new(&self, path: &Path, permissions: NewFilePermissions) -> std::io::Result<std::fs::File> {
+        RealFs.create_new(path, permissions)
+    }
+    fn create_new_keeping(&self, path: &Path, permissions: NewFilePermissions, keep: Option<&std::fs::Metadata>) -> std::io::Result<std::fs::File> {
+        RealFs.create_new_keeping(path, permissions, keep)
+    }
+    fn sync(&self, file: &std::fs::File) -> std::io::Result<()> {
+        RealFs.sync(file)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        (self.rename)(from, to)?;
+        self.replaced.set(true);
+        Ok(())
+    }
+    fn hard_link(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        RealFs.hard_link(from, to)
+    }
+    fn document_portal_host_path(&self, path: &Path) -> std::io::Result<Option<PathBuf>> {
+        RealFs.document_portal_host_path(path)
+    }
+    fn remove(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.remove(path)
+    }
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        (self.sync_dir)(dir)
+    }
+    fn set_permissions(&self, file: &std::fs::File, perms: std::fs::Permissions) -> std::io::Result<()> {
+        RealFs.set_permissions(file, perms)
+    }
+    #[cfg(unix)]
+    fn set_group(&self, file: &std::fs::File, gid: u32) -> std::io::Result<()> {
+        RealFs.set_group(file, gid)
+    }
+}
+
 /// Writes `json` as the project file at `path`, once the file it replaces is kept as a backup, and
 /// returns what `file.save` reports of that backup: its name (none for a first save), or why there
 /// is none. A backup that fails is a warning, never a failed save. Older backups go only once the
 /// file is written: a save that fails leaves the backups as they were.
 pub(crate) fn write_project(path: &str, json: &[u8]) -> std::io::Result<Value> {
+    let fs = Replacing { replaced: Cell::new(false), rename: &|from, to| RealFs.rename(from, to), sync_dir: &|dir| RealFs.sync_dir(dir) };
+    write_project_with(&fs, path, json)
+}
+
+fn write_project_with(fs: &Replacing, path: &str, json: &[u8]) -> std::io::Result<Value> {
     let file = Path::new(path);
     if is_list(file) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "LoopCraft keeps its list of backups with this file"));
     }
     // A first save replaces nothing. The file is copied as it stands, never read whole.
     let kept = if file.is_file() { make_backup(path, Some(written(file)), |part| std::fs::copy(file, part).map(drop)) } else { Ok(None) };
-    let before = print(file);
     // Atomic: a failed save never truncates the previous file.
-    if let Err(e) = craft_atomic::atomic_write(file, json) {
+    if let Err(e) = craft_atomic::atomic_write_custom(fs, RenameRetry::platform(), file, json) {
         if let Ok(Some(kept)) = &kept {
-            // The version just kept is still the project file, unless the error came after the new
-            // one took its place (its folder could not be flushed).
-            let _ = if print(file) == before { take_back(kept) } else { drop_old_backups(kept).map(drop) };
+            // The version just kept was not replaced, unless the error came after the new one took
+            // its place (its folder could not be flushed).
+            let _ = if fs.replaced.get() { drop_old_backups(kept).map(drop) } else { take_back(kept) };
         }
         return Err(e);
     }
@@ -1123,7 +1212,62 @@ pub(crate) mod tests {
         held.lock().unwrap();
         let refused = make_backup(path, None, |part| std::fs::write(part, "refused"));
         assert!(refused.is_err_and(|e| e.contains("another LoopCraft")) && mine().is_empty());
+        // Someone's file, saved over the backup meanwhile, stays.
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let ours = |name: &str| name.starts_with("shared-test ") && name.ends_with(PROJECT_EXTENSION);
+                let found = || std::fs::read_dir(&folder).unwrap().flatten().find(|e| ours(&e.file_name().to_string_lossy()));
+                let start = std::time::Instant::now();
+                while start.elapsed().as_secs() < 5 {
+                    if let Some(backup) = found() {
+                        std::fs::write(backup.path(), "someone's own").unwrap();
+                        break;
+                    }
+                }
+            });
+            assert!(make_backup(path, None, |part| std::fs::write(part, "refused")).is_err());
+        });
+        let theirs = mine();
+        assert_eq!(theirs.len(), 1);
+        assert_eq!(std::fs::read_to_string(folder.join(&theirs[0])).unwrap(), "someone's own");
+        std::fs::remove_file(folder.join(&theirs[0])).unwrap();
         drop(held);
+
+        // A save whose end the list could not be told of is over all the same: the next one drops
+        // its backup.
+        for failed in [false, true] {
+            let untold = save();
+            let held = std::fs::File::options().write(true).open(folder.join(TURN)).unwrap();
+            held.lock().unwrap();
+            assert!(if failed { take_back(&untold).is_err() } else { drop_old_backups(&untold).is_err() });
+            drop(held);
+            let next = save();
+            assert_eq!(drop_old_backups(&next), Ok(true));
+            assert_eq!(mine(), std::slice::from_ref(&next.name), "failed {failed}");
+            assert!(over().is_empty());
+            std::fs::remove_file(folder.join(&next.name)).unwrap();
+        }
+
+        // A write that fails before it replaces the project takes back its own backup only, though
+        // another LoopCraft saved the project and kept a version meanwhile.
+        let texts = || mine().iter().map(|name| std::fs::read_to_string(folder.join(name)).unwrap()).collect::<Vec<_>>();
+        let refuse = |_: &Path, _: &Path| {
+            std::fs::write(&file, "theirs").unwrap();
+            keep_backup(path, |part| std::fs::write(part, "their autosave")).unwrap();
+            Err(std::io::Error::other("refused"))
+        };
+        let fs = Replacing { replaced: Cell::new(false), rename: &refuse, sync_dir: &|dir| RealFs.sync_dir(dir) };
+        assert!(write_project_with(&fs, path, b"mine").is_err());
+        assert_eq!((std::fs::read_to_string(&file).unwrap().as_str(), texts()), ("theirs", vec!["their autosave".to_string()]));
+        // One that fails after that leaves the version it replaced in its backup.
+        let fail = |_: &Path| Err(std::io::Error::other("not flushed"));
+        let fs = Replacing { replaced: Cell::new(false), rename: &|from, to| RealFs.rename(from, to), sync_dir: &fail };
+        let failed = write_project_with(&fs, path, b"mine!!");
+        if cfg!(unix) {
+            assert!(failed.is_err());
+        }
+        assert_eq!((std::fs::read_to_string(&file).unwrap().as_str(), texts()), ("mine!!", vec!["theirs".to_string()]));
+        std::fs::remove_file(folder.join(&mine()[0])).unwrap();
         let since = save();
 
         // A list that cannot be read is left as it is, and nothing is dropped by it.
