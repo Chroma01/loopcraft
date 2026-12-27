@@ -194,6 +194,16 @@ fn main() -> eframe::Result {
             .with_decorations(!chrome),
         ..Default::default()
     };
+    if cfg!(target_os = "macos")
+        && std::env::var_os("WGPU_VALIDATION_INDIRECT_CALL").is_none()
+        && let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup
+    {
+        // On older Intel macOS GPUs (e.g. Intel HD Graphics 5000 / Metal 2 on macOS 13.7.8),
+        // wgpu-core's indirect-call validation fails during `request_device` and surfaces as
+        // `Device(Lost)`. Disable it by default on macOS unless overridden via
+        // `WGPU_VALIDATION_INDIRECT_CALL`.
+        setup.instance_descriptor.flags.remove(eframe::wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+    }
     if let Some(root) = launch.profile.root() {
         options.persistence_path = Some(root.join("egui-state"));
     }
