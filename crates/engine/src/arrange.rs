@@ -1,6 +1,7 @@
 //! Arrangement commands: working on playlist clips as blocks of song, time markers, and tidying
 //! the channel list.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use loopcraft_project::{AudioProps, AutomationClip, Clip, ClipSource, MAX_TICK, Marker, MarkerKind, PPQ, Project, Tick, Track, TrackGroup, settle_groups};
@@ -721,13 +722,36 @@ fn select_clips_in_time(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(select_clips(s, clips))
 }
 
+/// Add a clip to the disjoint spans already covered on its track. Only the nearest span to
+/// the left can cross its start. Each span we absorb leaves the map just once.
+fn cover(spans: &mut BTreeMap<Tick, Tick>, mut start: Tick, mut end: Tick) -> bool {
+    if let Some((&from, &to)) = spans.range(..=start).next_back()
+        && to > start
+    {
+        if to >= end {
+            return true;
+        }
+        start = from;
+    }
+    let mut overlaps = false;
+    while let Some((&from, &to)) = spans.range(start..end).next() {
+        spans.remove(&from);
+        end = end.max(to);
+        overlaps = true;
+    }
+    spans.insert(start, end);
+    overlaps
+}
+
 /// Later clips are drawn above earlier clips on their track. Hidden freeze originals occupy no layer.
 fn select_excess(s: &mut Session, exact: bool) -> Value {
-    let clips = &s.project.clips;
+    let mut stacks = BTreeSet::new();
+    let mut tracks = BTreeMap::new();
     let mut selected = Vec::new();
-    for (i, clip) in clips.iter().enumerate().filter(|(_, clip)| !clip.frozen_original()) {
-        let mut lower = clips[..i].iter().filter(|lower| lower.track == clip.track && !lower.frozen_original());
-        if lower.any(|lower| if exact { (lower.start, lower.len) == (clip.start, clip.len) } else { lower.start < clip.end() && clip.start < lower.end() }) {
+    for (i, clip) in s.project.clips.iter().enumerate().filter(|(_, clip)| !clip.frozen_original()) {
+        let above =
+            if exact { !stacks.insert((clip.track, clip.start, clip.len)) } else { cover(tracks.entry(clip.track).or_default(), clip.start, clip.end()) };
+        if above {
             selected.push(i);
         }
     }
@@ -1604,6 +1628,17 @@ mod tests {
             assert_eq!(run(&mut s, id, json!({}))["clips"], json!(expected));
             assert_eq!(s.view.composer.select.take(), Some(expected));
         }
+    }
+
+    #[test]
+    fn a_clip_bridging_earlier_clips_covers_the_gaps_for_later_layers() {
+        let mut s = Session::default();
+        // The rightmost clip was drawn first. The fourth reaches across both gaps.
+        for (start, len) in [(600, 120), (0, 120), (240, 120), (48, 600), (360, 24), (720, 24), (48, 24), (48, 600)] {
+            run(&mut s, "playlist.addClip", json!({"track": 0, "start": start, "len": len}));
+        }
+        assert_eq!(run(&mut s, "playlist.selectOverlapping", json!({}))["clips"], json!([3, 4, 6, 7]));
+        assert_eq!(run(&mut s, "playlist.selectStacked", json!({}))["clips"], json!([7]));
     }
 
     #[test]
