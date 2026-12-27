@@ -53,7 +53,7 @@ goes into the user data folder instead, so save early.
   removes it. On macOS, ⌘Q, **Quit** in the Dock and logging out don't ask about unsaved work, so
   they leave the copy there. If it is still there at the next start, LoopCraft offers to recover it. Closing that
   question with Escape keeps the copy, and the next start asks again; only **Discard** deletes it.
-  Each open window keeps a copy of its own. When several are left, each start offers the newest.
+  Each open window keeps a copy of its own, also when two of them recover the same work. When several are left, each start offers the newest.
 
 ## Demo songs
 

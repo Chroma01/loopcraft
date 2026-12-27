@@ -1,11 +1,13 @@
 //! Crash recovery. While a project has unsaved changes, the session keeps a copy in the user's
 //! data folder; a clean save, a clean exit or a new project removes it. If the copy is still there
-//! at start-up, the last session did not end cleanly and its work can be recovered. Each session
-//! writes a copy of its own and removes no other, so work that was offered and not answered, or that
-//! another window has open, stays. Each changed copy of a project that has a file is also kept among
-//! its backups (see [`crate::workspace`]).
+//! at start-up, the last session crashed or was closed without asking, and its work can be
+//! recovered. Each session writes a copy of its own, also of work it recovered, and removes another
+//! only once the work in it was recovered or discarded. So work that was offered and not answered
+//! stays, and two windows that recover the same work each keep what they make of it. Each changed
+//! copy of a project that has a file is also kept among its backups (see [`crate::workspace`]).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use loopcraft_project::Project;
@@ -17,21 +19,30 @@ use crate::{Error, Result, Session};
 
 pub const COMMANDS: &[Command] = &[
     no_history(cmd("file.recover", "Recover unsaved work", "", "", "", |s, _| {
-        let path = s.recovery_copy();
-        let project = path.as_deref().and_then(read).ok_or_else(|| Error::NotFound("nothing to recover".into()))?;
-        // The copy being recovered stays on disk, even when this session wrote it.
+        let (copy, project) =
+            s.recovery_copy().and_then(|(copy, project)| Some((copy, project?))).ok_or_else(|| Error::NotFound("nothing to recover".into()))?;
+        // The copy being recovered stays on disk until the work has a new one, even when this session wrote it.
         (s.autosaved, s.copy) = (None, None);
-        let warnings = s.replace_project(project, None);
-        // Recovered work has never been saved anywhere the user chose, and its copy is still on disk.
+        let mut warnings = s.replace_project(project, None);
+        // Recovered work has never been saved anywhere the user chose.
         s.dirty = true;
-        (s.autosaved, s.copy) = (Some(s.revision), path);
+        // It gets a copy of this session's own: another window may be recovering the same work.
+        match s.write_copy() {
+            Ok(_) => copy.remove(),
+            Err(e) => {
+                // Until one can be written, the recovered copy is this session's.
+                s.clear_autosave();
+                s.copy = Some(copy);
+                warnings.push(format!("The recovered work has no new recovery copy yet: {e}"));
+            }
+        }
         Ok(json!({"warnings": warnings}))
     })),
     cmd("file.discardRecovery", "Discard recovered work", "", "", "", |s, _| {
-        if let Some(path) = s.recovery_copy() {
+        if let Some((copy, _)) = s.recovery_copy() {
             // This session's next copy finds itself a name again: another may have taken this one.
-            s.copy.take_if(|copy| *copy == path);
-            remove(&path);
+            s.copy.take_if(|own| *own == copy);
+            copy.remove();
         }
         Ok(Value::Null)
     }),
@@ -75,22 +86,46 @@ fn read(path: &Path) -> Option<Project> {
     serde_json::from_slice(&crate::read_file(path).ok()?).ok()
 }
 
-/// The newest recovery copy that can be read.
-fn newest() -> Option<(PathBuf, Project)> {
-    let files = std::fs::read_dir(data_dir()?).ok()?.flatten().filter(|file| file.file_name().to_str().is_some_and(is_copy));
-    let mut copies: Vec<_> = files.map(|file| (file.metadata().and_then(|m| m.modified()).ok(), file.path())).collect();
-    copies.sort();
-    copies.into_iter().rev().find_map(|(_, path)| read(&path).map(|project| (path, project)))
+/// A recovery copy as a session wrote or read it: the file, and when it was written.
+#[derive(Clone, PartialEq)]
+pub(crate) struct RecoveryCopy {
+    path: PathBuf,
+    written: Option<SystemTime>,
 }
 
-/// The project left behind by a session that did not end cleanly, if any: the newest.
+impl RecoveryCopy {
+    /// The copy that is at `path` now.
+    fn at(path: PathBuf) -> Self {
+        let written = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        Self { path, written }
+    }
+
+    /// Whether the file is still this copy: another session may have removed it, or written its own
+    /// under the name since.
+    fn is_there(&self) -> bool {
+        std::fs::metadata(&self.path).is_ok_and(|m| m.modified().ok() == self.written)
+    }
+
+    fn remove(&self) {
+        if self.is_there() {
+            // Already gone is fine; anything else leaves a stale copy the next start will offer.
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// The newest recovery copy that can be read.
+fn newest() -> Option<(RecoveryCopy, Project)> {
+    let files = std::fs::read_dir(data_dir()?).ok()?.flatten().filter(|file| file.file_name().to_str().is_some_and(is_copy));
+    // Dated before they are read: one written in between is then taken for another copy, and stays.
+    let mut copies: Vec<_> = files.map(|file| RecoveryCopy::at(file.path())).collect();
+    copies.sort_by(|a, b| (a.written, &a.path).cmp(&(b.written, &b.path)));
+    copies.into_iter().rev().find_map(|copy| read(&copy.path).map(|project| (copy, project)))
+}
+
+/// The project left behind by a session that crashed or was closed without asking, if any: the newest.
 pub fn recovery() -> Option<Project> {
     Some(newest()?.1)
-}
-
-fn remove(path: &Path) {
-    // Already gone is fine; anything else leaves a stale copy the next start will offer.
-    let _ = std::fs::remove_file(path);
 }
 
 /// Takes the first free name in `dir` for a copy, so that no other session writes over it.
@@ -109,46 +144,72 @@ fn claim(dir: &Path) -> std::io::Result<PathBuf> {
 impl Session {
     /// The work to offer at start-up, and how long ago its copy was written: zero when the file
     /// system keeps no time for it, or the clock is behind that time. `file.recover` and
-    /// `file.discardRecovery` go on to act on this copy, whatever other sessions write meanwhile.
+    /// `file.discardRecovery` go on to act on this copy, whatever other sessions do with the file meanwhile.
     pub fn offer_recovery(&mut self) -> Option<(Project, Duration)> {
-        let (path, project) = newest()?;
-        let written = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        self.offered = Some(path);
+        let (copy, project) = newest()?;
+        let written = copy.written;
+        self.offered = Some((copy, project.clone()));
         // The clock is read only once the file has a time, so a target without files never reads it.
         Some((project, written.and_then(|at| SystemTime::now().duration_since(at).ok()).unwrap_or_default()))
     }
 
-    /// The copy a recovery command is about: the one offered, then this session's own, then the newest.
-    fn recovery_copy(&mut self) -> Option<PathBuf> {
-        self.offered.take().or_else(|| self.copy.clone()).or_else(|| Some(newest()?.0))
+    /// The copy a recovery command is about, and the project in it if it can be read: the one
+    /// offered, then this session's own, then the newest.
+    fn recovery_copy(&mut self) -> Option<(RecoveryCopy, Option<Project>)> {
+        if let Some((copy, project)) = self.offered.take() {
+            return Some((copy, Some(project)));
+        }
+        if let Some(copy) = self.copy.clone() {
+            let project = if copy.is_there() { read(&copy.path) } else { None };
+            return Some((copy, project));
+        }
+        newest().map(|(copy, project)| (copy, Some(project)))
     }
 
-    /// Removes this session's recovery copy, if it wrote or adopted one (after a save, on a clean
+    /// Removes this session's recovery copy, if it wrote one (after a save, on a clean
     /// exit). A copy that was offered and not answered stays for the next start.
     pub fn clear_autosave(&mut self) {
         self.autosaved = None;
-        if let Some(path) = self.copy.take() {
-            remove(&path);
+        if let Some(copy) = self.copy.take() {
+            copy.remove();
         }
     }
 
     /// Writes the recovery copy if the project has unsaved changes it doesn't hold yet. Hosts
     /// call this every few seconds; it returns whether it wrote.
     pub fn autosave(&mut self) -> Result<bool> {
-        if !self.dirty || self.autosaved == Some(self.revision) {
+        let held = self.autosaved == Some(self.revision) && self.copy.as_ref().is_some_and(RecoveryCopy::is_there);
+        if !self.dirty || held {
             return Ok(false);
         }
+        crate::hosting::store_states(self);
+        self.write_copy()
+    }
+
+    /// Writes the recovery copy at exit, the last chance to: also when the unsaved work it has is up to
+    /// date, but an installed plugin's own editor changed something since.
+    pub fn autosave_on_exit(&mut self) -> Result<bool> {
+        let before = self.project.clone();
+        crate::hosting::store_states(self);
+        if !Arc::ptr_eq(&before, &self.project) {
+            self.autosaved = None;
+        }
+        self.autosave()
+    }
+
+    fn write_copy(&mut self) -> Result<bool> {
         let dir = data_dir().ok_or_else(|| Error::Io("no user data folder for the recovery copy".into()))?;
         let io = |e: std::io::Error| Error::Io(format!("{}: {e}", dir.display()));
         std::fs::create_dir_all(&dir).map_err(io)?;
-        let path = match &self.copy {
-            Some(path) => path.clone(),
-            None => self.copy.insert(claim(&dir).map_err(io)?).clone(),
+        let path = match self.copy.take_if(|copy| copy.is_there()) {
+            Some(copy) => copy.path,
+            None => claim(&dir).map_err(io)?,
         };
+        self.copy = Some(RecoveryCopy::at(path.clone()));
         let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
-        crate::hosting::store_states(self);
         let json = serde_json::to_vec(&*self.project).map_err(|e| Error::Io(e.to_string()))?;
         craft_atomic::atomic_write(&path, &json).map_err(io)?;
+        self.copy = Some(RecoveryCopy::at(path.clone()));
         self.autosaved = Some(self.revision);
         // A named project also keeps each changed copy among its backups, stamped with the time it
         // is written there. From the bytes in hand: another session may replace the shared file.
@@ -214,6 +275,86 @@ mod tests {
         assert!(recovery().is_none(), "a damaged copy is ignored, not fatal");
         std::fs::remove_file(dir.join("autosave.loopproj")).unwrap();
         std::fs::remove_file(saved.with_extension("loopproj")).unwrap();
+    }
+
+    /// How many recovery copies are in the data folder.
+    fn copies() -> usize {
+        std::fs::read_dir(data_dir().unwrap()).unwrap().flatten().filter(|file| file.file_name().to_str().is_some_and(is_copy)).count()
+    }
+
+    #[test]
+    fn windows_that_recover_the_same_work_keep_a_copy_each() {
+        let working = |s: &mut Session, bpm: f64| {
+            s.execute("transport.tempo", &json!({"bpm": bpm})).unwrap();
+            assert!(s.autosave().unwrap());
+        };
+        // Another window still has the work open, and two more were offered it.
+        let mut open = Session::default();
+        working(&mut open, 91.0);
+        let long_ago = SystemTime::now() - Duration::from_secs(60);
+        let left = data_dir().unwrap().join(name(1));
+        std::fs::File::options().write(true).open(&left).unwrap().set_modified(long_ago).unwrap();
+        open.copy = Some(RecoveryCopy::at(left.clone()));
+        let mut windows = [Session::default(), Session::default(), Session::default()];
+        for window in &mut windows {
+            assert_eq!(window.offer_recovery().unwrap().0.tempo, 91.0);
+        }
+        let [first, second, late] = &mut windows;
+
+        // Both recover what they were shown, and what they go on to change stays apart.
+        first.execute("file.recover", &json!({})).unwrap();
+        assert!(copies() == 1 && !left.exists(), "the work moved to the first window's copy");
+        second.execute("file.recover", &json!({})).unwrap();
+        assert!(first.project.tempo == 91.0 && second.project.tempo == 91.0 && copies() == 2);
+        working(first, 92.0);
+        working(second, 93.0);
+        // The window that had the work open finds its copy gone, and writes another.
+        assert!(open.autosave().unwrap() && !open.autosave().unwrap());
+        assert_eq!(copies(), 3);
+
+        // The last answer comes when the file it is about is another window's.
+        assert!(left.exists());
+        late.execute("file.discardRecovery", &json!({})).unwrap();
+        assert_eq!(copies(), 3);
+
+        // Its own copy may have the name of the one it was offered: that answer leaves it alone.
+        late.offered = Some((RecoveryCopy { path: left.clone(), written: Some(long_ago) }, Project::default()));
+        late.copy = Some(RecoveryCopy::at(left.clone()));
+        late.execute("file.discardRecovery", &json!({})).unwrap();
+        assert!(late.copy.take().is_some_and(|copy| copy.is_there()));
+
+        // Each is recovered on its own, and goes with the window that keeps it.
+        let mut tempos = Vec::new();
+        for window in [first, second, &mut open] {
+            tempos.push(window.copy.as_ref().and_then(|copy| read(&copy.path)).unwrap().tempo);
+            window.clear_autosave();
+        }
+        assert_eq!(tempos, [92.0, 93.0, 91.0]);
+        assert_eq!(copies(), 0);
+    }
+
+    #[test]
+    fn recovered_work_that_gets_no_new_copy_keeps_the_one_it_came_from() {
+        let mut crashed = Session::default();
+        crashed.execute("transport.tempo", &json!({"bpm": 91})).unwrap();
+        assert!(crashed.autosave().unwrap());
+        let mut s = Session::default();
+        s.offer_recovery().unwrap();
+        // A folder that is a file: nothing can be written there.
+        let (dir, blocked) = (data_dir().unwrap(), data_dir().unwrap().join("blocked"));
+        std::fs::write(&blocked, b"").unwrap();
+        set_data_dir(blocked);
+        let warnings = s.execute("file.recover", &json!({})).unwrap()["warnings"].clone();
+        set_data_dir(dir);
+        assert!(s.project.tempo == 91.0 && warnings[0].as_str().unwrap().contains("no new recovery copy"), "{warnings}");
+        assert_eq!(recovery().unwrap().tempo, 91.0);
+
+        // The next one goes in its place, and it goes with the work once that is saved.
+        s.execute("transport.tempo", &json!({"bpm": 92})).unwrap();
+        assert!(s.autosave().unwrap());
+        assert!(copies() == 1 && recovery().unwrap().tempo == 92.0);
+        s.clear_autosave();
+        assert_eq!(copies(), 0);
     }
 
     #[test]

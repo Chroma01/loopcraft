@@ -225,7 +225,7 @@ pub(crate) fn ask_unsaved(app: &mut LoopcraftApp, id: &str, params: Value) {
     app.pending.unsaved = Some((id.to_owned(), params));
 }
 
-/// Offers the work a session that ended badly left behind.
+/// Offers the work left behind by a session that crashed or was closed without asking.
 pub(crate) fn offer_recovery(app: &mut LoopcraftApp) {
     let Some((project, age)) = app.session.offer_recovery() else { return };
     let name = if project.title.trim().is_empty() { "Untitled project".to_owned() } else { project.title.clone() };
@@ -257,9 +257,14 @@ fn work_let_go(app: &LoopcraftApp) -> bool {
 /// The recovery copy at exit: kept for the next start, with the last changes to the project, while
 /// there is unsaved work the user did not let go, else removed.
 pub(crate) fn settle_recovery(app: &mut LoopcraftApp) {
-    if work_let_go(app) || !app.session.dirty {
+    let let_go = work_let_go(app);
+    if !let_go {
+        // Notes recorded and still held are in the project only once the take ends.
+        app.end_note_take();
+    }
+    if let_go || !app.session.dirty {
         app.session.clear_autosave();
-    } else if let Err(e) = app.session.autosave() {
+    } else if let Err(e) = app.session.autosave_on_exit() {
         // The window is gone, so the status line can't say it. An earlier timed copy stays.
         eprintln!("loopcraft: the unsaved work could not be kept in full: {e}");
     }

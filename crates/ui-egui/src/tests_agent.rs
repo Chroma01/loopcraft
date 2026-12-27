@@ -332,6 +332,41 @@ fn work_to_recover_stays_until_it_is_recovered_or_discarded() {
     }
 }
 
+#[test]
+fn two_windows_that_recover_the_same_work_both_keep_their_changes_when_macos_quits_them() {
+    use egui_kittest::kittest::Queryable as _;
+    use loopcraft_engine::autosave;
+    let dir = crate::rig::sandbox("recovered-twice");
+    let start = || Rig::hosted(bare(), 1.0 / 60.0, |app| app.with_recovery());
+    let mut left = start();
+    left.run("transport.tempo", json!({"bpm": 133}));
+    eframe::App::on_exit(left.h.state_mut());
+    drop(left);
+
+    // Both were asked before either answered.
+    let mut windows = [start(), start()];
+    for (rig, bpm) in windows.iter_mut().zip([140, 150]) {
+        let recover = rig.h.get_by_label("Recover").rect().center();
+        rig.click_at(recover, json!({}));
+        assert_eq!(rig.app().session.project.tempo, 133.0);
+        rig.run("transport.tempo", json!({"bpm": bpm}));
+    }
+    // No timed copy in between.
+    for rig in &mut windows {
+        eframe::App::on_exit(rig.h.state_mut());
+    }
+    drop(windows);
+
+    let mut kept = Vec::new();
+    while let Some(project) = autosave::recovery() {
+        kept.push(project.tempo);
+        start().run("file.discardRecovery", json!({}));
+    }
+    kept.sort_by(f32::total_cmp);
+    assert_eq!(kept, [140.0, 150.0]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A quit by macOS (⌘Q, the Dock, logging out) only reaches `on_exit`.
 #[test]
 fn an_exit_the_user_was_not_asked_about_keeps_the_unsaved_work() {

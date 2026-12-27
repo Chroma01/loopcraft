@@ -663,8 +663,8 @@ impl LoopcraftApp {
         self
     }
 
-    /// Offers to recover work left behind by a session that did not end cleanly, and keeps a
-    /// recovery copy of this one. For hosts with a real user (not the snapshot harness).
+    /// Offers to recover work left behind by a session that crashed or was closed without asking, and
+    /// keeps a recovery copy of this one. For hosts with a real user (not the snapshot harness).
     pub fn with_recovery(mut self) -> Self {
         self.recovery = true;
         // Asks only when a recovery copy is there.
@@ -1401,9 +1401,7 @@ impl LoopcraftApp {
                 }
                 self.session.with_renderer(|r| r.recording_end.take().or(r.stopped_at).unwrap_or(tick))
             };
-            self.finish_held(end);
-            self.write_next_lap(None);
-            self.record(json!({"to": end}));
+            self.finish_recorded_notes(end);
         }
         self.pass = (on, tick);
         match on {
@@ -1468,6 +1466,21 @@ impl LoopcraftApp {
         }
         self.record(json!({"to": departure, "from": arrival, "seek": !wrapped}));
         self.write_next_lap(Some(arrival));
+    }
+
+    /// The recording pass ends at `end`: the notes still held end there, and those that wait for the
+    /// next lap stay in this one.
+    fn finish_recorded_notes(&mut self, end: f64) {
+        self.finish_held(end);
+        self.write_next_lap(None);
+        self.record(json!({"to": end}));
+    }
+
+    /// Ends the take of notes, if one is running, where the playhead is.
+    fn end_note_take(&mut self) {
+        if self.session.live.recording_pass() {
+            self.finish_recorded_notes(self.transport.tick);
+        }
     }
 
     /// Finish the recorded durations while leaving sounding keys and pedal ownership intact.
@@ -3458,6 +3471,31 @@ mod tests {
         app.play(64, false, None);
         app.exec("edit.undo", json!({}));
         assert!(notes(&app).is_empty() && app.session.project.clips.is_empty());
+    }
+
+    #[test]
+    fn a_note_still_held_when_the_app_quits_is_kept_for_the_next_start() {
+        let (mut app, _) = app("held-quit");
+        (app.recovery, app.session.dirty) = (true, false);
+        app.exec("options.blendNotes", json!({"on": false}));
+        app.exec("transport.record", json!({}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 1000);
+        eframe::App::on_exit(&mut app);
+        let kept = loopcraft_engine::autosave::recovery;
+        assert!(!app.session.dirty && kept().is_none(), "nothing was played");
+
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+        app.exec("note.add", json!({"start": STEP, "key": 70, "len": STEP}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 1000);
+        app.play(60, true, None);
+        advance(&mut app, 12000);
+        assert_eq!(notes(&app).len(), 1, "the held note is written when it ends");
+        eframe::App::on_exit(&mut app);
+        let keys: Vec<_> = kept().unwrap().patterns[0].notes.values().flatten().map(|n| n.key).collect();
+        assert_eq!(keys, [60], "in place of the note the take passed over");
     }
 
     #[test]
