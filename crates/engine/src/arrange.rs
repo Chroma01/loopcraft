@@ -740,13 +740,13 @@ fn select_clips(s: &mut Session, clips: Vec<usize>) -> Value {
 }
 
 fn copy_clips(s: &mut Session, p: &Value, cut: bool) -> Result<Value> {
-    let list = clip_list(s, p)?;
+    let list = if cut { clips_to_remove(s, p)? } else { clip_list(s, p)? };
     let chosen = || list.iter().filter_map(|i| s.project.clips.get(*i));
     let from = chosen().map(|c| c.start).min().unwrap_or(0);
     let len = chosen().map(Clip::end).max().unwrap_or(0).saturating_sub(from);
     let clipboard = Clipboard { clips: chosen().map(|c| Clip { start: c.start - from, ..c.clone() }).collect(), len, from: Some(s.project.clone()) };
     if cut {
-        remove_clips(s, p)?;
+        remove_at(s, &list);
     }
     s.clips = clipboard;
     Ok(json!({"copied": list.len()}))
@@ -1041,14 +1041,22 @@ fn quantize_clips(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"quantized": moved.len()}))
 }
 
+fn clips_to_remove(s: &Session, p: &Value) -> Result<Vec<usize>> {
+    clips_for_edit(s, p, flag(p, "alone")?.unwrap_or(false))
+}
+
 fn remove_clips(s: &mut Session, p: &Value) -> Result<Value> {
-    let list = clips_for_edit(s, p, flag(p, "alone")?.unwrap_or(false))?;
+    let list = clips_to_remove(s, p)?;
+    remove_at(s, &list);
+    Ok(json!({"removed": list.len()}))
+}
+
+fn remove_at(s: &mut Session, list: &[usize]) {
     let mut at = 0;
     s.edit().clips.retain(|_| {
         at += 1;
         list.binary_search(&(at - 1)).is_err()
     });
-    Ok(json!({"removed": list.len()}))
 }
 
 /// Copies a group of clips later by the length of the time selection, else to just after the span

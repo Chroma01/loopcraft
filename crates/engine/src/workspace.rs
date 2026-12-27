@@ -641,6 +641,18 @@ pub(crate) mod tests {
         run(&mut s, "playlist.muteClips", json!({"clips": [1]}));
         assert_eq!(s.project.clips.iter().map(|c| c.muted).collect::<Vec<_>>(), [true, true, false, false]);
         assert_eq!(grouped(&s.project, vec![1, 3], false), [0, 1, 3]);
+        // Cut only the later member. The earlier one stays put and must not set the paste origin.
+        assert_eq!(run(&mut s, "playlist.cutClips", json!({"clips": [1], "alone": true}))["copied"], 1);
+        assert_eq!(starts(&s), [96, 768, 1152]);
+        run(&mut s, "playlist.pasteClips", json!({"at": 1440}));
+        assert_eq!(starts(&s), [96, 768, 1152, 1440]);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(run(&mut s, "playlist.cutClips", json!({"clips": [1]}))["copied"], 2);
+        assert_eq!(starts(&s), [768, 1152]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(starts(&s), [96, 480, 768, 1152]);
+
         // In the playlist's sight a member on the track of a folded track group is out of reach,
         // unless named itself; a command that does not ask for that takes it, folded or not.
         s.edit().clips[0].track = 1;
