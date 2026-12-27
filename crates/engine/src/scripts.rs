@@ -533,6 +533,11 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     // another file (opened one, saved it under another name): what is undone stays with its file.
     // A script that undid or redid leaves the history as it would be by hand: an undo is no edit.
     if !script.each && s.path == path && s.scripts.stepped == stepped {
+        // The plugins' own state a save stored on the way is no edit either: the step starts from it.
+        let mut before = before;
+        if !Arc::ptr_eq(&before, &s.project) {
+            crate::hosting::copy_states(&s.project, Arc::make_mut(&mut before));
+        }
         // A script that only took the armed track elsewhere among tracks like it changed it too.
         let changed =
             !Arc::ptr_eq(&before, &s.project) && (!crate::same_project(&before, &s.project) || s.view.arrange.armed != armed || s.pattern_ids != pattern_ids);

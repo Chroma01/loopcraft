@@ -17,11 +17,15 @@ static SILENT: AtomicBool = AtomicBool::new(false);
 /// Whether the plugin has been asked for its state.
 static ASKED: AtomicBool = AtomicBool::new(false);
 
+/// Whether the plugin's editor has changed it again, to `retweaked`.
+static RETWEAKED: AtomicBool = AtomicBool::new(false);
+
 impl hosted::Plugin for Tweaked {
     fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {}
     fn save(&mut self) -> Option<Vec<u8>> {
         ASKED.store(true, Ordering::SeqCst);
-        (!SILENT.load(Ordering::SeqCst)).then(|| b"tweaked".to_vec())
+        let state: &[u8] = if RETWEAKED.load(Ordering::SeqCst) { b"retweaked" } else { b"tweaked" };
+        (!SILENT.load(Ordering::SeqCst)).then(|| state.to_vec())
     }
 }
 
@@ -134,5 +138,23 @@ fn saving_an_installed_plugins_changed_state_is_no_edit() {
     assert_eq!(s.execute("transport.cancelRecording", &json!({})).unwrap()["notes"], true);
     assert_eq!(notes(&s), before, "the take is gone");
     assert_eq!(states(&s), [b"tweaked".to_vec()], "what was saved stays");
+
+    // A script that only saves is no edit either: no undo step, the redo kept.
+    let mut s = playing(10);
+    let saved = dir.join("scripted.loopcraft");
+    s.execute("file.save", &json!({"path": saved.to_str().unwrap()})).unwrap();
+    for bpm in [99, 100] {
+        s.execute("transport.tempo", &json!({"bpm": bpm})).unwrap();
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    let history = s.history();
+    RETWEAKED.store(true, Ordering::SeqCst);
+    s.execute("script.run", &json!({"text": "file.save"})).unwrap();
+    let on_disk: Project = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    assert_eq!(on_disk.hosted().next().map(Hosted::state_bytes), Some(b"retweaked".to_vec()), "the script saves what is heard");
+    assert!(!s.dirty, "the script leaves the project saved");
+    assert_eq!(s.history(), history, "the script is no edit: no undo step, the redo kept");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.project.tempo, 100.0, "the redo still replays the edit");
     let _ = std::fs::remove_dir_all(&dir);
 }
