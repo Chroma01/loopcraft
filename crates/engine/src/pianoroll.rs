@@ -998,7 +998,11 @@ fn glue(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(n) = notes.get(i).cloned() else { continue };
         match head.and_then(|h| notes.get_mut(h)) {
             Some(h) if h.key == n.key && i64::from(n.start) <= end(h) => {
-                h.len = to_len(end(h).max(end(&n)) - i64::from(h.start));
+                let len = end(h).max(end(&n)) - i64::from(h.start);
+                if len > MAX_TICK {
+                    return Err(bad(format!("the joined note would be longer than {MAX_TICK} ticks")));
+                }
+                h.len = len as u32;
                 gone.push(i);
             }
             _ => head = Some(i),
@@ -1856,6 +1860,23 @@ mod tests {
         run(&mut s, "note.scale", json!({"root": 2, "kind": "pentatonic-minor"}));
         assert_eq!(notes(&s).iter().map(|n| n.2).collect::<Vec<_>>(), [60, 65, 65, 127, 0]);
         assert!(in_scale(62, 2, SCALES[8].1) && !in_scale(61, 2, SCALES[8].1));
+    }
+
+    #[test]
+    fn glue_keeps_both_notes_when_their_full_span_will_not_fit() {
+        let limit = loopcraft_project::MAX_TICK;
+        // A shorter pair is processed first. A failed join must also roll that edit back.
+        let source = [(0, 48, 60), (48, 48, 60), (0, limit, 64), (limit, 1, 64)];
+        let mut s = session(&source);
+        let steps = s.history().0.len();
+        assert!(s.execute("note.glue", &json!({})).is_err());
+        assert_eq!(notes(&s), source);
+        assert_eq!(s.history().0.len(), steps);
+
+        // The limit applies to the length. A late note can end past the last legal start.
+        let mut s = session(&[(0, limit - 1, 60), (limit - 1, 1, 60), (limit - 96, 96, 64), (limit, 96, 64)]);
+        assert_eq!(run(&mut s, "note.glue", json!({}))["removed"], 2);
+        assert_eq!(notes(&s), [(0, limit, 60), (limit - 96, 192, 64)]);
     }
 
     #[test]
