@@ -907,6 +907,31 @@ fn the_template_replace_asks_about_is_the_one_named_and_the_project_is_the_one_a
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Guards Replace carrying the template's own spelling through: a name the folder spells with a
+/// decomposed accent (HFS+) is asked about and replaced in that file, though typed composed.
+#[test]
+fn replace_writes_a_template_spelled_with_a_decomposed_accent_in_its_own_file() {
+    use loopcraft_engine::bounce;
+    let dir = sandbox("template-accent");
+    let mut rig = rig(bare());
+    let templates = dir.join("templates");
+    std::fs::create_dir_all(&templates).unwrap();
+    let decomposed = "Cafe\u{301}";
+    let file = templates.join(format!("{decomposed}.{}", loopcraft_engine::PROJECT_EXTENSION));
+    rig.run("transport.tempo", json!({"bpm": 87}));
+    rig.run("file.saveAsTemplate", json!({"name": "first"}));
+    std::fs::rename(templates.join(format!("first.{}", loopcraft_engine::PROJECT_EXTENSION)), &file).unwrap();
+    rig.run("transport.tempo", json!({"bpm": 120}));
+    choose(&mut rig, &["menu.file", "menu.file.saveAsTemplate"]);
+    rig.text("caf\u{e9}");
+    rig.key("Enter");
+    assert!(rig.has("confirm.replace"), "{}", rig.app().status);
+    rig.click("confirm.replace");
+    let tempo = bounce::own_template(decomposed).map(|project| project.tempo);
+    assert_eq!((bounce::templates(), tempo), (vec![decomposed.to_string()], Some(120.0)), "{}", rig.app().status);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The names a screen reader reads for the controls keyed `key`.
 fn names(rig: &Rig, key: &str) -> Vec<String> {
     let tree = rig.tree();

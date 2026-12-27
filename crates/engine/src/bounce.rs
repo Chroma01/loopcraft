@@ -636,14 +636,21 @@ pub fn own_template(stem: &str) -> Option<Project> {
 
 /// A user template by name, if there is one.
 pub fn template(name: &str) -> Option<Project> {
-    serde_json::from_slice(&crate::read_file(templates_dir()?.join(format!("{}.{PROJECT_EXTENSION}", safe_name(name)))).ok()?).ok()
+    serde_json::from_slice(&crate::read_file(templates_dir()?.join(format!("{}.{PROJECT_EXTENSION}", template_name(name)))).ok()?).ok()
+}
+
+/// The file name (without extension) a template saved as `name` gets: [`safe_name`] of its
+/// composed form, so an accent a folder spells decomposed (HFS+) stays a letter.
+fn template_name(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    safe_name(&name.nfc().collect::<String>())
 }
 
 /// The user's template that saving under `name` would replace, as its file is spelled: the file
-/// name is made by [`safe_name`], and one spelled otherwise is the same file where case is ignored.
+/// name is made by [`template_name`], and one spelled otherwise is the same file where case is ignored.
 /// A file [`templates`] does not list (`Mixing.LOOPPROJ`, say) counts too where it is that file.
 pub fn template_taken(name: &str) -> Option<String> {
-    taken_among(&templates(), safe_name(name)).map(|file| stem(&file))
+    taken_among(&templates(), template_name(name)).map(|file| stem(&file))
 }
 
 /// [`template_taken`] for the file name `name`, with `own` the templates listed: the name of the
@@ -679,7 +686,7 @@ fn stem(file: &str) -> String {
 }
 
 fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
-    let name = safe_name(text(p, "name").filter(|n| !n.trim().is_empty()).ok_or_else(|| Error::BadParam("'name' is required".into()))?);
+    let name = template_name(text(p, "name").filter(|n| !n.trim().is_empty()).ok_or_else(|| Error::BadParam("'name' is required".into()))?);
     let replace = flag(p, "replace")?.unwrap_or(false);
     let own = match listed_templates() {
         // Not known which names are in use: only what may be replaced is written.
@@ -1237,6 +1244,38 @@ mod tests {
         assert_eq!(listed, Some(format!("{decomposed}.{PROJECT_EXTENSION}")));
     }
 
+    /// A template the folder spells with a decomposed accent is found again by that spelling (the
+    /// name the Replace question shows) and replaced in its own file, however the accent is typed.
+    #[test]
+    fn a_template_spelled_with_a_decomposed_accent_is_replaced_in_its_own_file() {
+        let mut s = Session::default();
+        let dir = templates_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let (decomposed, composed) = ("Cre\u{300}me", "cr\u{e8}me");
+        let file = dir.join(format!("{decomposed}.{PROJECT_EXTENSION}"));
+        std::fs::write(&file, b"mine").unwrap();
+        let shown = template_taken(composed);
+        let again = template_taken(decomposed);
+        let mut saved = Vec::new();
+        for (name, bpm) in [(decomposed, 100), (composed, 110)] {
+            s.execute("transport.tempo", &json!({"bpm": bpm})).unwrap();
+            saved.push(s.execute("file.saveAsTemplate", &json!({"name": name, "replace": true})).map(|r| r["template"].clone()).ok());
+            saved.push(std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Project>(&b).ok()).map(|p| json!(p.tempo)));
+        }
+        let spelled: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|f| f.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with("cr")))
+            .collect();
+        for f in &spelled {
+            let _ = std::fs::remove_file(f);
+        }
+        assert_eq!((shown.as_deref(), again.as_deref()), (Some(decomposed), Some(decomposed)));
+        assert_eq!(saved, [json!(decomposed), json!(100.0), json!(decomposed), json!(110.0)].map(Some));
+        assert_eq!(spelled, [file], "no other file is made");
+    }
+
     /// A file the folder's listing does not show is not written over either.
     #[cfg(unix)]
     #[test]
@@ -1254,11 +1293,19 @@ mod tests {
         let refused = s.execute("file.saveAsTemplate", &json!({"name": "Unlisted"}));
         // One spelled otherwise is another file here, but the same template.
         let other = s.execute("file.saveAsTemplate", &json!({"name": "unlisted"}));
-        let made = dir.join(format!("unlisted.{PROJECT_EXTENSION}")).exists();
         let kept = std::fs::read(&file).unwrap();
         let replaced = s.execute("file.saveAsTemplate", &json!({"name": "Unlisted", "replace": true}));
         std::fs::set_permissions(&dir, mode).unwrap();
-        let _ = std::fs::remove_file(&file);
+        // The entries spelled either way: one where case is ignored or not, unless one was made.
+        let spelled: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|f| f.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == format!("unlisted.{PROJECT_EXTENSION}")))
+            .collect();
+        for f in &spelled {
+            let _ = std::fs::remove_file(f);
+        }
         if !listed.is_empty() {
             return; // Run as root: the folder lists all the same.
         }
@@ -1266,7 +1313,7 @@ mod tests {
         for refused in [refused, other] {
             assert!(matches!(&refused, Err(Error::Io(why)) if why.contains("cannot tell")), "{refused:?}");
         }
-        assert!(!made, "nothing is written beside it");
+        assert_eq!(spelled, std::slice::from_ref(&file), "nothing is written beside it");
         assert_eq!(kept, b"mine");
         assert_eq!(replaced.unwrap()["replaced"], true);
     }
