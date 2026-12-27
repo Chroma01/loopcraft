@@ -3,6 +3,7 @@
 //! the root viewport's access tree, and file dialogs are answered from a scripted file service.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
@@ -13,6 +14,7 @@ use craft::ui::runtime::egui::repaint::NEXT_FRAME;
 use craft::ui::runtime::windows::WindowHost;
 use egui::{Pos2, Rect, Vec2, ViewportId, vec2};
 use egui_kittest::Harness;
+use loopcraft_audio::hosted::{self, Loader, Note, Param, Transport};
 use loopcraft_engine::{Session, scope};
 use serde_json::{Value, json};
 
@@ -54,6 +56,50 @@ pub(crate) fn sandbox(name: &str) -> std::path::PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     loopcraft_engine::autosave::set_data_dir(dir.clone());
     dir
+}
+
+/// A plugin of more parameters than a menu has room for (from 100 on), the second of
+/// which automation cannot drive.
+struct Knobs;
+impl hosted::Plugin for Knobs {
+    fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {}
+    fn params(&self) -> Vec<Param> {
+        let param =
+            |id, name: &str, automatable| Param { id, name: name.into(), min: 0.0, max: 10.0, default: 2.5, normal_default: 0.25, steps: 0, automatable };
+        let more = (100..160).map(|id| param(id, "Knob", true));
+        [param(3, "Cutoff", true), param(8, "Meter", false), param(12, "Drive", true)].into_iter().chain(more).collect()
+    }
+}
+
+/// A plugin whose whole state is what [`KNOB`] is turned to, in an editor of its own.
+struct Kept;
+
+/// The id of the plugin that is a [`Kept`].
+pub(crate) const KEPT: &str = "kept";
+pub(crate) static KNOB: AtomicU8 = AtomicU8::new(0);
+
+impl hosted::Plugin for Kept {
+    fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {}
+    fn save(&mut self) -> Option<Vec<u8>> {
+        Some(vec![KNOB.load(Ordering::Relaxed)])
+    }
+    fn handle(&self) -> u64 {
+        1
+    }
+}
+
+struct Stand;
+
+impl Loader for Stand {
+    fn load(&self, plugin: &loopcraft_project::Hosted, _: &[u8], _: f32, _: usize) -> Result<Box<dyn hosted::Plugin>, String> {
+        if plugin.id == KEPT { Ok(Box::new(Kept)) } else { Ok(Box::new(Knobs)) }
+    }
+}
+
+/// Has this process load installed plugins, once and for all its tests: a test that calls it not
+/// must not depend on whether one is loaded.
+pub(crate) fn load_plugins() {
+    hosted::set_loader(Box::new(Stand));
 }
 
 /// The app in the harness with its control channel, its file service and the window size it was

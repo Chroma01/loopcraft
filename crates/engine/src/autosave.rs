@@ -3,12 +3,16 @@
 //! at start-up, the last session crashed or was closed without asking, and its work can be
 //! recovered. Each session writes a copy of its own, also of work it recovered, and removes another
 //! only once the work in it was recovered or discarded. So work that was offered and not answered
-//! stays, and two windows that recover the same work each keep what they make of it. Each changed
+//! stays, and two windows that recover the same work each keep what they make of it. Whoever writes or
+//! removes a copy holds the folder's lock and looks first at what is there ([`lock`]). Each changed
 //! copy of a project that has a file is also kept among its backups (see [`crate::workspace`]).
 
+use std::collections::hash_map::DefaultHasher;
+use std::fs::{File, TryLockError};
+use std::hash::Hasher;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use loopcraft_project::Project;
 use serde_json::{Value, json};
@@ -86,27 +90,55 @@ fn read(path: &Path) -> Option<Project> {
     serde_json::from_slice(&crate::read_file(path).ok()?).ok()
 }
 
-/// A recovery copy as a session wrote or read it: the file, and when it was written.
+/// The longest wait for another session to be done with the recovery copies.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// Takes the lock on the recovery copies in `dir`, held until it is dropped. Sessions are processes
+/// of their own, so a copy that was looked at and is then written or removed could be another's by
+/// then without it. `None` where the file system has no locks, or a session that hangs keeps it: a
+/// copy is written all the same.
+fn lock(dir: &Path) -> Option<File> {
+    let file = File::options().create(true).truncate(false).write(true).open(dir.join("autosave.lock")).ok()?;
+    let since = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(file),
+            Err(TryLockError::WouldBlock) if since.elapsed() < LOCK_WAIT => std::thread::sleep(Duration::from_millis(5)),
+            Err(_) => return None,
+        }
+    }
+}
+
+/// When the file at `path` was last written, if it is there and the file system can tell.
+fn written(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// A recovery copy as a session wrote or read it: the file, when it was written and what it held.
+/// The time alone does not tell two copies apart where a file system rounds it.
 #[derive(Clone, PartialEq)]
 pub(crate) struct RecoveryCopy {
     path: PathBuf,
     written: Option<SystemTime>,
+    content: u64,
 }
 
 impl RecoveryCopy {
-    /// The copy that is at `path` now.
-    fn at(path: PathBuf) -> Self {
-        let written = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        Self { path, written }
+    /// The copy at `path`, which holds `bytes`.
+    fn new(path: PathBuf, bytes: &[u8]) -> Self {
+        let mut content = DefaultHasher::new();
+        content.write(bytes);
+        Self { written: written(&path), content: content.finish(), path }
     }
 
     /// Whether the file is still this copy: another session may have removed it, or written its own
     /// under the name since.
     fn is_there(&self) -> bool {
-        std::fs::metadata(&self.path).is_ok_and(|m| m.modified().ok() == self.written)
+        written(&self.path) == self.written && crate::read_file(&self.path).is_ok_and(|bytes| Self::new(self.path.clone(), &bytes) == *self)
     }
 
     fn remove(&self) {
+        let _lock = self.path.parent().and_then(lock);
         if self.is_there() {
             // Already gone is fine; anything else leaves a stale copy the next start will offer.
             let _ = std::fs::remove_file(&self.path);
@@ -116,11 +148,16 @@ impl RecoveryCopy {
 
 /// The newest recovery copy that can be read.
 fn newest() -> Option<(RecoveryCopy, Project)> {
-    let files = std::fs::read_dir(data_dir()?).ok()?.flatten().filter(|file| file.file_name().to_str().is_some_and(is_copy));
-    // Dated before they are read: one written in between is then taken for another copy, and stays.
-    let mut copies: Vec<_> = files.map(|file| RecoveryCopy::at(file.path())).collect();
-    copies.sort_by(|a, b| (a.written, &a.path).cmp(&(b.written, &b.path)));
-    copies.into_iter().rev().find_map(|copy| read(&copy.path).map(|project| (copy, project)))
+    let dir = data_dir()?;
+    let _lock = lock(&dir);
+    let files = std::fs::read_dir(&dir).ok()?.flatten().filter(|file| file.file_name().to_str().is_some_and(is_copy));
+    let mut copies: Vec<_> = files.map(|file| (written(&file.path()), file.path())).collect();
+    copies.sort();
+    copies.into_iter().rev().find_map(|(_, path)| {
+        let bytes = crate::read_file(&path).ok()?;
+        let project = serde_json::from_slice(&bytes).ok()?;
+        Some((RecoveryCopy::new(path, &bytes), project))
+    })
 }
 
 /// The project left behind by a session that crashed or was closed without asking, if any: the newest.
@@ -133,7 +170,7 @@ fn claim(dir: &Path) -> std::io::Result<PathBuf> {
     let mut n = 1;
     loop {
         let path = dir.join(name(n));
-        match std::fs::File::create_new(&path) {
+        match File::create_new(&path) {
             Ok(_) => return Ok(path),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
             Err(e) => return Err(e),
@@ -186,30 +223,60 @@ impl Session {
         self.write_copy()
     }
 
-    /// Writes the recovery copy at exit, the last chance to: also when the unsaved work it has is up to
-    /// date, but an installed plugin's own editor changed something since.
-    pub fn autosave_on_exit(&mut self) -> Result<bool> {
+    /// The own editor of the installed plugin `uid` is shown: what it changes is unsaved work, though
+    /// no command changed it ([`Self::take_in_plugin_edits`]). What automation changed before is not.
+    pub fn plugin_editor_shown(&mut self, uid: u64) {
+        if self.shown_editors.insert(uid) {
+            crate::hosting::store_states(self);
+        }
+    }
+
+    /// Forgets the shown editors but those of plugins that the project before this one, `before`,
+    /// has too: the loaded copy of such a plugin plays on, and its editor stays open.
+    pub(crate) fn keep_shown_editors(&mut self, before: &Project) {
+        let plugin = |project: &Project, uid| project.hosted().find(|h| h.uid == uid).map(|h| (h.format, h.path.clone(), h.id.clone()));
+        let project = &self.project;
+        self.shown_editors.retain(|uid| plugin(project, *uid).is_some_and(|now| plugin(before, *uid) == Some(now)));
+    }
+
+    /// Takes into the project what installed plugins hold by now, for a host about to ask whether to
+    /// save or to close. A state changed in a plugin's own editor counts as a change of the project.
+    /// Another plugin's does not: automation moves its state too, when the song only plays.
+    pub fn take_in_plugin_edits(&mut self) {
+        if self.shown_editors.is_empty() {
+            return;
+        }
         let before = self.project.clone();
         crate::hosting::store_states(self);
-        if !Arc::ptr_eq(&before, &self.project) {
-            self.autosaved = None;
+        if Arc::ptr_eq(&before, &self.project) {
+            return;
         }
-        self.autosave()
+        // The recovery copy has the states of before.
+        self.autosaved = None;
+        let mut states = before.hosted().zip(self.project.hosted());
+        if states.any(|(was, is)| was.state != is.state && self.shown_editors.contains(&is.uid)) {
+            self.dirty = true;
+            self.revision += 1;
+        }
     }
 
     fn write_copy(&mut self) -> Result<bool> {
         let dir = data_dir().ok_or_else(|| Error::Io("no user data folder for the recovery copy".into()))?;
         let io = |e: std::io::Error| Error::Io(format!("{}: {e}", dir.display()));
         std::fs::create_dir_all(&dir).map_err(io)?;
+        let lock = lock(&dir);
         let path = match self.copy.take_if(|copy| copy.is_there()) {
             Some(copy) => copy.path,
             None => claim(&dir).map_err(io)?,
         };
-        self.copy = Some(RecoveryCopy::at(path.clone()));
+        // What the file holds until it is written: nothing, or the last copy, that a failed write leaves.
+        let held = crate::read_file(&path).unwrap_or_default();
+        self.copy = Some(RecoveryCopy::new(path.clone(), &held));
         let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
         let json = serde_json::to_vec(&*self.project).map_err(|e| Error::Io(e.to_string()))?;
         craft_atomic::atomic_write(&path, &json).map_err(io)?;
-        self.copy = Some(RecoveryCopy::at(path.clone()));
+        self.copy = Some(RecoveryCopy::new(path.clone(), &json));
+        drop(lock);
         self.autosaved = Some(self.revision);
         // A named project also keeps each changed copy among its backups, stamped with the time it
         // is written there. From the bytes in hand: another session may replace the shared file.
@@ -282,6 +349,70 @@ mod tests {
         std::fs::read_dir(data_dir().unwrap()).unwrap().flatten().filter(|file| file.file_name().to_str().is_some_and(is_copy)).count()
     }
 
+    /// The copy that is at `path` now.
+    fn copy_at(path: &Path) -> RecoveryCopy {
+        RecoveryCopy::new(path.to_owned(), &std::fs::read(path).unwrap())
+    }
+
+    /// A late answer is about a file that another window writes its own work to: before the answer,
+    /// at the same moment by the file system's clock, or while the answer is being carried out.
+    #[test]
+    fn a_late_answer_leaves_what_another_window_wrote_since() {
+        let dir = data_dir().unwrap();
+        let left = dir.join(name(1));
+        let write = |bpm: f32| std::fs::write(&left, serde_json::to_vec(&Project { tempo: bpm, ..Project::default() }).unwrap()).unwrap();
+        for command in ["file.recover", "file.discardRecovery"] {
+            for order in ["nothing written", "written before", "written before, at the same time", "written meanwhile"] {
+                std::fs::create_dir_all(&dir).unwrap();
+                write(91.0);
+                let mut late = Session::default();
+                assert_eq!(late.offer_recovery().unwrap().0.tempo, 91.0);
+                let shown = written(&left).unwrap();
+                match order {
+                    "nothing written" => {}
+                    "written meanwhile" => {
+                        // The other window has the lock, and the answer has to wait for it.
+                        let held = lock(&dir).unwrap();
+                        let (copy, answer) = (late.offered.clone().unwrap().0, std::sync::mpsc::channel());
+                        let waiting = std::thread::spawn(move || {
+                            answer.0.send(()).unwrap();
+                            copy.remove();
+                        });
+                        answer.1.recv().unwrap();
+                        std::thread::sleep(Duration::from_millis(100));
+                        assert!(left.exists() && !waiting.is_finished(), "it neither looks nor removes yet");
+                        write(92.0);
+                        drop(held);
+                        waiting.join().unwrap();
+                    }
+                    _ => {
+                        write(92.0);
+                        if order == "written before, at the same time" {
+                            File::options().write(true).open(&left).unwrap().set_modified(shown).unwrap();
+                        }
+                    }
+                }
+                late.execute(command, &json!({})).unwrap();
+                let kept = read(&left).map(|project| project.tempo);
+                assert_eq!(kept, (order != "nothing written").then_some(92.0), "{command}, {order}");
+                let recovered = late.copy.as_ref().and_then(|copy| read(&copy.path)).map(|project| project.tempo);
+                assert_eq!(recovered, (command == "file.recover").then_some(91.0), "{command}, {order}");
+                std::fs::remove_dir_all(&dir).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_session_that_hangs_with_the_lock_keeps_no_other_from_writing() {
+        let dir = data_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let _held = lock(&dir).unwrap();
+        let mut s = Session::default();
+        s.execute("transport.tempo", &json!({"bpm": 91})).unwrap();
+        assert!(s.autosave().unwrap());
+        assert!(s.copy.as_ref().is_some_and(RecoveryCopy::is_there));
+    }
+
     #[test]
     fn windows_that_recover_the_same_work_keep_a_copy_each() {
         let working = |s: &mut Session, bpm: f64| {
@@ -294,7 +425,7 @@ mod tests {
         let long_ago = SystemTime::now() - Duration::from_secs(60);
         let left = data_dir().unwrap().join(name(1));
         std::fs::File::options().write(true).open(&left).unwrap().set_modified(long_ago).unwrap();
-        open.copy = Some(RecoveryCopy::at(left.clone()));
+        open.copy = Some(copy_at(&left));
         let mut windows = [Session::default(), Session::default(), Session::default()];
         for window in &mut windows {
             assert_eq!(window.offer_recovery().unwrap().0.tempo, 91.0);
@@ -318,8 +449,8 @@ mod tests {
         assert_eq!(copies(), 3);
 
         // Its own copy may have the name of the one it was offered: that answer leaves it alone.
-        late.offered = Some((RecoveryCopy { path: left.clone(), written: Some(long_ago) }, Project::default()));
-        late.copy = Some(RecoveryCopy::at(left.clone()));
+        late.offered = Some((RecoveryCopy { written: Some(long_ago), ..copy_at(&left) }, Project::default()));
+        late.copy = Some(copy_at(&left));
         late.execute("file.discardRecovery", &json!({})).unwrap();
         assert!(late.copy.take().is_some_and(|copy| copy.is_there()));
 

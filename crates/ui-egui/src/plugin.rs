@@ -783,8 +783,9 @@ fn installed(app: &mut LoopcraftApp, ui: &mut Ui, place: Place, tag: &str, hoste
                 (None, _) => Err(format!("{} is not loaded", hosted.name)),
                 (_, None) => Err("this build of LoopCraft does not show plugin editors".to_string()),
             };
-            if let Err(why) = shown {
-                app.status = why;
+            match shown {
+                Ok(()) => app.session.plugin_editor_shown(hosted.uid),
+                Err(why) => app.status = why,
             }
         }
     });

@@ -464,6 +464,8 @@ pub struct Session {
     /// project in it.
     pub(crate) copy: Option<autosave::RecoveryCopy>,
     pub(crate) offered: Option<(autosave::RecoveryCopy, Project)>,
+    /// The installed plugins whose own editor was shown, by their uid: what it changes, no command does.
+    pub(crate) shown_editors: std::collections::BTreeSet<u64>,
     /// Notes cut or copied in the piano roll.
     pub(crate) clipboard: Vec<loopcraft_project::Note>,
     /// The steps of a channel rack row taken by `step.copyRow`.
@@ -549,6 +551,7 @@ impl Session {
             autosaved: None,
             copy: None,
             offered: None,
+            shown_editors: std::collections::BTreeSet::new(),
             clipboard: Vec::new(),
             steps: None,
             clips: arrange::Clipboard::default(),
@@ -889,8 +892,9 @@ impl Session {
         self.cancel_placing_jobs();
         self.metronome_insert = None;
         self.monitor_insert = None;
-        self.project = Arc::new(project);
+        let before = std::mem::replace(&mut self.project, Arc::new(project));
         prune(&mut self.project);
+        self.keep_shown_editors(&before);
         self.saved_mixer = self.project.mixer.iter().map(|t| t.instance).collect();
         self.pattern_ids = Arc::default();
         self.view.composer.render = None;

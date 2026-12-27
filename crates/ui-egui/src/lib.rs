@@ -1196,8 +1196,12 @@ impl LoopcraftApp {
         // The answer to the unsaved question, or a pick's word that the guard passed before it, is
         // for this call only.
         let confirmed = self.pending.take_confirmed();
-        // Read before a take ends below: what it recorded was not asked about.
-        let let_go = confirmed.then_some(self.session.revision);
+        // Read before a take ends below: what it recorded was not asked about. What a plugin's own
+        // editor changed while the question was up was.
+        let let_go = confirmed.then(|| {
+            self.session.take_in_plugin_edits();
+            self.session.revision
+        });
         // Anything that throws the open project away asks first when there is unsaved work.
         // (Every demo song and starter template has a command of its own under these two ids.)
         let discards = matches!(id, "file.new" | "file.open" | "file.openZip" | "file.revert" | "file.exit" | "file.recent" | "file.restoreBackup")
@@ -1212,6 +1216,9 @@ impl LoopcraftApp {
         if discards {
             // A take in progress belongs to the project that is about to go.
             self.end_take();
+            if !confirmed {
+                self.session.take_in_plugin_edits();
+            }
         }
         if discards && self.session.dirty && !confirmed {
             dialogs::ask_unsaved(self, id, params);
@@ -1311,7 +1318,11 @@ impl LoopcraftApp {
         }
         let result = self.exec(id, params);
         match id {
-            "file.exit" => self.pending.request_exit(let_go),
+            "file.exit" => {
+                // Seen to here: `logic` asks for the exits that come from outside.
+                self.session.view.tools.exit = false;
+                self.pending.request_exit(let_go);
+            }
             "edit.cut" => self.piano.selected.clear(),
             "tools.lastTweaked" => {
                 let label = result.as_ref().and_then(|tweak| tweak["label"].as_str());
@@ -1401,7 +1412,9 @@ impl LoopcraftApp {
                 }
                 self.session.with_renderer(|r| r.recording_end.take().or(r.stopped_at).unwrap_or(tick))
             };
-            self.finish_recorded_notes(end);
+            self.finish_held(end);
+            self.write_next_lap(None);
+            self.record(json!({"to": end}));
         }
         self.pass = (on, tick);
         match on {
@@ -1468,18 +1481,20 @@ impl LoopcraftApp {
         self.write_next_lap(Some(arrival));
     }
 
-    /// The recording pass ends at `end`: the notes still held end there, and those that wait for the
-    /// next lap stay in this one.
-    fn finish_recorded_notes(&mut self, end: f64) {
-        self.finish_held(end);
-        self.write_next_lap(None);
-        self.record(json!({"to": end}));
+    /// Whether notes were played that are in the project only once the take ends: those still held,
+    /// and those that wait for the next lap.
+    fn notes_to_finish(&self) -> bool {
+        self.session.live.recording_pass() && (!self.next_lap.is_empty() || self.held.iter().any(|HeldKey(_, _, start, ..)| start.is_some()))
     }
 
-    /// Ends the take of notes, if one is running, where the playhead is.
+    /// Ends the take of notes, if one is running, as Stop does: where the renderer is by now, past
+    /// the moves it made since the last frame.
     fn end_note_take(&mut self) {
         if self.session.live.recording_pass() {
-            self.finish_recorded_notes(self.transport.tick);
+            self.exec("transport.stop", json!({}));
+            self.recording_move = self.session.with_renderer(|r| r.take_recording_move());
+            self.recording = false;
+            self.record_pass();
         }
     }
 
@@ -3499,6 +3514,34 @@ mod tests {
     }
 
     #[test]
+    fn a_note_held_past_a_wrap_no_frame_has_seen_is_kept_on_exit_as_on_stop() {
+        let taken = |quit: bool| {
+            let (mut app, _) = app("held-wrap-quit");
+            app.recovery = true;
+            app.exec("transport.record", json!({}));
+            app.exec("transport.play", json!({}));
+            advance(&mut app, 12000);
+            app.play(60, true, None);
+            advance(&mut app, 12000);
+            // The pattern wraps after the last frame before the end.
+            let bar = app.session.project.bar_ticks() as usize;
+            app.session.with_renderer(|r| r.render(&mut vec![0.0; bar * 500]));
+            if quit {
+                eframe::App::on_exit(&mut app);
+                let project = loopcraft_engine::autosave::recovery().unwrap();
+                app.exec("file.discardRecovery", json!({}));
+                project.patterns[0].notes.clone()
+            } else {
+                app.exec("transport.stop", json!({}));
+                advance(&mut app, 0);
+                app.session.project.patterns[0].notes.clone()
+            }
+        };
+        let (quit, stopped) = (taken(true), taken(false));
+        assert!(!stopped.values().all(Vec::is_empty) && quit == stopped, "{quit:?}\n{stopped:?}");
+    }
+
+    #[test]
     fn punching_out_past_the_last_clip_finishes_the_note_before_playback_wraps() {
         let (mut app, _) = app("punch-out-held");
         let bar = app.session.project.bar_ticks();
@@ -4444,23 +4487,213 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[test]
-    fn a_take_begun_after_dont_save_is_kept_for_the_next_start() {
-        let dir = rig::sandbox("take-after-answer");
-        let mut rig = rig::Rig::hosted(Session::default(), 1.0 / 60.0, |mut app| {
-            app.attach_audio_recorder(Box::new(Input(true, Default::default(), None)));
-            app.with_recovery()
-        });
-        rig.run("transport.tempo", json!({"bpm": 133}));
+    /// The audio device plays on, and the app sees it.
+    fn play_on(rig: &mut rig::Rig) {
+        rig.h.state_mut().session.with_renderer(|r| r.render(&mut vec![0.0; 12000]));
+        rig.frames(1);
+    }
+
+    /// File ▸ Exit, up to the question it asks.
+    fn ask(rig: &mut rig::Rig) {
         rig.h.state_mut().invoke("file.exit");
         rig.frames(3);
-        rig.click("confirm.dontSave");
+    }
+
+    /// A project saved in `dir`, with an installed plugin whose own editor is shown.
+    fn with_plugin_editor(dir: &std::path::Path) -> rig::Rig {
+        use loopcraft_project::{Hosted, Plugin, Project};
+        const UID: u64 = 7;
+        std::fs::create_dir_all(dir).unwrap();
+        rig::load_plugins();
+        rig::KNOB.store(1, std::sync::atomic::Ordering::Relaxed);
+        let mut project = Project::default();
+        project.channels[0].plugin = Plugin::of_hosted(Hosted { id: rig::KEPT.into(), name: "Kept".into(), uid: UID, ..Hosted::default() }, true);
+        let mut rig = rig::Rig::hosted(Session::new(project), 1.0 / 60.0, |mut app| {
+            app.attach_audio_recorder(Box::new(Input(true, Default::default(), None)));
+            app.attach_plugin_host(Box::new(Idles(Default::default())));
+            app.with_recovery()
+        });
+        for _ in 0..500 {
+            if rig.h.state_mut().session.with_renderer(|r| r.hosts().get(UID).is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let id = rig.app().session.project.channels[0].id;
+        rig.h.state_mut().open_plugin(PluginTarget::Channel(id));
+        rig.frames(3);
+        rig.click("plugin.Channel(0).editor");
+        rig.run("file.save", json!({"path": dir.join("song.loopproj").to_string_lossy()}));
+        assert!(!rig.app().session.dirty, "{}", rig.app().status);
+        rig
+    }
+
+    /// Every kind of unsaved work, in every order with the question about it. Work that came after
+    /// Don't Save, or that no one was asked about, is there at the next start.
+    #[test]
+    fn every_kind_of_work_is_kept_unless_it_was_saved_or_let_go() {
+        use std::sync::atomic::Ordering;
+
+        use loopcraft_project::Project;
+        type Change = (&'static str, fn(&mut rig::Rig), fn(&Project) -> bool);
+        let changes: [Change; 4] = [
+            ("an edit", |rig| _ = rig.run("transport.tempo", json!({"bpm": 135})), |project| project.tempo == 135.0),
+            (
+                "an audio take",
+                |rig| {
+                    let app = rig.h.state_mut();
+                    (app.session.song_mode, app.session.record_audio) = (true, true);
+                    rig.run("transport.record", json!({"on": true}));
+                    rig.run("transport.play", json!({}));
+                    play_on(rig);
+                    assert!(rig.app().take.is_some(), "capturing: {}", rig.app().status);
+                },
+                |project| project.clips.iter().any(|clip| matches!(clip.source, loopcraft_project::ClipSource::Audio { .. })),
+            ),
+            (
+                "a note still held",
+                |rig| {
+                    rig.run("transport.record", json!({"on": true}));
+                    rig.run("transport.play", json!({}));
+                    play_on(rig);
+                    rig.h.state_mut().play(60, true, None);
+                    play_on(rig);
+                    let written = rig.app().session.project.patterns[0].notes.values().any(|notes| !notes.is_empty());
+                    assert!(!written && rig.app().notes_to_finish(), "it is written when it ends");
+                },
+                |project| project.patterns[0].notes.values().flatten().any(|note| note.key == 60),
+            ),
+            ("a plugin's own editor", |_| rig::KNOB.store(2, Ordering::Relaxed), |project| project.hosted().any(|plugin| plugin.state_bytes() == [2])),
+        ];
+        let dir = rig::sandbox("every-kind");
+        let other_work = |rig: &mut rig::Rig| _ = rig.run("transport.tempo", json!({"bpm": 133}));
+        for (kind, change, has) in changes {
+            // A key held all along is still played after the answer: what it wrote is kept.
+            let held = kind == "a note still held";
+            type Order<'a> = (&'a str, &'a dyn Fn(&mut rig::Rig), bool);
+            let orders: [Order; 7] = [
+                ("the only change, never asked", &|rig| change(rig), true),
+                (
+                    "with other work, never asked",
+                    &|rig| {
+                        other_work(rig);
+                        assert!(rig.h.state_mut().session.autosave().unwrap());
+                        change(rig);
+                    },
+                    true,
+                ),
+                (
+                    "asked, and cancelled",
+                    &|rig| {
+                        other_work(rig);
+                        change(rig);
+                        ask(rig);
+                        rig.key("Escape");
+                    },
+                    true,
+                ),
+                (
+                    "let go",
+                    &|rig| {
+                        other_work(rig);
+                        change(rig);
+                        ask(rig);
+                        rig.click("confirm.dontSave");
+                    },
+                    held,
+                ),
+                (
+                    "the only change, let go",
+                    &|rig| {
+                        change(rig);
+                        ask(rig);
+                        // (A key held down is no reason to ask: its note is kept without.)
+                        if !held {
+                            rig.click("confirm.dontSave");
+                        }
+                    },
+                    held,
+                ),
+                (
+                    "after the rest was let go",
+                    &|rig| {
+                        other_work(rig);
+                        ask(rig);
+                        rig.click("confirm.dontSave");
+                        change(rig);
+                    },
+                    true,
+                ),
+                (
+                    "saved when asked",
+                    &|rig| {
+                        other_work(rig);
+                        change(rig);
+                        ask(rig);
+                        rig.click("confirm.save");
+                    },
+                    held,
+                ),
+            ];
+            for (order, steps, kept) in orders {
+                let mut rig = with_plugin_editor(&dir);
+                steps(&mut rig);
+                eframe::App::on_exit(rig.h.state_mut());
+                let left = loopcraft_engine::autosave::recovery();
+                assert_eq!(left.is_some(), kept, "{kind}, {order}");
+                assert!(left.is_none_or(|project| has(&project)), "{kind}, {order}: it lacks the change");
+                rig.run("file.discardRecovery", json!({}));
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_goes_on_by_itself_after_the_answer_brings_no_work_back() {
+        use std::sync::atomic::Ordering;
+        let dir = rig::sandbox("goes-on");
+        for answer in ["confirm.save", "confirm.dontSave"] {
+            for (playing, blend) in [(false, true), (true, true), (true, false)] {
+                let mut rig = with_plugin_editor(&dir);
+                rig.run("options.blendNotes", json!({"on": blend}));
+                rig.run("note.add", json!({"start": 0, "key": 70, "len": STEP}));
+                if playing {
+                    // The end of the take replaces the note when Blend is off.
+                    rig.run("transport.record", json!({"on": true}));
+                    rig.run("transport.play", json!({}));
+                    play_on(&mut rig);
+                    play_on(&mut rig);
+                }
+                ask(&mut rig);
+                rig::KNOB.store(2, Ordering::Relaxed);
+                rig.click(answer);
+                rig.frames(2);
+                if playing {
+                    // Automation turns the knob on until the window is gone.
+                    rig::KNOB.store(3, Ordering::Relaxed);
+                }
+                eframe::App::on_exit(rig.h.state_mut());
+                assert!(loopcraft_engine::autosave::recovery().is_none(), "{answer}, playing: {playing}, blend: {blend}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_audio_take_begun_while_the_question_was_up_is_asked_about_after_the_save() {
+        let dir = rig::sandbox("take-in-question");
+        let mut rig = with_plugin_editor(&dir);
+        rig.run("transport.tempo", json!({"bpm": 133}));
+        ask(&mut rig);
         let app = rig.h.state_mut();
         (app.session.song_mode, app.session.record_audio) = (true, true);
-        frame(app, true);
-        assert!(app.take.is_some(), "capturing: {}", app.status);
-        eframe::App::on_exit(app);
-        assert_eq!(loopcraft_engine::autosave::recovery().map(|project| project.clips.len()), Some(1));
+        rig.run("transport.record", json!({"on": true}));
+        rig.run("transport.play", json!({}));
+        play_on(&mut rig);
+        assert!(rig.app().take.is_some());
+        rig.click("confirm.save");
+        rig.frames(3);
+        assert!(rig.app().take.is_none() && rig.app().session.dirty && rig.has("confirm.save"), "{:?}", rig.keys("confirm"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

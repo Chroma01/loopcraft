@@ -257,14 +257,19 @@ fn work_let_go(app: &LoopcraftApp) -> bool {
 /// The recovery copy at exit: kept for the next start, with the last changes to the project, while
 /// there is unsaved work the user did not let go, else removed.
 pub(crate) fn settle_recovery(app: &mut LoopcraftApp) {
-    let let_go = work_let_go(app);
-    if !let_go {
-        // Notes recorded and still held are in the project only once the take ends.
+    // First all that is not in the project yet, so that what came after the answer changes the
+    // revision. After an answer, what goes on by itself is no work to keep: the end of a take with
+    // nothing played that waits for it, and the automation of a plugin while the song plays.
+    let (asked, playing) = (work_let_go(app), app.transport.playing);
+    if !asked || app.notes_to_finish() {
         app.end_note_take();
     }
-    if let_go || !app.session.dirty {
+    if !(asked && playing) {
+        app.session.take_in_plugin_edits();
+    }
+    if work_let_go(app) || !app.session.dirty {
         app.session.clear_autosave();
-    } else if let Err(e) = app.session.autosave_on_exit() {
+    } else if let Err(e) = app.session.autosave() {
         // The window is gone, so the status line can't say it. An earlier timed copy stays.
         eprintln!("loopcraft: the unsaved work could not be kept in full: {e}");
     }
@@ -306,8 +311,10 @@ pub(crate) fn close_requested(app: &mut LoopcraftApp) -> CloseDecision {
         return CloseDecision::Close;
     }
     if !app.session.jobs.busy() {
-        // What a take has captured is in the project, and so unsaved work, only once it ends.
+        // What a take has captured is in the project, and so unsaved work, only once it ends. So is
+        // what a plugin's own editor changed, once it is asked for.
         app.end_take();
+        app.session.take_in_plugin_edits();
     }
     if app.session.dirty || app.session.jobs.busy() {
         app.invoke("file.exit");
@@ -419,7 +426,7 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
                 if app.session.dirty {
                     app.pending.after_save = Some((id, params));
                 } else {
-                    app.invoke_with(&id, params);
+                    go_on_saved(app, &id, params);
                 }
             }
             (Some(CloseAnswer::DontSave), Some((id, params))) => {
@@ -535,11 +542,19 @@ fn answer_pick(app: &mut LoopcraftApp, ui: &Ui) {
     let waiting = app.pick.is_some() || app.pending.ask.is_some();
     if !app.session.dirty {
         if let Some((id, params)) = app.pending.after_save.take() {
-            app.invoke_with(&id, params);
+            go_on_saved(app, &id, params);
         }
     } else if !waiting {
         app.pending.after_save = None;
     }
+}
+
+/// Runs what waited for the save, now that all is saved. A plugin's state that moves on right after
+/// is no reason to ask again; an audio take that began while the question or the pick was up is.
+fn go_on_saved(app: &mut LoopcraftApp, id: &str, params: Value) {
+    app.end_take();
+    app.pending.confirmed = !app.session.dirty;
+    app.invoke_with(id, params);
 }
 
 /// Runs what waited for `path`.
