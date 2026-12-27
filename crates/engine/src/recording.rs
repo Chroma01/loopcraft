@@ -211,11 +211,12 @@ impl TakeFile {
     fn fail(&mut self, e: &std::io::Error) {
         if let Some(out) = self.out.take() {
             let (mut file, _waiting) = out.into_parts();
-            let length = file.metadata().map_or(0, |m| m.len());
+            // (A length that cannot be told cuts nothing: reading the take back says what is wrong.)
+            let length = file.metadata().map(|m| m.len()).ok();
             let channels = u64::from(self.channels.max(1));
-            let kept = (length.saturating_sub(WAV_HEAD) / 4).min(self.samples);
+            let kept = length.map_or(self.samples, |length| (length.saturating_sub(WAV_HEAD) / 4).min(self.samples));
             self.samples = kept - kept % channels;
-            if length >= WAV_HEAD {
+            if length.is_some_and(|length| length >= WAV_HEAD) {
                 let bytes = u32::try_from(self.samples * 4).unwrap_or(u32::MAX - WAV_HEAD as u32);
                 // (Best done: a file that cannot be finished still reads back to `samples`.)
                 let _ = file
@@ -234,11 +235,13 @@ impl TakeFile {
         let Some(out) = self.out.as_mut() else { return };
         let room = usize::try_from(self.limit.saturating_sub(self.samples)).unwrap_or(usize::MAX);
         let wanted = interleaved.len().min(room);
-        let written = interleaved.iter().take(wanted).try_for_each(|s| out.write_all(&s.to_le_bytes()));
+        // (Counted as they go: a block can reach the disk in part before a write of it fails.)
+        let mut accepted = 0u64;
+        let written = interleaved.iter().take(wanted).try_for_each(|s| out.write_all(&s.to_le_bytes()).map(|()| accepted += 1));
+        self.samples += accepted;
         if let Err(e) = written {
             return self.fail(&e);
         }
-        self.samples += wanted as u64;
         if wanted < interleaved.len() {
             self.out = None;
             self.trouble.get_or_insert_with(|| {
@@ -273,10 +276,16 @@ impl TakeFile {
     pub fn read(&mut self) -> Result<AudioBuffer> {
         let at = self.path.clone();
         let io = |e: std::io::Error| Error::Io(format!("{}: {e}", at.display()));
-        if let Some(out) = self.out.take() {
-            let bytes = u32::try_from(self.samples.saturating_mul(4)).unwrap_or(u32::MAX - WAV_HEAD as u32);
-            let mut file = out.into_inner().map_err(|e| io(e.into_error()))?;
-            file.rewind().and_then(|()| file.write_all(&float_wav_head(self.channels, self.rate, bytes))).and_then(|()| file.flush()).map_err(io)?;
+        if let Some(mut out) = self.out.take() {
+            // The disk may fill only now, with what was still waiting: the take is what reached it.
+            if let Err(e) = out.flush() {
+                self.out = Some(out);
+                self.fail(&e);
+            } else {
+                let bytes = u32::try_from(self.samples.saturating_mul(4)).unwrap_or(u32::MAX - WAV_HEAD as u32);
+                let mut file = out.into_inner().map_err(|e| io(e.into_error()))?;
+                file.rewind().and_then(|()| file.write_all(&float_wav_head(self.channels, self.rate, bytes))).and_then(|()| file.flush()).map_err(io)?;
+            }
         }
         let channels = usize::from(self.channels.max(1));
         let frames = usize::try_from(self.frames()).map_err(|_| Error::Io("the take is too long to read".into()))?;
@@ -1070,10 +1079,11 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Records a take in a child process that may write no more than `blocks` of 512 bytes to a
-    /// file, which stands in for a disk that fills up; what the child said.
+    /// Records a take of `frames` frames, written `block` samples at a time (0: all at once), in a
+    /// child process that may write no more than `blocks` of 512 bytes to a file, which stands in
+    /// for a disk that fills up; what the child said.
     #[cfg(unix)]
-    fn take_cut_short(channels: u16, blocks: u32) -> String {
+    fn take_cut_short(channels: u16, frames: usize, block: usize, blocks: u32) -> String {
         let exe = std::env::current_exe().unwrap();
         let script = r#"trap '' XFSZ; ulimit -f "$1"; exec "$0" --exact recording::tests::take_on_a_full_disk --ignored --nocapture"#;
         let out = std::process::Command::new("sh")
@@ -1082,6 +1092,8 @@ mod tests {
             .arg(&exe)
             .arg(blocks.to_string())
             .env("LOOPCRAFT_TAKE_CHANNELS", channels.to_string())
+            .env("LOOPCRAFT_TAKE_FRAMES", frames.to_string())
+            .env("LOOPCRAFT_TAKE_BLOCK", block.to_string())
             .env("LOOPCRAFT_TAKE_ROOM", (u64::from(blocks) * 512).to_string())
             .output()
             .unwrap();
@@ -1096,15 +1108,26 @@ mod tests {
     #[test]
     fn a_take_cut_short_by_a_full_disk_keeps_what_was_recorded() {
         // (A mebibyte less the header is an odd number of samples: the stereo take ends mid-frame.)
-        take_cut_short(1, 2048);
-        take_cut_short(2, 2048);
+        take_cut_short(1, 48_000 * 20, 4800, 2048);
+        take_cut_short(2, 48_000 * 20, 4800, 2048);
+        // Twenty seconds handed over at once: the disk fills after some of that one block reached it.
+        take_cut_short(2, 48_000 * 20, 0, 2048);
+    }
+
+    /// A take short enough to wait whole in memory meets the full disk only when it stops: what
+    /// reached the disk is kept all the same, cut mid-frame, or nothing at all.
+    #[cfg(unix)]
+    #[test]
+    fn a_take_that_meets_a_full_disk_when_it_stops_keeps_what_was_recorded() {
+        take_cut_short(2, 24_000, 4800, 100);
+        take_cut_short(2, 24_000, 4800, 0);
     }
 
     /// The disk was full before the take's first frame reached it: an empty take, not an error.
     #[cfg(unix)]
     #[test]
     fn a_take_on_a_disk_already_full_reads_back_empty() {
-        take_cut_short(2, 0);
+        take_cut_short(2, 48_000 * 20, 4800, 0);
     }
 
     #[test]
@@ -1112,17 +1135,18 @@ mod tests {
     fn take_on_a_full_disk() {
         let var = |name: &str| std::env::var(name).unwrap().parse::<u64>().unwrap();
         let (channels, room) = (var("LOOPCRAFT_TAKE_CHANNELS") as usize, var("LOOPCRAFT_TAKE_ROOM"));
+        let (length, block) = (var("LOOPCRAFT_TAKE_FRAMES") as usize, var("LOOPCRAFT_TAKE_BLOCK") as usize);
         let dir = std::env::temp_dir().join(format!("loopcraft-recording-fulldisk-{}", std::process::id()));
         let path = dir.join("take.wav");
         let mut take = TakeFile::new(path.clone(), 600.0);
         take.begin(channels as u16, 48_000);
-        // Twenty seconds of a quiet tone, in blocks as an input delivers them.
-        let signal: Vec<f32> = (0..48_000 * 20 * channels).map(|i| (i as f32 * 0.05).sin() * 0.25).collect();
-        for block in signal.chunks(4800) {
+        // A quiet tone, in blocks as an input delivers them.
+        let signal: Vec<f32> = (0..length * channels).map(|i| (i as f32 * 0.05).sin() * 0.25).collect();
+        for block in signal.chunks(if block == 0 { signal.len() } else { block }) {
             take.write(block);
         }
-        let trouble = take.trouble().map(str::to_string);
         let read = take.read();
+        let trouble = take.trouble().map(str::to_string);
         let bytes = std::fs::read(&path).unwrap();
         let frames = take.frames() as usize;
         drop(take);
