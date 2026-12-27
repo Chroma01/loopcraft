@@ -1,9 +1,12 @@
 //! Arrangement commands: working on playlist clips as blocks of song, time markers, and tidying
 //! the channel list.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use loopcraft_project::{AudioProps, AutomationClip, Clip, ClipSource, MAX_TICK, Marker, MarkerKind, PPQ, Project, Tick, Track, TrackGroup, settle_groups};
+use loopcraft_project::{
+    AudioProps, AutomationClip, Clip, ClipSource, MAX_TICK, Marker, MarkerKind, PPQ, Project, Tick, Track, TrackGroup, Untrimmed, settle_groups,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -435,6 +438,8 @@ pub(crate) struct Sound {
     pub rate: f64,
     /// What keeps it from being cut ([`uncut`]), if anything does.
     pub bound: Option<Bound>,
+    /// The whole play of a clip that was trimmed, which its parts stay parts of.
+    pub untrimmed: Option<Untrimmed>,
 }
 
 /// Why no part of a reversed clip could play what the clip plays there: a part starts anew, and
@@ -451,7 +456,7 @@ pub(crate) enum Bound {
 impl Sound {
     /// A clip that plays all through, from the end of its length back to its offset.
     pub(crate) fn whole(clip: &Clip) -> Self {
-        Sound { heard: clip.len, top: f64::from(clip.offset) + f64::from(clip.len), rate: 1.0, bound: None }
+        Sound { heard: clip.len, top: f64::from(clip.offset) + f64::from(clip.len), rate: 1.0, bound: None, untrimmed: None }
     }
 }
 
@@ -488,11 +493,14 @@ fn uncut(s: &Session, clips: impl IntoIterator<Item = usize>, cuts: &[Tick]) -> 
 /// plays the rest of the sound and a silent one, so the clip keeps its length: a clip can start
 /// its sample backwards from a point or end in silence, not both. The sounding one keeps the
 /// clip's fade out, which reaches silence past its end (`AudioProps::fade_out_past`) where the
-/// clip's did, so no level changes where the sound ends.
+/// clip's did, so no level changes where the sound ends. (A clip that was trimmed can do both,
+/// so its parts stay parts of its whole play: `AudioProps::untrimmed`.)
+/// shortcut: of a trimmed clip whose sampler starts late (ENV DELAY), the part before a cut ends as
+/// much later, over the part after it; have it stop at the cut if that is heard.
 pub(crate) fn pieces(clip: &Clip, sound: Sound, from: Tick, to: Tick) -> Vec<Clip> {
     let heard = clip.start.saturating_add(sound.heard.min(clip.len));
     let (start, end) = (clip.start.max(from), clip.end().min(to));
-    if clip.audio.reversed && clip.start < start && start < heard && heard < end {
+    if clip.audio.reversed && sound.untrimmed.is_none() && clip.start < start && start < heard && heard < end {
         let past = clip.audio.fade_out_past.saturating_add(clip.end() - heard);
         let fades = |c: Clip| Clip { audio: AudioProps { fade_out: clip.audio.fade_out, fade_out_past: past, ..c.audio }, ..c };
         let sounding = piece(clip, sound, heard, start, heard).map(fades);
@@ -529,7 +537,9 @@ fn piece(clip: &Clip, sound: Sound, heard: Tick, start: Tick, end: Tick) -> Opti
     let sliced = matches!(clip.source, ClipSource::Automation { .. }) && (start != clip.start || end != clip.end());
     let trims = (start - clip.start, clip.end().saturating_sub(end));
     let fades = (clip.audio.fade_in.saturating_sub(trims.0), fade_out);
+    let untrimmed = if trims.0 == 0 { clip.audio.untrimmed } else { sound.untrimmed.map(|whole| whole.after(trims.0)) };
     let audio = AudioProps {
+        untrimmed,
         automation_trimmed: if sliced { Some(true) } else { clip.audio.automation_trimmed },
         fade_in: fades.0,
         fade_out,
@@ -538,18 +548,28 @@ fn piece(clip: &Clip, sound: Sound, heard: Tick, start: Tick, end: Tick) -> Opti
         marker_slice: clip.audio.marker_slice.map(|slice| slice.trimmed(&clip.audio, trims, fades, false)),
         ..clip.audio
     };
+    let offset = match untrimmed {
+        Some(_) => clip.offset,
+        None if clip.audio.reversed => offset_backwards(clip, sound, heard, (start, end)),
+        None => clip.offset.saturating_add(trims.0).min(MAX_TICK),
+    };
+    Some(Clip { start, len: end - start, offset, audio, ..clip.clone() })
+}
+
+/// The offset of the part of a reversed, never trimmed `clip` from `start` to `end` ([`piece`]).
+fn offset_backwards(clip: &Clip, sound: Sound, heard: Tick, (start, end): (Tick, Tick)) -> Tick {
     let skipped = start - clip.start;
-    let offset = if clip.audio.reversed && end <= heard {
+    let offset = if end <= heard {
         // It plays back from where the clip was in its sample at the part's end.
         (sound.top - f64::from(end - clip.start) * sound.rate).round().clamp(0.0, f64::from(MAX_TICK)) as Tick
-    } else if !clip.audio.reversed || skipped == 0 {
-        // (A reversed part from the clip's start into the silence plays as the clip did.)
-        clip.offset.saturating_add(skipped)
+    } else if skipped == 0 {
+        // (A part from the clip's start into the silence plays as the clip did.)
+        clip.offset
     } else {
         // In the silence: past the end of what the clip plays (as far past as it was), it stays silent.
         clip.offset.saturating_add(skipped).max(sound.top.ceil().clamp(0.0, f64::from(MAX_TICK)) as Tick)
     };
-    Some(Clip { start, len: end - start, offset: offset.min(MAX_TICK), audio, ..clip.clone() })
+    offset.min(MAX_TICK)
 }
 
 /// Replaces the song from `from` to `to` with `gap` ticks of silence: what lies in the range goes,
@@ -737,13 +757,38 @@ fn select_clips_in_time(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(select_clips(s, clips))
 }
 
+/// Add a clip to the disjoint spans already covered on its track. Only the nearest span to
+/// the left can cross its start. Each span we absorb leaves the map just once.
+fn cover(spans: &mut BTreeMap<Tick, Tick>, mut start: Tick, mut end: Tick) -> bool {
+    if let Some((&from, &to)) = spans.range(..=start).next_back()
+        && to > start
+    {
+        if to >= end {
+            // In a project supplied directly a clip can have zero length. It must be strictly inside.
+            return from < end;
+        }
+        start = from;
+    }
+    let mut overlaps = false;
+    while let Some((&from, &to)) = spans.range(start..end).next() {
+        spans.remove(&from);
+        end = end.max(to);
+        // An earlier zero-length clip at the new start gives way without overlapping.
+        overlaps |= to > start;
+    }
+    spans.insert(start, end);
+    overlaps
+}
+
 /// Later clips are drawn above earlier clips on their track. Hidden freeze originals occupy no layer.
 fn select_excess(s: &mut Session, exact: bool) -> Value {
-    let clips = &s.project.clips;
+    let mut stacks = BTreeSet::new();
+    let mut tracks = BTreeMap::new();
     let mut selected = Vec::new();
-    for (i, clip) in clips.iter().enumerate().filter(|(_, clip)| !clip.frozen_original()) {
-        let mut lower = clips[..i].iter().filter(|lower| lower.track == clip.track && !lower.frozen_original());
-        if lower.any(|lower| if exact { (lower.start, lower.len) == (clip.start, clip.len) } else { lower.start < clip.end() && clip.start < lower.end() }) {
+    for (i, clip) in s.project.clips.iter().enumerate().filter(|(_, clip)| !clip.frozen_original()) {
+        let above =
+            if exact { !stacks.insert((clip.track, clip.start, clip.len)) } else { cover(tracks.entry(clip.track).or_default(), clip.start, clip.end()) };
+        if above {
             selected.push(i);
         }
     }
@@ -756,13 +801,13 @@ fn select_clips(s: &mut Session, clips: Vec<usize>) -> Value {
 }
 
 fn copy_clips(s: &mut Session, p: &Value, cut: bool) -> Result<Value> {
-    let list = clip_list(s, p)?;
+    let list = if cut { clips_to_remove(s, p)? } else { clip_list(s, p)? };
     let chosen = || list.iter().filter_map(|i| s.project.clips.get(*i));
     let from = chosen().map(|c| c.start).min().unwrap_or(0);
     let len = chosen().map(Clip::end).max().unwrap_or(0).saturating_sub(from);
     let clipboard = Clipboard { clips: chosen().map(|c| Clip { start: c.start - from, ..c.clone() }).collect(), len, from: Some(s.project.clone()) };
     if cut {
-        remove_clips(s, p)?;
+        remove_at(s, &list);
     }
     s.clips = clipboard;
     Ok(json!({"copied": list.len()}))
@@ -1057,14 +1102,22 @@ fn quantize_clips(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"quantized": moved.len()}))
 }
 
+fn clips_to_remove(s: &Session, p: &Value) -> Result<Vec<usize>> {
+    clips_for_edit(s, p, flag(p, "alone")?.unwrap_or(false))
+}
+
 fn remove_clips(s: &mut Session, p: &Value) -> Result<Value> {
-    let list = clips_for_edit(s, p, flag(p, "alone")?.unwrap_or(false))?;
+    let list = clips_to_remove(s, p)?;
+    remove_at(s, &list);
+    Ok(json!({"removed": list.len()}))
+}
+
+fn remove_at(s: &mut Session, list: &[usize]) {
     let mut at = 0;
     s.edit().clips.retain(|_| {
         at += 1;
         list.binary_search(&(at - 1)).is_err()
     });
-    Ok(json!({"removed": list.len()}))
 }
 
 /// Copies a group of clips later by the length of the time selection, else to just after the span
@@ -1499,11 +1552,14 @@ fn fill_steps(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"steps": (offset..steps).step_by(every as usize).count()}))
 }
 
-/// Sends the channel to the first mixer track nothing else feeds and names the track after it.
+/// Sends the channel to the first mixer track nothing else feeds (no channel, send, Playlist track,
+/// metronome or live input) and names the track after it.
 fn route_to_free(s: &mut Session, p: &Value) -> Result<Value> {
     let i = index(p, "channel", s.channel)?;
+    let mut used = crate::routing::fed_from_outside(s);
     let project = s.edit();
-    let used: Vec<usize> = project.channels.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, c)| c.insert).collect();
+    used.extend(project.channels.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, c)| c.insert));
+    used.extend(project.mixer.iter().flat_map(|track| &track.sends).map(|send| send.to));
     let free = (1..project.mixer.len()).find(|m| !used.contains(m)).ok_or_else(|| Error::BadParam("every mixer track is in use".into()))?;
     let channel = project.channels.get_mut(i).ok_or_else(|| missing("channel", i))?;
     channel.insert = free;
@@ -1620,6 +1676,31 @@ mod tests {
             assert_eq!(run(&mut s, id, json!({}))["clips"], json!(expected));
             assert_eq!(s.view.composer.select.take(), Some(expected));
         }
+    }
+
+    #[test]
+    fn a_clip_bridging_earlier_clips_covers_the_gaps_for_later_layers() {
+        let mut s = Session::default();
+        // The rightmost clip was drawn first. The fourth reaches across both gaps.
+        for (start, len) in [(600, 120), (0, 120), (240, 120), (48, 600), (360, 24), (720, 24), (48, 24), (48, 600)] {
+            run(&mut s, "playlist.addClip", json!({"track": 0, "start": start, "len": len}));
+        }
+        assert_eq!(run(&mut s, "playlist.selectOverlapping", json!({}))["clips"], json!([3, 4, 6, 7]));
+        assert_eq!(run(&mut s, "playlist.selectStacked", json!({}))["clips"], json!([7]));
+    }
+
+    #[test]
+    fn an_empty_clip_overlaps_only_strictly_inside_another_in_either_order() {
+        let mut s = Session::default();
+        // Loading a file clamps lengths. An in-memory project can have empty clips.
+        for (start, len) in [(48, 0), (48, 24), (48, 0), (60, 0), (72, 0), (72, 24), (120, 0), (108, 24)] {
+            run(&mut s, "playlist.addClip", json!({"start": start}));
+            if let Some(clip) = s.edit().clips.last_mut() {
+                clip.len = len;
+            }
+        }
+        assert_eq!(run(&mut s, "playlist.selectOverlapping", json!({}))["clips"], json!([3, 7]));
+        assert_eq!(run(&mut s, "playlist.selectStacked", json!({}))["clips"], json!([2]));
     }
 
     #[test]
@@ -3533,6 +3614,23 @@ mod tests {
         let extra = run(&mut s, "channel.add", json!({"kind": "pluck", "name": "Harp"}))["channel"].as_u64().unwrap();
         assert_eq!(run(&mut s, "channel.routeToFree", json!({"channel": extra}))["insert"], 5);
         assert_eq!((s.project.mixer[5].name.as_str(), s.insert), ("Harp", 5));
+    }
+
+    #[test]
+    fn a_free_mixer_track_is_one_nothing_plays_into() {
+        let mut s = Session::default();
+        // Four channels on tracks 1 to 4, which send to a reverb on 5 and a delay on 6.
+        run(&mut s, "file.newFromTemplate", json!({"template": "synth-sketch"}));
+        run(&mut s, "playlist.track", json!({"track": 0, "insert": 7}));
+        run(&mut s, "arrangement.add", json!({}));
+        run(&mut s, "playlist.track", json!({"track": 0, "insert": 8}));
+        run(&mut s, "mixer.sidechain", json!({"insert": 4, "to": 9}));
+        run(&mut s, "options.set", json!({"metronome_track": 10, "monitor_track": 11}));
+        run(&mut s, "options.monitorInput", json!({"on": true}));
+        let buses = s.project.mixer[5..12].to_vec();
+        let extra = run(&mut s, "channel.add", json!({"kind": "pluck", "name": "Harp"}))["channel"].as_u64().unwrap();
+        assert_eq!(run(&mut s, "channel.routeToFree", json!({"channel": extra}))["insert"], 12);
+        assert_eq!((s.project.mixer[12].name.as_str(), &s.project.mixer[5..12]), ("Harp", &buses[..]), "the tracks in use keep their names");
     }
 
     #[test]

@@ -26,6 +26,7 @@ mod chansettings;
 mod chanstate;
 mod clipcursor;
 pub mod clips;
+mod cliptrim;
 mod commands;
 pub mod composer;
 pub mod controllers;
@@ -367,6 +368,7 @@ fn shown_in_panels(a: &Project, b: &Project) -> (bool, bool) {
         play_cut_notes,
         // The file's own, and the playlist's.
         version: _,
+        read_in_part: _,
         title: _,
         info: _,
         tracks: _,
@@ -958,6 +960,13 @@ impl Session {
 
     fn run(&mut self, id: &str, params: &Value) -> Result<Value> {
         let cmd = COMMANDS.iter().find(|c| c.id == id).ok_or_else(|| Error::UnknownCommand(id.to_string()))?;
+        // A save keeps the plugins' own state in the open project too, before the snapshot the
+        // command is compared with: what is saved is no edit, but later undo steps, copies and
+        // saves start from it.
+        let unstored = self.project.clone();
+        if commands::saves(self, id, params) {
+            hosting::store_states(self);
+        }
         let (before, selected, armed) = (self.project.clone(), (self.pattern, self.channel, self.insert), self.view.arrange.armed);
         patterns::identify_appended(self);
         let pattern_ids = self.pattern_ids.clone();
@@ -974,10 +983,26 @@ impl Session {
         let result = (cmd.run)(self, params);
         if result.is_err() {
             // The selection and the armed track go back with the project: they may name what the
-            // command made or moved before it failed.
-            (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (before, selected, armed);
+            // command made or moved before it failed. A save that failed stored nothing either.
+            (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (unstored, selected, armed);
             self.pattern_ids = pattern_ids;
             return result;
+        }
+        // A script running starts its one step from what was saved too, the states it loaded aside.
+        // It is carried into each script's start as it happens: nothing is kept per save.
+        if !Arc::ptr_eq(&unstored, &before) {
+            for base in &mut self.scripts.bases {
+                hosting::carry_stored(&unstored, &before, Arc::make_mut(base));
+            }
+        }
+        // A gesture under way goes on from the project as it began, but with what was just saved.
+        if !Arc::ptr_eq(&unstored, &before)
+            && self.last_drag.is_some()
+            && let Some((began, ..)) = self.undo.last_mut()
+        {
+            let was = began.clone();
+            hosting::copy_states(&before, Arc::make_mut(began));
+            self.live.take_begins_at(&was, began);
         }
         // A parameter moved while automation is recorded writes its curve too: the whole pass is one step.
         let (pass, failed) = autoedit::follow(self, id, params, &before);

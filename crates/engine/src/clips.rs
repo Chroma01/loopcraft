@@ -9,7 +9,7 @@ use std::sync::Arc;
 use loopcraft_audio::{Stretched, ticks_to_secs};
 use loopcraft_dsp::{AudioBuffer, MAX_RATIO};
 use loopcraft_project::{
-    AudioProps, AutoPoint, AutomationClip, CLIP_STRETCH, Clip, ClipSource, FadeCurve, MAX_POINTS, MAX_TICK, PluginKind, STEP, Target, Tick, sampler,
+    AudioProps, AutoPoint, AutomationClip, CLIP_STRETCH, Channel, Clip, ClipSource, FadeCurve, MAX_POINTS, MAX_TICK, PluginKind, STEP, Target, Tick, sampler,
 };
 use serde_json::{Value, json};
 
@@ -123,7 +123,7 @@ impl Session {
         let (lo, end) = (f64::from(lo) * frames, f64::from(if looped { b } else { hi }) * frames);
         let reading = Stretched::reading(&self.project, clip, ch, buf);
         let (secs, per_tick) = (|tick| self.song_secs(tick), |tick| self.tick_secs(tick));
-        let delay = if clip.audio.marker_slice.is_some_and(|part| part.before > 0) { 0.0 } else { f64::from(p.get(sampler::ENV_DELAY)) };
+        let delay = start_delay(clip, p);
         let began = secs(clip.start) + delay;
         let sought = lo + f64::from(clip.offset) * reading.seek_per_tick(per_tick(clip.start));
         let loop_start = f64::from(a) * frames;
@@ -209,6 +209,9 @@ impl Session {
         if !clip.audio.reversed {
             return Sound::whole(clip);
         }
+        if clip.audio.untrimmed.is_some() {
+            return Sound { heard: self.trimmed_heard(clip), untrimmed: Some(self.whole_from_start(clip)), ..Sound::whole(clip) };
+        }
         let Some(audio) = self.clip_audio(clip) else { return Sound::whole(clip) };
         let (rate, time) = self.sampler_pace(clip);
         let (offset, len) = (f64::from(clip.offset), f64::from(clip.len));
@@ -222,7 +225,7 @@ impl Session {
         } else {
             (top > offset && self.pitch_moves(clip)).then_some(Bound::Pitch)
         };
-        Sound { heard: ((top - offset) / rate).round().clamp(0.0, len) as Tick, top, rate, bound }
+        Sound { heard: ((top - offset) / rate).round().clamp(0.0, len) as Tick, top, rate, bound, untrimmed: None }
     }
 
     /// How far into its region (as a part of it) the sampler of an audio clip's channel starts it.
@@ -262,6 +265,11 @@ impl Session {
     pub fn sampler_pace(&self, clip: &Clip) -> (f64, f64) {
         sampler_pace(&self.project, clip)
     }
+}
+
+/// The seconds the sampler `p` waits before it plays `clip`: a marker part plays on without a wait.
+pub(crate) fn start_delay(clip: &Clip, p: &loopcraft_project::Plugin) -> f64 {
+    if clip.audio.marker_slice.is_some_and(|part| part.before > 0) { 0.0 } else { f64::from(p.get(sampler::ENV_DELAY)) }
 }
 
 /// How far into its region (as a part of it) RANDOM START moves an audio clip of sampler `p`: the
@@ -322,18 +330,22 @@ fn copy_time(project: &loopcraft_project::Project, clip: &Clip, p: &loopcraft_pr
 pub fn sampler_pace(project: &loopcraft_project::Project, clip: &Clip) -> (f64, f64) {
     match clip.source {
         ClipSource::Audio { channel } => project.channels.iter().find(|c| c.id == channel).map_or((1.0, 1.0), |c| {
-            let p = &c.plugin;
-            let root = p.get(sampler::ROOT);
-            // The sampler plays a clip at its root key, as a whole key, and puts its pitch in a stretched copy.
-            let stretching = p.get(sampler::STRETCH) >= 0.5;
-            let shift = if stretching { 0.0 } else { p.get(sampler::PITCH) };
-            let semis = f64::from(f32::from(root as u8) - root + c.pitch + p.get(sampler::TUNE) / 100.0 + shift);
-            // How far off its pitch DETUNE puts it is the same each time it plays.
-            let drawn = if p.kind == PluginKind::Sampler { loopcraft_audio::clip_scatter(p).0 } else { 1.0 };
-            (if semis.is_finite() { (semis / 12.0).exp2() * drawn } else { 1.0 }, copy_time(project, clip, p))
+            (channel_rate(c), copy_time(project, clip, &c.plugin))
         }),
         _ => (1.0, 1.0),
     }
+}
+
+/// How many times as fast as its sample (or its stretched copy) the sampler of channel `c` plays an audio clip.
+pub(crate) fn channel_rate(c: &Channel) -> f64 {
+    let p = &c.plugin;
+    let root = p.get(sampler::ROOT);
+    // The sampler plays a clip at its root key, as a whole key, and puts its pitch in a stretched copy.
+    let shift = if p.get(sampler::STRETCH) >= 0.5 { 0.0 } else { p.get(sampler::PITCH) };
+    let semis = f64::from(f32::from(root as u8) - root + c.pitch + p.get(sampler::TUNE) / 100.0 + shift);
+    // How far off its pitch DETUNE puts it is the same each time it plays.
+    let drawn = if p.kind == PluginKind::Sampler { loopcraft_audio::clip_scatter(p).0 } else { 1.0 };
+    if semis.is_finite() { (semis / 12.0).exp2() * drawn } else { 1.0 }
 }
 
 /// The audio clip the command names, with what it plays: forwards, as the cutting commands need it.
@@ -710,7 +722,7 @@ fn merge_automation(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use loopcraft_project::{Channel, Plugin, PluginKind};
+    use loopcraft_project::Plugin;
 
     use super::*;
 
