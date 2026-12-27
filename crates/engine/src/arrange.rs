@@ -1483,11 +1483,14 @@ fn fill_steps(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"steps": (offset..steps).step_by(every as usize).count()}))
 }
 
-/// Sends the channel to the first mixer track nothing else feeds and names the track after it.
+/// Sends the channel to the first mixer track nothing else feeds (no channel, send, Playlist track,
+/// metronome or live input) and names the track after it.
 fn route_to_free(s: &mut Session, p: &Value) -> Result<Value> {
     let i = index(p, "channel", s.channel)?;
+    let mut used = crate::routing::fed_from_outside(s);
     let project = s.edit();
-    let used: Vec<usize> = project.channels.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, c)| c.insert).collect();
+    used.extend(project.channels.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, c)| c.insert));
+    used.extend(project.mixer.iter().flat_map(|track| &track.sends).map(|send| send.to));
     let free = (1..project.mixer.len()).find(|m| !used.contains(m)).ok_or_else(|| Error::BadParam("every mixer track is in use".into()))?;
     let channel = project.channels.get_mut(i).ok_or_else(|| missing("channel", i))?;
     channel.insert = free;
