@@ -153,6 +153,10 @@ pub struct TakeFile {
     trouble: Option<String>,
     /// Why the file's length could not be told after a write failed: reading it back says so.
     unmeasured: Option<String>,
+    /// A write failed: the take is what reached the disk ([`TakeFile::cut_short`]).
+    cut: bool,
+    /// The file was made by this take (never one that was there before), so it may cut or remove it.
+    owned: bool,
     kept: bool,
     /// Frames [`TakeFile::read`] leaves out, in order, and the frames of silence put in their place.
     left_out: Vec<(std::ops::Range<u64>, u64)>,
@@ -182,7 +186,21 @@ impl TakeFile {
     /// A take to be written to `path` once its input runs; the longest it is kept is `longest`
     /// seconds at the output's rate.
     pub fn new(path: PathBuf, longest: f64) -> TakeFile {
-        TakeFile { path, out: None, channels: 0, rate: 0, samples: 0, limit: 0, longest, trouble: None, unmeasured: None, kept: false, left_out: Vec::new() }
+        TakeFile {
+            path,
+            out: None,
+            channels: 0,
+            rate: 0,
+            samples: 0,
+            limit: 0,
+            longest,
+            trouble: None,
+            unmeasured: None,
+            cut: false,
+            owned: false,
+            kept: false,
+            left_out: Vec::new(),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -196,7 +214,7 @@ impl TakeFile {
         let frames = (self.longest * f64::from(rate)) as u64;
         let samples = frames.saturating_mul(u64::from(self.channels)).min((u64::from(u32::MAX) - WAV_HEAD) / 4);
         self.limit = samples - samples % u64::from(self.channels);
-        let made = self.path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::File::create(&self.path)).and_then(|file| {
+        let made = self.path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| self.create()).and_then(|file| {
             let mut out = std::io::BufWriter::with_capacity(1 << 18, file);
             // (Sizes not known yet: the most there are, as a recorder that stops short leaves them.)
             out.write_all(&float_wav_head(self.channels, rate, u32::MAX - WAV_HEAD as u32))?;
@@ -206,6 +224,30 @@ impl TakeFile {
             Ok(out) => self.out = Some(out),
             Err(e) => self.fail(&e),
         }
+    }
+
+    /// Makes the take's file, never over one that is there: another session may have picked the
+    /// same free name and made it first, so the next free one (`Unfinished take 2.wav`) is taken.
+    fn create(&mut self) -> std::io::Result<std::fs::File> {
+        let stem = self.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let ext = self.path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        let (base, first) = match stem.rsplit_once(' ').and_then(|(base, n)| Some((base.to_string(), n.parse::<u32>().ok()?))) {
+            Some((base, n)) => (base, n),
+            None => (stem, 1),
+        };
+        let mut last = std::io::Error::from(std::io::ErrorKind::AlreadyExists);
+        for n in first..first.saturating_add(MAX_TAKES) {
+            let path = if n == first { self.path.clone() } else { self.path.with_file_name(format!("{base} {n}{ext}")) };
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => {
+                    (self.path, self.owned) = (path, true);
+                    return Ok(file);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = e,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last)
     }
 
     /// A write failed (a full disk): what reached the disk is the take, in whole frames, and the
@@ -228,7 +270,10 @@ impl TakeFile {
                     .and_then(|()| file.flush());
             }
         }
-        self.trouble.get_or_insert_with(|| format!("{}: {e}. What was recorded before that is kept", self.path.display()));
+        // (The full disk is told even over the longest reached: it cut the take shorter still.)
+        if !std::mem::replace(&mut self.cut, true) {
+            self.trouble = Some(format!("{}: {e}. What was recorded before that is kept", self.path.display()));
+        }
     }
 
     /// What the input captured next, its channels interleaved. Past the longest a take is, or
@@ -267,6 +312,12 @@ impl TakeFile {
     /// Why the take is shorter than it was played, if it is.
     pub fn trouble(&self) -> Option<&str> {
         self.trouble.as_deref()
+    }
+
+    /// A write failed (a full disk): the take is only what reached the disk, and its file is worth
+    /// keeping even when the playlist cannot take it.
+    pub fn cut_short(&self) -> bool {
+        self.cut
     }
 
     /// The frames written.
@@ -328,6 +379,28 @@ impl TakeFile {
         Ok(audio)
     }
 
+    /// The take, read back, has no room on the disk for a file of its own: `bytes` (a WAV no longer
+    /// than the take's file) are written over that file, which is renamed `to` where it can be
+    /// and kept, the project's like any other recording. Its path.
+    fn hand_over(&mut self, bytes: &[u8], to: &Path) -> std::io::Result<PathBuf> {
+        let refuse = |why: &str| std::io::Error::other(why.to_string());
+        if !self.owned || self.kept || self.out.is_some() {
+            return Err(refuse("the take's own file is not free to keep it in"));
+        }
+        let mut file = std::fs::OpenOptions::new().write(true).open(&self.path)?;
+        if file.metadata()?.len() < bytes.len() as u64 {
+            return Err(refuse("the take is longer than the file it was captured into"));
+        }
+        // (What the file held has been read: from here on it is the project's, whatever happens.)
+        self.kept = true;
+        file.write_all(bytes).and_then(|()| file.set_len(bytes.len() as u64)).and_then(|()| file.flush())?;
+        drop(file);
+        if std::fs::rename(&self.path, to).is_ok() {
+            self.path = to.to_path_buf();
+        }
+        Ok(self.path.clone())
+    }
+
     /// Leaves the file on disk; its path.
     pub fn keep(mut self) -> String {
         self.kept = true;
@@ -339,7 +412,8 @@ impl Drop for TakeFile {
     /// A take that was let go (cancelled, or kept as a file of its own) leaves nothing behind.
     fn drop(&mut self) {
         self.out = None;
-        if !self.kept && self.rate != 0 {
+        // (A file this take did not make is another's: it is left alone.)
+        if !self.kept && self.owned {
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -519,7 +593,18 @@ impl Session {
     /// preference, `Take <n>.wav`, or named after the armed track), then adds its channel and its
     /// playlist clip: on the armed track, else the one `free_track` picks. All of it is one undo
     /// step. Undo leaves the files on disk.
-    pub fn commit_take(&mut self, mut audio: AudioBuffer, start_tick: u32, take: &Take) -> Result<Value> {
+    pub fn commit_take(&mut self, audio: AudioBuffer, start_tick: u32, take: &Take) -> Result<Value> {
+        self.commit_take_from(audio, start_tick, take, None)
+    }
+
+    /// [`Session::commit_take`] of the take read back from `capture`: when there is no room on the
+    /// disk for the take's own file (it is full), the take is written over `capture`'s file
+    /// instead, which the project keeps.
+    pub fn commit_captured_take(&mut self, audio: AudioBuffer, start_tick: u32, take: &Take, capture: &mut TakeFile) -> Result<Value> {
+        self.commit_take_from(audio, start_tick, take, Some(capture))
+    }
+
+    fn commit_take_from(&mut self, mut audio: AudioBuffer, start_tick: u32, take: &Take, mut capture: Option<&mut TakeFile>) -> Result<Value> {
         if audio.frames() == 0 || audio.sample_rate == 0 {
             return Err(Error::BadParam("the take is empty: nothing was recorded".into()));
         }
@@ -563,8 +648,19 @@ impl Session {
             let piece = AudioBuffer { sample_rate: audio.sample_rate, channels: piece };
             let rate = kept_rate(piece.frames(), piece.sample_rate, take.rate);
             let kept = if rate == piece.sample_rate { piece } else { loopcraft_dsp::resample(&piece, rate) };
-            let path =
-                self.keep_bytes(&encode_wav(&kept, format), |n| name.as_ref().map_or_else(|| format!("Take {n}.wav"), |name| format!("{name} take {n}.wav")))?;
+            let named = |n: u32| name.as_ref().map_or_else(|| format!("Take {n}.wav"), |name| format!("{name} take {n}.wav"));
+            let bytes = encode_wav(&kept, format);
+            let path = match self.keep_bytes(&bytes, named) {
+                Ok(path) => path,
+                // No room for a file of its own (a full disk): the take is kept in the one it was captured into.
+                Err(Error::Io(e)) => match capture.take() {
+                    Some(capture) => self
+                        .keep_in(capture, &bytes, named)
+                        .map_err(|why| Error::Io(format!("{e}. Nor could the take be kept in the file it was captured into: {why}")))?,
+                    None => return Err(Error::Io(e)),
+                },
+                Err(e) => return Err(e),
+            };
             // Saves decoding it again, and replaces audio the bank may still hold under a reused name.
             self.add_sample(&path, kept);
             if step.is_empty() {
@@ -607,6 +703,14 @@ impl Session {
             return Err(io(&file, e));
         }
         Ok(path)
+    }
+
+    /// Writes `bytes` over the file `capture` was captured into and keeps it, renamed as
+    /// [`Session::keep_bytes`] would name it where it can be; its path.
+    fn keep_in(&self, capture: &mut TakeFile, bytes: &[u8], name: impl Fn(u32) -> String) -> std::result::Result<String, String> {
+        let to = self.recordings_dir().and_then(|dir| Self::free_file(&dir, name)).unwrap_or_else(|_| capture.path().to_path_buf());
+        let kept = capture.hand_over(bytes, &to).map_err(|e| e.to_string())?;
+        kept.to_str().map(str::to_string).ok_or_else(|| format!("{}: the path is not valid Unicode", kept.display()))
     }
 
     /// The first of `name(1)`, `name(2)`… in `dir` that is not there yet.
@@ -1084,6 +1188,69 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Two sessions recording into one folder may pick the same free name before either take
+    /// begins: each still gets a file of its own, and a disk that fills under one does not cut
+    /// the other's take, nor does letting it go take the other's file with it.
+    #[test]
+    fn two_takes_given_one_name_each_keep_a_file_of_their_own() {
+        let (s, dir) = session("twotakes");
+        let (mut one, mut other) = (s.take_file().unwrap(), s.take_file().unwrap());
+        assert_eq!(one.path(), other.path(), "both picked the free name before either began");
+        other.begin(1, 48000);
+        one.begin(1, 48000);
+        assert_ne!(one.path(), other.path());
+        let played: Vec<f32> = (0..4800).map(|i| (i as f32 * 0.01).sin() * 0.5).collect();
+        other.write(&played);
+        other.out.as_mut().unwrap().flush().unwrap();
+        one.write(&[0.25; 480]);
+        one.out.as_mut().unwrap().flush().unwrap();
+        one.fail(&std::io::Error::other("the disk is full"));
+        assert_eq!(one.read().unwrap().frames(), 480);
+        drop(one);
+        assert_eq!(other.read().unwrap().channels[0], played, "the other take is whole");
+        let path = other.path().to_path_buf();
+        drop(other);
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A take whose own file finds no room on the disk (here, a folder that takes no new file) is
+    /// kept in the file it was captured into: the playlist gets its clip, which plays the take,
+    /// and the file stays once the capture is let go.
+    #[cfg(unix)]
+    #[test]
+    fn a_take_with_no_room_for_a_file_of_its_own_is_kept_in_the_one_it_was_captured_into() {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut s, dir) = session("noroom");
+        let mut capture = s.take_file().unwrap();
+        capture.begin(2, 48000);
+        let played = sine(4800);
+        let interleaved: Vec<f32> = (0..4800).flat_map(|i| played.channels.iter().map(move |c| c[i])).collect();
+        capture.write(&interleaved);
+        let audio = capture.read().unwrap();
+        let recordings = capture.path().parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&recordings, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // (Root writes anywhere: then there is nothing to show.)
+        let room = std::fs::write(recordings.join("probe"), b"").is_ok();
+        let committed = s.commit_captured_take(audio, 0, &Take::default(), &mut capture);
+        let at = capture.path().to_str().unwrap().to_string();
+        drop(capture);
+        std::fs::set_permissions(&recordings, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if room {
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        let out = committed.unwrap_or_else(|e| panic!("the take is not placed: {e}"));
+        assert_eq!((out["path"].as_str(), s.project.channels.last().unwrap().plugin.sample.as_str()), (Some(at.as_str()), at.as_str()));
+        assert!(s.project.clips.len() == 1 && matches!(s.project.clips[0].source, ClipSource::Audio { .. }), "the take has its clip");
+        let kept = loopcraft_audiofile::decode(std::fs::read(&at).unwrap(), Some("wav")).unwrap();
+        assert_eq!(kept.frames(), played.frames());
+        for (kept, played) in kept.channels.iter().zip(&played.channels) {
+            assert!(kept.iter().zip(played).all(|(k, p)| (k - p).abs() < 1e-4), "the file plays the take");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Records a take of `frames` frames, written `block` samples at a time (0: all at once), in a
     /// child process that may write no more than `blocks` of 512 bytes to a file, which stands in
     /// for a disk that fills up; what the child said.
@@ -1168,11 +1335,16 @@ mod tests {
         }
         let read = take.read();
         let trouble = take.trouble().map(str::to_string);
+        let cut = take.cut_short();
         let bytes = std::fs::read(&path).unwrap();
         let frames = take.frames() as usize;
         drop(take);
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(trouble.is_some_and(|t| t.contains("What was recorded before that is kept") || t.contains("longest")), "the full disk is reported");
+        // (Even for a take that reached its longest first: the disk cut it shorter still.)
+        assert!(
+            cut && trouble.as_ref().is_some_and(|t| t.contains("File too large") && t.contains("What was recorded before that is kept")),
+            "the full disk is reported: {trouble:?}"
+        );
         let audio = read.unwrap_or_else(|e| panic!("the take is lost ({frames} frames): {e}"));
         let whole = ((room.saturating_sub(WAV_HEAD) / 4) as usize / channels).min((longest * 48_000.0) as usize);
         assert_eq!(frames, whole, "every whole frame that reached the disk is kept, and no more");
