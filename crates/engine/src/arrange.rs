@@ -646,11 +646,9 @@ fn take_time(s: &mut Session, p: &Value, copy: bool, remove: bool) -> Result<Val
     Ok(json!({"start": from, "end": to}))
 }
 
-/// Adds the clipboard's clips at `at`, the topmost on track `top` (its own when `None`): the rest
-/// keep their places below it, as far as there are tracks. Returns the new clips' indexes. A clip
-/// whose pattern, audio or automation clip is gone since it was copied is left out; with all of
-/// them gone, nothing is pasted and the command says so.
-fn place(s: &mut Session, at: Tick, top: Option<usize>, visible: bool) -> Result<Vec<usize>> {
+/// Resolve the clips and check their destinations before opening a gap. A clip whose pattern,
+/// audio or automation clip is gone since it was copied is left out, so its track need not be visible.
+fn landing(s: &Session, at: Tick, top: Option<usize>, visible: bool) -> Result<Vec<Clip>> {
     let first = s.clips.clips.iter().map(|c| c.track).min().unwrap_or(0);
     let last = s.project.tracks.len().saturating_sub(1);
     let then = s.clips.from.as_ref().unwrap_or(&s.project);
@@ -671,11 +669,15 @@ fn place(s: &mut Session, at: Tick, top: Option<usize>, visible: bool) -> Result
         fits_track(&s.project, clip.track, &clip.source)?;
         in_sight_of(s, visible, clip.track)?;
     }
+    Ok(copies)
+}
+
+fn place(s: &mut Session, copies: Vec<Clip>) -> Vec<usize> {
     let clips = &mut s.edit().clips;
     let from = clips.len();
     clips.extend(copies);
     crate::workspace::fresh_groups(clips, from);
-    Ok((from..clips.len()).collect())
+    (from..clips.len()).collect()
 }
 
 pub(crate) fn playhead(s: &Session) -> Tick {
@@ -689,14 +691,9 @@ fn paste_time(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(Error::BadParam("nothing is copied: copy some time or some clips first".into()));
     }
     let at = tick(p, "at").or(s.view.arrange.time.map(|time| time.0)).unwrap_or_else(|| playhead(s));
-    let visible = in_sight(p)?;
-    // (Refused before the song opens up: the clips land on their own tracks.)
-    let last = s.project.tracks.len().saturating_sub(1);
-    for clip in &s.clips.clips {
-        in_sight_of(s, visible, clip.track.min(last))?;
-    }
+    let copies = landing(s, at, None, in_sight(p)?)?;
     ripple(s, at, at, len, false)?;
-    let clips = place(s, at, None, visible)?;
+    let clips = place(s, copies);
     let end = at.saturating_add(len).min(MAX_TICK);
     s.view.arrange.time = Some((at, end));
     Ok(json!({"start": at, "end": end, "clips": clips}))
@@ -757,7 +754,8 @@ fn paste_clips(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(Error::BadParam("no clips are copied: cut or copy some first".into()));
     }
     let top = p.get("track").filter(|track| !track.is_null()).map(|_| track_at(s, p)).transpose()?;
-    let clips = place(s, tick(p, "at").unwrap_or_else(|| playhead(s)), top, in_sight(p)?)?;
+    let copies = landing(s, tick(p, "at").unwrap_or_else(|| playhead(s)), top, in_sight(p)?)?;
+    let clips = place(s, copies);
     Ok(json!({"clips": clips}))
 }
 
@@ -2474,6 +2472,28 @@ mod tests {
         }
         assert!(s.execute("playlist.copyClips", &json!({"clips": [99]})).is_err() && s.execute("playlist.cutClips", &json!({})).is_err());
         assert_eq!(s.project, before);
+    }
+
+    #[test]
+    fn paste_time_checks_only_tracks_where_a_clip_will_land() {
+        let mut s = Session::default();
+        for track in 0..2 {
+            run(&mut s, "pattern.add", json!({}));
+            run(&mut s, "playlist.addClip", json!({"track": track, "pattern": track + 1, "start": 0}));
+        }
+        run(&mut s, "playlist.copyClips", json!({"clips": [0, 1]}));
+        run(&mut s, "playlist.groupTracks", json!({"from": 1, "to": 1}));
+        run(&mut s, "playlist.trackGroup", json!({"group": 1, "folded": true}));
+        let paste = json!({"at": 0, "inSight": true});
+        let before = s.project.clone();
+        assert!(matches!(s.execute("playlist.pasteTime", &paste), Err(Error::BadParam(_))));
+        assert_eq!(s.project, before);
+
+        run(&mut s, "pattern.remove", json!({"pattern": 2}));
+        let result = run(&mut s, "playlist.pasteTime", paste);
+        assert_eq!(result["clips"], json!([1]));
+        assert_eq!(s.project.clips[0].start, s.clips.len);
+        assert_eq!((s.project.clips[1].track, s.project.clips[1].start), (0, 0));
     }
 
     #[test]
