@@ -406,7 +406,7 @@ fn restore(s: &mut Session, p: &Value) -> Result<Value> {
     let name = name.ok_or_else(|| Error::BadParam("'name' (a backup's file name: see file.backups) is required".into()))?;
     let path = backup_folder().map(|dir| dir.join(name)).filter(|path| path.is_file()).ok_or_else(|| Error::NotFound(format!("backup '{name}'")))?;
     let bytes = crate::read_file(&path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
-    let project: Project = serde_json::from_slice(&bytes).map_err(|e| Error::Io(format!("{name} is not a LoopCraft project: {e}")))?;
+    let project = Project::from_json(&bytes).map_err(|e| Error::Io(format!("{name} is not a LoopCraft project: {e}")))?;
     let warnings = s.replace_project(project, None);
     // Untitled and unsaved: saving asks where to, so it cannot silently replace the file it is a copy of.
     s.dirty = true;
@@ -510,22 +510,24 @@ pub fn grouped(project: &Project, mut clips: Vec<usize>, in_sight: bool) -> Vec<
     clips
 }
 
+fn unused_groups(used: &BTreeSet<u32>) -> impl Iterator<Item = u32> {
+    (1..=u32::MAX).filter(move |group| !used.contains(group))
+}
+
 /// The lowest group number no clip in `used` carries.
 pub(crate) fn free_group(used: &BTreeSet<u32>) -> u32 {
-    (1..=u32::MAX).find(|group| !used.contains(group)).unwrap_or(0)
+    unused_groups(used).next().unwrap_or(0)
 }
 
 /// Gives the clips from `from` on (copies that were just made) groups of their own: copies of one
 /// group stay together, apart from the clips they were copied from.
 pub(crate) fn fresh_groups(clips: &mut [Clip], from: usize) {
-    let mut used: BTreeSet<u32> = clips.iter().map(|c| c.group).collect();
+    let used = clips.iter().map(|c| c.group).collect();
+    // The numbers come out in order and never repeat, even across gaps in the used ones.
+    let mut free = unused_groups(&used);
     let mut renamed = BTreeMap::new();
     for clip in clips.iter_mut().skip(from).filter(|c| c.group != 0) {
-        clip.group = *renamed.entry(clip.group).or_insert_with(|| {
-            let group = free_group(&used);
-            used.insert(group);
-            group
-        });
+        clip.group = *renamed.entry(clip.group).or_insert_with(|| free.next().unwrap_or(0));
     }
 }
 
@@ -641,6 +643,18 @@ pub(crate) mod tests {
         run(&mut s, "playlist.muteClips", json!({"clips": [1]}));
         assert_eq!(s.project.clips.iter().map(|c| c.muted).collect::<Vec<_>>(), [true, true, false, false]);
         assert_eq!(grouped(&s.project, vec![1, 3], false), [0, 1, 3]);
+        // Cut only the later member. The earlier one stays put and must not set the paste origin.
+        assert_eq!(run(&mut s, "playlist.cutClips", json!({"clips": [1], "alone": true}))["copied"], 1);
+        assert_eq!(starts(&s), [96, 768, 1152]);
+        run(&mut s, "playlist.pasteClips", json!({"at": 1440}));
+        assert_eq!(starts(&s), [96, 768, 1152, 1440]);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(run(&mut s, "playlist.cutClips", json!({"clips": [1]}))["copied"], 2);
+        assert_eq!(starts(&s), [768, 1152]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(starts(&s), [96, 480, 768, 1152]);
+
         // In the playlist's sight a member on the track of a folded track group is out of reach,
         // unless named itself; a command that does not ask for that takes it, folded or not.
         s.edit().clips[0].track = 1;
@@ -708,9 +722,14 @@ pub(crate) mod tests {
         // A project from before groups has none.
         let old: Clip = serde_json::from_str(r#"{"track": 0, "start": 0, "len": 96, "source": {"type": "pattern", "index": 0}}"#).unwrap();
         assert_eq!(old.group, 0);
-        let mut copies = vec![Clip { group: u32::MAX, ..old.clone() }, Clip { group: 7, ..old.clone() }, Clip { group: 7, ..old }];
+        let mut copies = vec![Clip { group: u32::MAX, ..old.clone() }, Clip { group: 7, ..old.clone() }, Clip { group: 7, ..old.clone() }];
         fresh_groups(&mut copies, 1);
         assert_eq!(copies.iter().map(|c| c.group).collect::<Vec<_>>(), [u32::MAX, 1, 1]);
+
+        // Groups 2 and 4 occur only in the incoming clips. Reserve them before handing out numbers.
+        let mut copies = [u32::MAX, 1, 7, 2, 7, 4, 0].map(|group| Clip { group, ..old.clone() });
+        fresh_groups(&mut copies, 2);
+        assert_eq!(copies.map(|c| c.group), [u32::MAX, 1, 3, 5, 3, 6, 0]);
     }
 
     fn backed_up(s: &mut Session) {
