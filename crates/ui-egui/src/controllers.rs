@@ -121,15 +121,18 @@ impl LoopcraftApp {
         self.session.with_renderer(|r| r.drain_midi_unheard(now, |o| settings.midi_send(o.message())));
     }
 
-    /// Before another port opens: the notes that sound on the open one end there, and what
-    /// follows its clock stops. (With an audio callback sending them, the output itself lets go
-    /// of what it sounds, and stops, as its port closes.)
+    /// Before another port opens: the sync pauses (no callback starts it or sends its clock until
+    /// [`crate::settings::apply_midi_output`] lifts the pause), the notes that sound on the open
+    /// port end, and all the renderer holds for that port goes there now, even while audio
+    /// callbacks run: a callback after the switch would hand it to the new port. What the output
+    /// still holds for the old port, it sends or lets go of as that closes ([`crate::midi::MidiOutputHost::open`]).
     pub(crate) fn release_midi_notes(&mut self) {
+        let settings = &mut self.settings;
         self.session.with_renderer(|r| {
+            r.pause_midi_sync(true);
             r.end_midi_notes();
-            r.restart_midi_sync();
+            r.drain_midi_now(|o| settings.midi_send(o.message()));
         });
-        self.send_unheard(self.now);
     }
 }
 
@@ -1086,6 +1089,35 @@ midi.programChange {"program":21}"#;
         rig.frames(180);
         let b: Vec<_> = sent.borrow().iter().filter(|(p, m)| p == "B" && m[0] >= 0xF0).map(|(_, m)| m[0]).collect();
         assert_eq!(b.get(..3), Some(&[0xF2, 0xFB, 0xF8][..]), "the position, continue, then the clock: {b:02X?}");
+        assert!(!b.contains(&0xFC), "never stopped: {b:02X?}");
+    }
+
+    #[test]
+    fn the_old_ports_stop_goes_to_it_even_when_no_callback_comes_while_the_new_one_opens() {
+        let ports = Ports::new();
+        let sent = ports.sent.clone();
+        let mut rig = crate::rig::Rig::hosted(Session::default(), 1.0 / 60.0, move |mut app| {
+            app.attach_midi_output(Box::new(ports));
+            app
+        });
+        rig.run("options.set", json!({"midi_output_port": "A"}));
+        rig.run("options.midiSync", json!({"on": true}));
+        let audio = rig.h.state_mut().session.renderer.clone();
+        // An audio callback whose messages go to `port`.
+        let callback = |port: &str| {
+            let mut r = audio.lock().unwrap();
+            r.render(&mut [0.0; 48_000]);
+            r.drain_midi(|o| sent.borrow_mut().push((port.into(), o.message().to_vec())));
+        };
+        rig.h.state_mut().session.execute("transport.play", &json!({})).unwrap();
+        callback("A");
+        // B opens just after a callback, and the next one comes once it is open.
+        rig.run("options.set", json!({"midi_output_port": "B"}));
+        callback("B");
+        let on = |port: &str| sent.borrow().iter().filter(|(p, m)| p == port && m[0] >= 0xF0).map(|(_, m)| m[0]).collect::<Vec<_>>();
+        let (a, b) = (on("A"), on("B"));
+        assert!(a.first() == Some(&0xFA) && a.last() == Some(&0xFC), "started and stopped: {a:02X?}");
+        assert_eq!(b.get(..2), Some(&[0xF2, 0xFB][..]), "the position, then continue: {b:02X?}");
         assert!(!b.contains(&0xFC), "never stopped: {b:02X?}");
     }
 

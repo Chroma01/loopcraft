@@ -238,7 +238,6 @@ pub(crate) fn apply_midi_output(app: &mut LoopcraftApp, port: &str) {
         return;
     }
     // No audio callback starts the sync or sends its clock until the new port is in place and listed.
-    app.session.with_renderer(|r| r.pause_midi_sync(true));
     app.release_midi_notes();
     if let Some(midi) = app.settings.midi_out.as_mut() {
         app.session.controllers.available_output = match midi.open(port) {

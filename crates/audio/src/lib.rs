@@ -1380,7 +1380,7 @@ impl Renderer {
     /// caller's clock, in seconds. Nothing goes while a callback has drained within the last two
     /// of its calls' length (a tenth of a second at least), so what a command noted between two
     /// callbacks waits for the next one, in its place after what the output still holds.
-    pub fn drain_midi_unheard(&mut self, now: f64, mut send: impl FnMut(&midiout::Outgoing)) {
+    pub fn drain_midi_unheard(&mut self, now: f64, send: impl FnMut(&midiout::Outgoing)) {
         if self.watch_midi_drains(now) {
             return;
         }
@@ -1389,7 +1389,13 @@ impl Renderer {
         if now - out.seen_at < (2.0 * call).max(0.1) {
             return;
         }
-        self.midi_out.out.iter().for_each(&mut send);
+        self.drain_midi_now(send);
+    }
+
+    /// Hands over at once all the MIDI output holds, to be sent at once, even while audio
+    /// callbacks drain it: before the port is replaced, what was noted for the old one goes there.
+    pub fn drain_midi_now(&mut self, send: impl FnMut(&midiout::Outgoing)) {
+        self.midi_out.out.iter().for_each(send);
         self.midi_out.out.clear();
     }
 
