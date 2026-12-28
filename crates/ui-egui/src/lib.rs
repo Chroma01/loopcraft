@@ -1233,7 +1233,7 @@ impl LoopcraftApp {
                 self.session.take_in_plugin_edits();
             }
         }
-        if discards && self.session.dirty && !confirmed {
+        if discards && self.session.dirty && let_go != Some(self.session.revision) {
             dialogs::ask_unsaved(self, id, params);
             return;
         }
@@ -1288,10 +1288,10 @@ impl LoopcraftApp {
         if matches!(id, "pattern.quickRender" | "playlist.consolidate" | "mixer.renderTracks") {
             params["background"] = json!(true);
         }
-        // The answer runs this again with the path. Work let go before the pick is not asked about
-        // twice; what was done since, while there was nothing to ask about, is.
+        // The answer runs this again with the path. What was let go before the pick is not asked
+        // about twice; what changes until the path is there is.
         if let Some((dialog, command)) = pick {
-            self.pick(dialog, dialogs::Then::Run(command, params, discards && confirmed));
+            self.pick(dialog, dialogs::Then::Run(command, params, let_go.filter(|_| discards)));
             return;
         }
         // A MIDI file is imported in more than one way: its dialog asks how, and runs this again with the answer.
@@ -4554,18 +4554,7 @@ mod tests {
         type Change = (&'static str, fn(&mut rig::Rig), fn(&Project) -> bool);
         let changes: [Change; 4] = [
             ("an edit", |rig| _ = rig.run("transport.tempo", json!({"bpm": 135})), |project| project.tempo == 135.0),
-            (
-                "an audio take",
-                |rig| {
-                    let app = rig.h.state_mut();
-                    (app.session.song_mode, app.session.record_audio) = (true, true);
-                    rig.run("transport.record", json!({"on": true}));
-                    rig.run("transport.play", json!({}));
-                    play_on(rig);
-                    assert!(rig.app().take.is_some(), "capturing: {}", rig.app().status);
-                },
-                |project| project.clips.iter().any(|clip| matches!(clip.source, loopcraft_project::ClipSource::Audio { .. })),
-            ),
+            ("an audio take", begin_take, |project| project.clips.iter().any(|clip| matches!(clip.source, loopcraft_project::ClipSource::Audio { .. }))),
             (
                 "a note still held",
                 |rig| {
@@ -4664,36 +4653,63 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Begins an audio take, and lets it run.
+    fn begin_take(rig: &mut rig::Rig) {
+        let app = rig.h.state_mut();
+        (app.session.song_mode, app.session.record_audio) = (true, true);
+        rig.run("transport.record", json!({"on": true}));
+        rig.run("transport.play", json!({}));
+        play_on(rig);
+        assert!(rig.app().take.is_some(), "capturing: {}", rig.app().status);
+    }
+
+    /// Whatever was asked before the chooser came up.
     #[test]
     fn work_done_while_a_file_is_chosen_is_asked_about() {
         use craft::host::{Files, Picked, ScriptedFiles};
         let dir = rig::sandbox("work-while-choosing");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        let mut other = Session::new(loopcraft_project::Project { tempo: 77.0, ..Default::default() });
+        other.execute("file.save", &json!({"path": path("other.loopproj")})).unwrap();
+        other.execute("file.exportZip", &json!({"path": path("other.zip")})).unwrap();
         type Change = fn(&mut rig::Rig);
-        let changes: [(&str, Option<Change>); 3] = [
+        let changes: [(&str, Option<Change>); 4] = [
             ("nothing", None),
             ("an edit", Some(|rig| _ = rig.run("transport.tempo", json!({"bpm": 135})))),
             ("a plugin's own editor", Some(|rig| turn_knob(rig, 2))),
+            ("an audio take", Some(begin_take)),
         ];
-        for (what, change) in changes {
-            let mut rig = with_plugin_editor(&dir);
-            let other = dir.join("other.loopproj");
-            std::fs::write(&other, serde_json::to_vec(&loopcraft_project::Project { tempo: 77.0, ..Default::default() }).unwrap()).unwrap();
-            let files = Arc::new(ScriptedFiles::held());
-            rig.h.state_mut().attach_files(files.clone());
-            rig.h.state_mut().invoke("file.open");
-            rig.frames(3);
-            assert!(files.pending_pick().is_some(), "{what}: the chooser is up");
-            if let Some(change) = change {
-                change(&mut rig);
+        for (command, file) in [("file.open", "other.loopproj"), ("file.openZip", "other.zip")] {
+            for asked in [None, Some("confirm.save"), Some("confirm.dontSave")] {
+                for (what, change) in changes {
+                    let case = format!("{command}, asked before: {asked:?}, then {what}");
+                    let mut rig = with_plugin_editor(&dir);
+                    let files = Arc::new(ScriptedFiles::held());
+                    rig.h.state_mut().attach_files(files.clone());
+                    if asked.is_some() {
+                        rig.run("transport.tempo", json!({"bpm": 133}));
+                    }
+                    rig.h.state_mut().invoke(command);
+                    rig.frames(3);
+                    if let Some(answer) = asked {
+                        rig.click(answer);
+                        rig.frames(3);
+                    }
+                    assert!(files.pending_pick().is_some(), "{case}: the chooser is up");
+                    if let Some(change) = change {
+                        change(&mut rig);
+                    }
+                    files.answer_next(Picked::Paths(vec![dir.join(file)])).unwrap();
+                    rig.frames(3);
+                    assert_eq!(rig.has("confirm.save"), change.is_some(), "{case}");
+                    if change.is_some() {
+                        rig.click("confirm.dontSave");
+                        rig.frames(3);
+                    }
+                    assert_eq!((rig.app().session.project.tempo, files.requests().len()), (77.0, 1), "{case}: {}", rig.app().status);
+                }
             }
-            files.answer_next(Picked::Paths(vec![other])).unwrap();
-            rig.frames(3);
-            assert_eq!(rig.has("confirm.save"), change.is_some(), "{what}");
-            if change.is_some() {
-                rig.click("confirm.dontSave");
-                rig.frames(3);
-            }
-            assert_eq!((rig.app().session.project.tempo, files.requests().len()), (77.0, 1), "{what}: {}", rig.app().status);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -4768,20 +4784,22 @@ mod tests {
     }
 
     #[test]
-    fn an_audio_take_begun_while_the_question_was_up_is_asked_about_after_the_save() {
+    fn an_audio_take_begun_while_the_question_was_up_is_asked_about_after_the_answer() {
         let dir = rig::sandbox("take-in-question");
-        let mut rig = with_plugin_editor(&dir);
-        rig.run("transport.tempo", json!({"bpm": 133}));
-        ask(&mut rig);
-        let app = rig.h.state_mut();
-        (app.session.song_mode, app.session.record_audio) = (true, true);
-        rig.run("transport.record", json!({"on": true}));
-        rig.run("transport.play", json!({}));
-        play_on(&mut rig);
-        assert!(rig.app().take.is_some());
-        rig.click("confirm.save");
-        rig.frames(3);
-        assert!(rig.app().take.is_none() && rig.app().session.dirty && rig.has("confirm.save"), "{:?}", rig.keys("confirm"));
+        for command in ["file.exit", "file.new"] {
+            for answer in ["confirm.save", "confirm.dontSave"] {
+                let mut rig = with_plugin_editor(&dir);
+                rig.run("transport.tempo", json!({"bpm": 133}));
+                rig.h.state_mut().invoke(command);
+                rig.frames(3);
+                begin_take(&mut rig);
+                rig.click(answer);
+                rig.frames(3);
+                let app = rig.app();
+                assert!(app.take.is_none() && app.session.dirty && app.session.path.is_some(), "{command}, {answer}");
+                assert!(rig.has("confirm.save"), "{command}, {answer}: {:?}", rig.keys("confirm"));
+            }
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -114,9 +114,9 @@ impl FileDialog {
 pub(crate) enum Then {
     /// Sets `params["path"]` and runs the command again through `invoke_with`, so the dirty guard
     /// and the commands that ask more (`file.importMidi`) run as for a path given at once. The
-    /// `bool` is `confirmed`: the user let unsaved work go before the pick, so the run is not asked
-    /// about twice.
-    Run(&'static str, Value, bool),
+    /// revision is the one the user let go or saved before the pick, if that was asked: it is not
+    /// asked about twice, and any other is.
+    Run(&'static str, Value, Option<u64>),
     /// Sets the named field of the parameters (a command that names its file otherwise than
     /// `path`: `mixer.effect`'s `sample`) to the picked file and runs the command.
     Set(&'static str, Value, &'static str),
@@ -570,14 +570,21 @@ fn after_saved(app: &mut LoopcraftApp, id: &str, params: Value) {
     }
 }
 
+/// Whether the project is as it was at `revision`, with all that is not in it yet taken in.
+fn is_still_at(app: &mut LoopcraftApp, revision: u64) -> bool {
+    app.end_take();
+    app.session.take_in_plugin_edits();
+    app.session.revision == revision
+}
+
 /// Runs what waited for `path`.
 fn run_then(app: &mut LoopcraftApp, then: Then, path: PathBuf) {
     let text = path.to_string_lossy().into_owned();
     match then {
-        Then::Run(id, mut params, confirmed) => {
+        Then::Run(id, mut params, let_go) => {
             set_param(&mut params, "path", json!(text));
             // `invoke_with` takes this word once, for this call only.
-            app.pending.confirmed = confirmed;
+            app.pending.confirmed = let_go.is_some_and(|revision| is_still_at(app, revision));
             app.invoke_with(id, params);
         }
         Then::Set(id, mut params, field) => {

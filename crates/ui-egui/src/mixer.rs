@@ -390,7 +390,7 @@ fn apply(app: &mut LoopcraftApp, acts: Vec<Act>) {
                 app.ask("Rename mixer track", &name, "mixer.set", json!({"insert": i}));
             }
             Act::Renumber => renumbered(app),
-            Act::Pick(dialog, command, params) => app.pick(dialog, Then::Run(command, params, false)),
+            Act::Pick(dialog, command, params) => app.pick(dialog, Then::Run(command, params, None)),
             Act::Open(insert, slot) => app.open_plugin(PluginTarget::Effect(insert, slot)),
             Act::SavePreset(here) => app.ask("Save preset", "", "preset.save", here),
         }

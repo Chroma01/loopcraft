@@ -339,7 +339,7 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &Ui, node: &Node, act: Act) {
 /// Asks the host for a folder to add; the answer runs `browser.addFolder` with its path a pass
 /// later.
 fn add_folder(app: &mut LoopcraftApp) {
-    app.pick(FileDialog::ExportFolder, Then::Run("browser.addFolder", json!({}), false));
+    app.pick(FileDialog::ExportFolder, Then::Run("browser.addFolder", json!({}), None));
 }
 
 /// What the requests other parts of the app left for the browser ask of this pass.
