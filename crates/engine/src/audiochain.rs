@@ -21,6 +21,7 @@ use loopcraft_dsp::AudioBuffer;
 use loopcraft_dsp::edit::{self, Edit};
 use serde_json::{Value, json};
 
+use crate::audioedit::fits_file;
 use crate::jobs::{Job, Output, Progress, Stage};
 use crate::{Error, Result};
 
@@ -129,6 +130,8 @@ pub(crate) struct Work {
     /// Bumped on every change: a render that started on other audio cannot be placed in this one.
     pub version: u64,
     budget: usize,
+    /// [`Editing::most_frames`].
+    pub(crate) most_frames: usize,
 }
 
 fn size(audio: &AudioBuffer) -> usize {
@@ -143,7 +146,18 @@ fn next_version() -> u64 {
 
 impl Work {
     pub fn new(channel: u32, pad: usize, file: String, base: Arc<AudioBuffer>, budget: usize) -> Self {
-        Work { channel, pad, file, base, folded: None, steps: Vec::new(), redo: Vec::new(), version: next_version(), budget }
+        Work {
+            channel,
+            pad,
+            file,
+            base,
+            folded: None,
+            steps: Vec::new(),
+            redo: Vec::new(),
+            version: next_version(),
+            budget,
+            most_frames: loopcraft_audiofile::MAX_FRAMES,
+        }
     }
 
     /// Revert returns to the opened sample, even when undo can no longer reach it.
@@ -178,13 +192,14 @@ impl Work {
 
     /// Runs `op` on the audio as it is and keeps it as the next step (the steps undone are gone).
     /// Returns the new audio and whether it moved audio in time; an error, and nothing changed,
-    /// when it would leave no audio at all.
+    /// when it would leave no audio at all, or more than a file is loaded with again.
     pub fn push(&mut self, label: String, op: Op, marks: Marks) -> Result<(Arc<AudioBuffer>, bool)> {
         let before = self.current();
         let after = op.run(&before);
         if after.frames() == 0 {
             return Err(Error::BadParam("that would leave no audio at all".into()));
         }
+        fits_file(&after, self.most_frames)?;
         let moved = after.frames() != before.frames() || matches!(op, Op::Edit(e, ..) if e.changes_length());
         let after = Arc::new(after);
         self.steps.push(Step { label, op, moved, marks, after: Some(after.clone()) });
@@ -260,13 +275,26 @@ pub struct Editing {
     pub(crate) clipboard: Option<Arc<AudioBuffer>>,
     /// [`BUDGET`], but for tests.
     pub(crate) budget: usize,
-    /// The edits (the version of the work, and the gain envelope) that could not be applied.
-    pub(crate) unapplied: Option<(Option<u64>, Vec<(usize, f32)>)>,
+    /// The edits that could not be applied.
+    pub(crate) unapplied: Option<Unapplied>,
+    /// The most frames an edited sample may have: what a file is loaded with, but for tests.
+    pub(crate) most_frames: usize,
+}
+
+/// What tells the edits of the audio editor from others: the sample they are on, the version of the
+/// work and the gain envelope.
+#[derive(PartialEq)]
+pub(crate) struct Unapplied {
+    pub(crate) channel: Option<u32>,
+    pub(crate) pad: usize,
+    pub(crate) file: Option<String>,
+    pub(crate) version: Option<u64>,
+    pub(crate) envelope: Vec<(usize, f32)>,
 }
 
 impl Default for Editing {
     fn default() -> Self {
-        Editing { work: None, clipboard: None, budget: BUDGET, unapplied: None }
+        Editing { work: None, clipboard: None, budget: BUDGET, unapplied: None, most_frames: loopcraft_audiofile::MAX_FRAMES }
     }
 }
 

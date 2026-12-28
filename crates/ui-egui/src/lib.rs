@@ -999,18 +999,38 @@ impl LoopcraftApp {
         let (waited, stopped, saved) = (std::mem::take(&mut self.waited), recorder.stop(), loopcraft_engine::prefs::stored());
         let kept = stopped.and_then(|mut file| {
             let committed = file.read().and_then(|audio| {
+                let input = recording::picked(audio.channels.len(), saved.input_channel as usize, saved.input_stereo);
                 let audio = recording::chosen(audio, saved.input_channel as usize, saved.input_stereo, saved.mono_files);
-                let (start, take) = self.take_plan(pos, audio.sample_rate, waited);
-                self.session.commit_take(if waited { heard(audio) } else { audio }, start, &take)
+                let (start, mut take) = self.take_plan(pos, audio.sample_rate, waited);
+                take.input = input;
+                // (With no room on the disk for the take's own file, the project plays the one it was captured into.)
+                self.session.commit_captured_take(if waited { heard(audio) } else { audio }, start, &take, &mut file)
             });
             match committed {
-                Ok(_) => Ok(file.trouble().map(str::to_string)),
+                // (Where the take is kept is the file the playlist took; played from the one it was
+                // captured into, the notice says so, and what that leaves out.)
+                Ok(out) => Ok(match (file.trouble(), out["notice"].as_str()) {
+                    (Some(trouble), Some(notice)) => Some(format!("{trouble}. {notice}")),
+                    (Some(trouble), None) => Some(out["path"].as_str().map_or_else(|| trouble.to_string(), |path| format!("{trouble}, in {path}"))),
+                    (None, notice) => notice.map(str::to_string),
+                }),
                 // Kept it could not be for want of disk: what was recorded stays where it is.
                 Err(loopcraft_engine::Error::Io(e)) if file.frames() > 0 => {
                     self.session.work_left_out();
-                    Err(format!("{e}. The take is kept as it was recorded, in {}", file.keep()))
+                    // (What a full disk cut the take short to is told too.)
+                    let trouble = file.trouble().map_or_else(String::new, |trouble| format!("{trouble}. "));
+                    Err(format!("{trouble}{e}. The take is kept as it was recorded, in {}", file.keep()))
                 }
-                Err(e) => Err(e.to_string()),
+                // Nor is what a full disk left of it let go when the playlist cannot take it (too
+                // short for the latency, or over before the punch region): it may be all there is.
+                // Nor one the project was to play as it was recorded: that file stays, said where.
+                Err(e) if (file.cut_short() || file.handed_over()) && file.frames() > 0 => {
+                    self.session.work_left_out();
+                    let trouble = file.trouble().map_or_else(String::new, |trouble| format!("{trouble}. "));
+                    Err(format!("{trouble}{e}. The take is kept as it was recorded, in {}", file.keep()))
+                }
+                // (A take the disk left empty is still told why.)
+                Err(e) => Err(file.trouble().map_or_else(|| e.to_string(), |trouble| format!("{e}: {trouble}"))),
             }
         });
         match kept {
@@ -4500,6 +4520,75 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// What a full disk left of a take is kept as a file when the playlist cannot take it (here,
+    /// it is all over before the punch region), and the message says why and where. Run in a child
+    /// process that may write no more than 512 bytes to a file, which stands in for the full disk.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_full_disk_left_of_a_take_the_playlist_refuses_is_kept_as_a_file() {
+        let exe = std::env::current_exe().unwrap();
+        let script = r#"trap '' XFSZ; ulimit -f 1; exec "$0" --exact tests::take_refused_on_a_full_disk --ignored --nocapture"#;
+        let out = std::process::Command::new("sh").arg("-c").arg(script).arg(&exe).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+
+    #[test]
+    #[ignore = "run under a file size limit by what_a_full_disk_left_of_a_take_the_playlist_refuses_is_kept_as_a_file"]
+    fn take_refused_on_a_full_disk() {
+        let (mut app, dir) = app("take-refused");
+        app.attach_audio_recorder(Box::new(Input(true, Default::default(), None)));
+        (app.session.song_mode, app.session.record_audio) = (true, true);
+        app.session.execute("options.punch", &json!({"on": true})).unwrap();
+        app.session.execute("playlist.selectTime", &json!({"start": 96, "end": 192})).unwrap();
+        let clips = app.session.project.clips.len();
+        frame(&mut app, true);
+        frame(&mut app, true);
+        // The take's 480 frames still wait in memory: the disk fills as they are written at Stop.
+        frame(&mut app, false);
+        let status = app.status.clone();
+        let wav = status.rsplit_once("kept as it was recorded, in ").map(|(_, path)| std::fs::read(path).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(status.contains("File too large") && status.contains("What was recorded before that is kept"), "{status}");
+        assert_eq!(app.session.project.clips.len(), clips, "nothing is placed");
+        let kept = loopcraft_audiofile::decode(wav.unwrap_or_else(|| panic!("no file is kept: {status}")), Some("wav")).unwrap();
+        let frames = kept.frames();
+        assert!(frames > 0 && frames < 480, "{frames} frames");
+        assert_eq!(kept.channels[0], (0..frames).map(|i| i as f32 / 480.0).collect::<Vec<_>>(), "the file holds what reached the disk");
+    }
+
+    /// A take a full disk cut short that the playlist takes says where it is kept: the file the
+    /// playlist plays, not the one it was captured into. Run under the same file size limit.
+    #[cfg(unix)]
+    #[test]
+    fn a_take_a_full_disk_cut_short_names_the_file_it_is_kept_in() {
+        let exe = std::env::current_exe().unwrap();
+        let script = r#"trap '' XFSZ; ulimit -f 1; exec "$0" --exact tests::take_placed_on_a_full_disk --ignored --nocapture"#;
+        let out = std::process::Command::new("sh").arg("-c").arg(script).arg(&exe).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+
+    #[test]
+    #[ignore = "run under a file size limit by a_take_a_full_disk_cut_short_names_the_file_it_is_kept_in"]
+    fn take_placed_on_a_full_disk() {
+        let (mut app, dir) = app("take-placed");
+        app.attach_audio_recorder(Box::new(Input(true, Default::default(), None)));
+        (app.session.song_mode, app.session.record_audio) = (true, true);
+        let clips = app.session.project.clips.len();
+        frame(&mut app, true);
+        frame(&mut app, true);
+        frame(&mut app, false);
+        let status = app.status.clone();
+        let named = status.rsplit_once(", in ").map(|(_, path)| path.to_string());
+        let sample = app.session.project.channels.last().map(|ch| ch.plugin.sample.clone());
+        let exists = named.as_ref().is_some_and(|path| std::path::Path::new(path).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(status.contains("File too large") && status.contains("What was recorded before that is kept"), "{status}");
+        assert_eq!(app.session.project.clips.len(), clips + 1, "the take is placed: {status}");
+        assert!(exists && named == sample, "the status names the file the playlist plays: {status}, {sample:?}");
+    }
+
     #[test]
     fn closing_the_window_during_a_take_keeps_the_take_and_asks_about_it() {
         let dir = rig::sandbox("take-closed");
@@ -4700,14 +4789,20 @@ mod tests {
         assert!(rig.app().session.editor_pending());
     }
 
-    /// The same, where the folder for its file can't be made.
+    fn draw_envelope(rig: &mut rig::Rig, channel: usize) {
+        rig.run("audio.edit", json!({"channel": channel}));
+        rig.run("audio.envelope", json!({"points": [[0, -6.0]]}));
+        assert!(rig.app().session.editor_pending());
+    }
+
+    /// Draws a gain envelope over it, where the folder for its file can't be made.
     fn edit_unwritable_sample(rig: &mut rig::Rig) {
         let project = std::path::PathBuf::from(rig.app().session.path.as_ref().unwrap());
         let folder = project.with_file_name("recordings");
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::write(folder, "no folder").unwrap();
-        edit_sample(rig);
-        rig.run("audio.envelope", json!({"points": [[0, -6.0]]}));
+        let channel = rig.app().session.project.channels.len() - 1;
+        draw_envelope(rig, channel);
     }
 
     /// Performs the project's clip, and records that.
@@ -4823,6 +4918,31 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// With the envelope that was let go drawn alike on another sample meanwhile.
+    #[test]
+    fn an_envelope_moved_to_another_sample_in_the_chooser_is_asked_about() {
+        use craft::host::{Files, Picked, ScriptedFiles};
+        let dir = rig::sandbox("moved-envelope");
+        let mut rig = with_plugin_editor(&dir);
+        let other = dir.join("other.loopproj");
+        Session::default().execute("file.save", &json!({"path": other.to_string_lossy()})).unwrap();
+        let files = Arc::new(ScriptedFiles::held());
+        rig.h.state_mut().attach_files(files.clone());
+        let channel = rig.app().session.project.channels.len() - 1;
+        rig.run("channel.clone", json!({"channel": channel}));
+        edit_unwritable_sample(&mut rig);
+        rig.h.state_mut().invoke("file.open");
+        rig.frames(3);
+        rig.click("confirm.dontSave");
+        rig.frames(3);
+        rig.run("audio.revert", json!({}));
+        draw_envelope(&mut rig, channel);
+        files.answer_next(Picked::Paths(vec![other])).unwrap();
+        rig.frames(3);
+        assert!(rig.has("confirm.save"), "{}", rig.app().status);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The question comes up, before and after an answer, so that where the take is can be read.
     #[test]
     fn a_take_that_cannot_be_written_as_its_own_file_is_asked_about() {
@@ -4851,6 +4971,23 @@ mod tests {
             assert!(!rig.has("confirm.save") && rig.app().session.path.is_none() && unfinished.is_file());
             std::fs::remove_dir_all(dir.join("recordings")).unwrap();
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_take_that_no_track_takes_is_asked_about() {
+        let dir = rig::sandbox("locked-take");
+        let mut rig = with_plugin_editor(&dir);
+        for track in 0..rig.app().session.project.tracks.len() {
+            rig.run("playlist.track", json!({"track": track, "locked": true}));
+        }
+        rig.run("file.save", json!({}));
+        begin_take(&mut rig);
+        rig.h.state_mut().invoke("file.new");
+        rig.frames(3);
+        let status = &rig.app().status;
+        assert!(rig.has("confirm.save") && status.contains("locked") && status.contains("Unfinished take 1.wav"), "{status}");
+        assert!(!dir.join("recordings").join("Take 1.wav").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

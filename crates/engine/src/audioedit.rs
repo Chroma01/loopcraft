@@ -25,7 +25,7 @@ use loopcraft_project::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::audiochain::{BatchJob, EffectJob, MAX_BATCH, Marks, Op, Work};
+use crate::audiochain::{BatchJob, EffectJob, MAX_BATCH, Marks, Op, Unapplied, Work};
 use crate::commands::{Command, cmd, flag, index, missing, need, need_index, no_history, num, set_f32, text, tick, whole};
 use crate::{Error, Result, Session, jobs};
 
@@ -415,7 +415,9 @@ fn new_work(s: &Session, i: usize, pad: usize) -> Result<Work> {
     let channel = s.project.channels.get(i).ok_or_else(|| missing("channel", i))?;
     let file = file_of(&channel.plugin, pad).ok_or_else(|| Error::NotFound(format!("sampler channel {i}")))?;
     let base = s.sample(file).cloned().ok_or_else(|| Error::NotFound(format!("channel {i} has no sample loaded")))?;
-    Ok(Work::new(channel.id, pad, file.to_string(), base, s.editing.budget))
+    let mut work = Work::new(channel.id, pad, file.to_string(), base, s.editing.budget);
+    work.most_frames = s.editing.most_frames;
+    Ok(work)
 }
 
 /// The selection a command means: `from` and `to`, else the editor's selection when it is open on
@@ -469,7 +471,7 @@ pub(crate) fn check(s: &mut Session) {
 pub(crate) fn forget(s: &mut Session) {
     let editor = &s.view.audio_editor;
     s.view.audio_editor = editor.on(editor.channel, editor.pad);
-    s.editing.work = None;
+    (s.editing.work, s.editing.unapplied) = (None, None);
     mirror(s);
 }
 
@@ -509,7 +511,15 @@ impl Session {
     /// The editor's edits could not be applied: they stay there, and are unsaved work. Edits made
     /// since the last time make a revision of their own.
     pub fn editor_edits_unapplied(&mut self) {
-        let edits = (self.editing.work.as_ref().map(|w| w.version), self.view.audio_editor.envelope.clone());
+        let editor = &self.view.audio_editor;
+        let channel = self.project.channels.iter().position(|c| Some(c.id) == editor.channel);
+        let edits = Unapplied {
+            channel: editor.channel,
+            pad: editor.pad,
+            file: channel.and_then(|i| file_at(self, i, editor.pad)).map(str::to_string),
+            version: self.editing.work.as_ref().map(|w| w.version),
+            envelope: editor.envelope.clone(),
+        };
         if self.editing.unapplied.as_ref() != Some(&edits) {
             self.editing.unapplied = Some(edits);
             self.work_left_out();
@@ -882,6 +892,7 @@ fn write(s: &mut Session, dir: &Path, (i, pad): (usize, usize), out: AudioBuffer
     if left == 0 {
         return Err(Error::BadParam("that would leave no audio at all".into()));
     }
+    fits_file(&out, s.editing.most_frames)?;
     let stem = edit_stem(file_at(s, i, pad).unwrap_or("")).to_string();
     let path = Session::keep_wav_in(dir, &out, |n| format!("{stem} edit {n}.wav"))?;
     s.add_sample(&path, out);
@@ -951,13 +962,17 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn envelope(s: &mut Session, p: &Value) -> Result<Value> {
-    let frames = s.editor_audio().ok_or_else(|| Error::BadParam("the audio editor is not open".into()))?.frames();
+    let audio = s.editor_audio().ok_or_else(|| Error::BadParam("the audio editor is not open".into()))?;
+    let frames = audio.frames();
     let point = |v: &Value| Some((v.get(0)?.as_f64()?.max(0.0) as usize, v.get(1)?.as_f64().filter(|db| db.is_finite())? as f32));
     let mut points: Vec<(usize, f32)> = p.get("points").and_then(Value::as_array).into_iter().flatten().filter_map(point).take(MAX_MARKERS).collect();
     for (at, db) in &mut points {
         (*at, *db) = ((*at).min(frames), db.clamp(-60.0, 12.0));
     }
     points.sort_by_key(|(at, _)| *at);
+    if !points.is_empty() {
+        fits_file(&audio, s.editing.most_frames)?;
+    }
     s.view.audio_editor.envelope = points;
     Ok(json!({"points": s.view.audio_editor.envelope}))
 }
@@ -1019,17 +1034,27 @@ pub(crate) fn float_wav_bytes(frames: usize, channels: usize, cues: usize) -> u6
 }
 
 /// Why a float WAV of `frames` frames of `channels` channels with `cues` cue points could not be
-/// loaded again, if it could not: more frames than the decoder takes, or more bytes than a sample
-/// file may have.
+/// loaded again, if it could not.
 pub(crate) fn float_wav_unfit(frames: usize, channels: usize, cues: usize) -> Option<String> {
+    wav_unfit(frames, float_wav_bytes(frames, channels, cues), loopcraft_audiofile::MAX_FRAMES)
+}
+
+/// An error if the edit file of `audio`, 24-bit PCM, could not be loaded again.
+pub(crate) fn fits_file(audio: &AudioBuffer, most_frames: usize) -> Result<()> {
+    let samples = (audio.frames() as u64).saturating_mul(audio.channels.len() as u64);
+    // (With room to spare for its headers.)
+    let bytes = samples.saturating_mul(3).saturating_add(1024);
+    wav_unfit(audio.frames(), bytes, most_frames).map_or(Ok(()), |why| Err(Error::BadParam(why)))
+}
+
+/// Why a WAV of `frames` frames and `bytes` bytes could not be loaded again, if it could not: more
+/// frames than the decoder takes, or more bytes than a sample file may have.
+fn wav_unfit(frames: usize, bytes: u64, most_frames: usize) -> Option<String> {
     let advice = "make the sample shorter, mono or of a lower rate first";
-    if frames > loopcraft_audiofile::MAX_FRAMES {
-        return Some(format!(
-            "the WAV file would hold {frames} frames, more than the {} a sample can have to load again: {advice}",
-            loopcraft_audiofile::MAX_FRAMES
-        ));
+    if frames > most_frames {
+        return Some(format!("the WAV file would hold {frames} frames, more than the {most_frames} a sample can have to load again: {advice}"));
     }
-    let (bytes, mb) = (float_wav_bytes(frames, channels, cues), |n: u64| n.div_ceil(1 << 20));
+    let mb = |n: u64| n.div_ceil(1 << 20);
     (bytes > crate::MAX_FILE_BYTES)
         .then(|| format!("the WAV file would be {} MB, more than the {} MB a sample can be to load again: {advice}", mb(bytes), mb(crate::MAX_FILE_BYTES)))
 }
@@ -1357,6 +1382,43 @@ mod tests {
                 assert!(s.dirty && s.revision == before + 1, "{command} {params}");
             }
         }
+    }
+
+    /// The gain envelope alone, dropped and drawn alike on another sample, is another edit.
+    #[test]
+    fn the_same_envelope_on_another_sample_makes_a_revision_when_it_cannot_be_applied() {
+        let (mut s, _, i) = session("unapplied-envelope");
+        let other = s.execute("channel.clone", &json!({"channel": i})).map(|_| i + 1).unwrap();
+        let envelope = json!({"points": [[0, -6.0]]});
+        for channel in [i, other] {
+            s.execute("audio.revert", &json!({})).unwrap();
+            s.execute("audio.edit", &json!({"channel": channel})).unwrap();
+            s.execute("audio.envelope", &envelope).unwrap();
+            let before = s.revision;
+            s.editor_edits_unapplied();
+            s.editor_edits_unapplied();
+            assert_eq!(s.revision, before + 1, "channel {channel}");
+        }
+    }
+
+    /// Applied, it would play now and be silent once the project is opened again.
+    #[test]
+    fn an_edit_that_could_not_be_loaded_again_is_refused_when_it_is_made() {
+        let (mut s, dir, i) = session("too-long");
+        s.execute("audio.edit", &json!({"channel": i})).unwrap();
+        // The sample has 1,000 frames at 8 kHz.
+        s.editing.most_frames = 1500;
+        let resample = json!({"op": "resample", "rate": 16000});
+        for command in ["audio.op", "audio.apply"] {
+            assert!(matches!(s.execute(command, &resample), Err(Error::BadParam(why)) if why.contains("2000 frames")), "{command}");
+        }
+        assert!(!s.editor_pending() && !dir.join("recordings").exists());
+        s.execute("audio.op", &json!({"op": "reverse"})).unwrap();
+        s.editing.most_frames = 500;
+        assert!(matches!(s.execute("audio.envelope", &json!({"points": [[0, -6.0]]})), Err(Error::BadParam(_))));
+        // One that is there all the same (its channel plays another file since) stays in the editor.
+        assert!(s.execute("audio.commit", &json!({})).is_err() && s.keep_editor_edits().is_err());
+        assert!(s.editor_pending() && sample(&s, i) == "vocal.wav" && !dir.join("recordings").exists());
     }
 
     #[test]
