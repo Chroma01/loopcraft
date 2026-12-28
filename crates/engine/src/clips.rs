@@ -256,7 +256,9 @@ impl Session {
         let (lo, hi) = (f64::from(lo), f64::from(hi));
         // The edge of the loop it comes to, as an offset into the region.
         let edge = if plugin.get(sampler::REVERSE) >= 0.5 { hi - round.to } else { round.from - lo } / (hi - lo) * ticks;
-        edge >= offset - 1e-6 && edge < top && (top - edge) / rate < f64::from(clip.len)
+        // It reads on at the tempo where it starts while the song's tempo moves: its length, in those ticks.
+        let span = (self.song_secs(clip.end()) - self.song_secs(clip.start)) / self.tick_secs(clip.start);
+        edge >= offset - 1e-6 && edge < top && (top - edge) / rate < span - 1e-6
     }
 
     /// How the sampler of an audio clip's channel plays its sample, over what [`Session::clip_audio`]
@@ -338,6 +340,12 @@ pub fn sampler_pace(project: &loopcraft_project::Project, clip: &Clip) -> (f64, 
         }
         _ => (1.0, 1.0),
     }
+}
+
+/// [`channel_rate`] of channel `id` as automation has it for a reversed clip whose whole play
+/// starts at song tick `at`, as its voice plays it; 1 without that channel.
+pub fn channel_rate_at(project: &loopcraft_project::Project, id: u32, at: f64) -> f64 {
+    channel_at(project, id, at).map_or(1.0, |c| channel_rate(&c))
 }
 
 /// How many times as fast as its sample (or its stretched copy) the sampler of channel `c` plays an audio clip.
@@ -1024,6 +1032,45 @@ mod tests {
         automate(&mut s, i, sampler::LOOP_END, 0.25003, 24);
         // A part from tick 48 would start with the stored loop, and go round it.
         refused(&mut s, 48, "loop");
+    }
+
+    #[test]
+    fn a_reversed_clip_is_not_cut_where_automation_has_a_silent_part_sound_round_a_loop() {
+        // The region is automated to end at a quarter for the clip's first 48 ticks: it falls silent there.
+        let (mut s, i) = session((0..2 * RATE as usize).map(|i| (i as f32 * 0.02).sin() * 0.5).collect());
+        let plugin = &mut s.edit().channels[i].plugin;
+        assert!(plugin.set(sampler::LOOP, 1.0) && plugin.set(sampler::LOOP_START, 0.5) && plugin.set(sampler::LOOP_END, 0.75));
+        run(&mut s, "playlist.addClip", json!({"audio": i, "track": 0, "start": 0, "len": 576}));
+        run(&mut s, "playlist.clipProps", json!({"clip": 0, "reversed": true}));
+        automate(&mut s, i, sampler::END, 0.25, 48);
+        // Cut inside the sound or in the silence, the part from tick 48 on would start with the whole region, and go round its loop.
+        refused(&mut s, 24, "loop");
+        refused(&mut s, 96, "loop");
+    }
+
+    #[test]
+    fn a_reversed_clip_is_not_cut_round_a_loop_a_slower_tempo_lets_it_reach() {
+        use loopcraft_project::{AutoPoint, AutomationClip, CurveMode, Target};
+        // Two seconds of sample in 192 ticks at 60 BPM: at 30 BPM from tick 48 on, it comes to its loop at tick 120.
+        let (mut s, i) = session((0..2 * RATE as usize).map(|i| (i as f32 * 0.02).sin() * 0.5).collect());
+        let plugin = &mut s.edit().channels[i].plugin;
+        assert!(plugin.set(sampler::LOOP, 1.0) && plugin.set(sampler::LOOP_START, 0.0) && plugin.set(sampler::LOOP_END, 0.5));
+        run(&mut s, "playlist.addClip", json!({"audio": i, "track": 0, "start": 0, "len": 192}));
+        run(&mut s, "playlist.clipProps", json!({"clip": 0, "reversed": true}));
+        run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": 144}));
+        assert!(s.project.clips.len() > 1, "at one tempo it never comes to the loop");
+        run(&mut s, "edit.undo", json!({}));
+        let scale = s.project.automation_scale(&Target::Tempo).unwrap();
+        let points = vec![
+            AutoPoint { mode: CurveMode::Hold, ..AutoPoint::at(0, scale.level(60.0)) },
+            AutoPoint::at(48, scale.level(30.0)),
+            AutoPoint::at(192, scale.level(30.0)),
+        ];
+        let project = s.edit();
+        project.automation.push(AutomationClip { target: Target::Tempo, points, ..AutomationClip::default() });
+        let source = ClipSource::Automation { index: 0 };
+        project.clips.push(Clip { track: 1, start: 0, len: 192, offset: 0, source, muted: false, group: 0, audio: Default::default() });
+        refused(&mut s, 144, "loop");
     }
 
     #[test]
