@@ -273,15 +273,21 @@ pub(crate) fn copied(s: &Session, plugin: &mut Plugin) {
     }
 }
 
-/// Keeps in `was`, which goes to the history as the project turns into `now`, the settings of the
-/// installed plugins `now` has no longer: their running copies go, and an undo loads them again.
-pub(crate) fn keep_removed(s: &Session, was: &mut Arc<Project>, now: &Project) {
+/// The open project turns from `was` into `now`, by a command, a step of the history or a project
+/// replaced: the installed plugins `now` has no longer lose their running copies. `was`, which the
+/// history keeps, and the start of each script running, which a failed script goes back to, keep
+/// the settings those have now: an undo, or the failure, loads them again with those.
+pub(crate) fn let_go(s: &mut Session, was: &mut Arc<Project>, now: &Project) {
     let removed = |hosted: &Hosted| !now.hosted().any(|h| h.uid == hosted.uid);
-    if was.hosted().any(removed) {
-        let hosts = s.with_renderer(|r| r.hosts());
-        for hosted in Arc::make_mut(was).hosted_mut().filter(|h| removed(h)) {
-            hosts.keep(hosted);
-        }
+    if !was.hosted().any(removed) {
+        return;
+    }
+    let hosts = s.with_renderer(|r| r.hosts());
+    for hosted in Arc::make_mut(was).hosted_mut().filter(|h| removed(h)) {
+        hosts.keep(hosted);
+    }
+    for base in &mut s.scripts.bases {
+        carry_gone(was, removed, base);
     }
 }
 
@@ -307,15 +313,6 @@ fn carry_gone(from: &Project, gone: impl Fn(&Hosted) -> bool, to: &mut Arc<Proje
                 hosted.state.clone_from(&newer.state);
             }
         }
-    }
-}
-
-/// Keeps in the start of each script running, `bases`, the settings `was` kept ([`keep_removed`])
-/// for the installed plugins `now` has no longer: an undo of the script, or its failure, loads
-/// them again with those.
-pub(crate) fn keep_removed_in(bases: &mut [Arc<Project>], was: &Project, now: &Project) {
-    for base in bases {
-        carry_gone(was, |h| !now.hosted().any(|n| n.uid == h.uid), base);
     }
 }
 

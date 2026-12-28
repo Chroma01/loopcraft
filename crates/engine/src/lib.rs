@@ -867,7 +867,7 @@ impl Session {
         }
         self.controllers.retain_waiting(|target| routing::same_target(&self.project, &p, target));
         let mut was = self.project.clone();
-        hosting::keep_removed(self, &mut was, &p);
+        hosting::let_go(self, &mut was, &p);
         hosting::carry_states(&self.project, &mut p);
         self.project = p;
         let to = if back { &mut self.redo } else { &mut self.undo };
@@ -906,6 +906,11 @@ impl Session {
         self.monitor_insert = None;
         // Its installed plugins are its own, not the running ones of the project it replaces.
         project.hosted_mut().for_each(|hosted| hosted.uid = 0);
+        // Those of the project it replaces go: only a script running, should it fail, has a use for
+        // their settings, as it goes back to that project.
+        if !self.scripts.bases.is_empty() {
+            hosting::let_go(self, &mut self.project.clone(), &project);
+        }
         self.project = Arc::new(project);
         prune(&mut self.project, self.last_uid);
         self.saved_mixer = self.project.mixer.iter().map(|t| t.instance).collect();
@@ -1059,8 +1064,8 @@ impl Session {
             if cmd.history || pass.is_some() {
                 let drag = pass.or(drag);
                 if drag.is_none() || drag != self.last_drag {
-                    hosting::keep_removed(self, &mut before, &self.project);
-                    hosting::keep_removed_in(&mut self.scripts.bases, &before, &self.project);
+                    let now = self.project.clone();
+                    hosting::let_go(self, &mut before, &now);
                     if drag.is_some() && drag.as_deref() == self.live.take_key() {
                         self.live.take_began(&before);
                     }
@@ -1072,8 +1077,8 @@ impl Session {
                 } else {
                     // A plugin the gesture lets go of later leaves its settings in its step too.
                     if let Some(mut began) = self.undo.pop() {
-                        hosting::keep_removed(self, &mut began.0, &self.project);
-                        hosting::keep_removed_in(&mut self.scripts.bases, &began.0, &self.project);
+                        let now = self.project.clone();
+                        hosting::let_go(self, &mut began.0, &now);
                         self.undo.push(began);
                     }
                     if self.undo.last().is_some_and(|(began, _, _, ids)| same_project(began, &self.project) && ids == &self.pattern_ids) {

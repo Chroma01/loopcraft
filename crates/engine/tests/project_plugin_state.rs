@@ -374,6 +374,34 @@ fn a_script_that_fails_while_a_plugin_it_brought_back_waits_to_load_keeps_its_se
 }
 
 #[test]
+fn a_script_that_fails_after_a_step_or_a_new_project_let_go_of_a_plugin_keeps_its_settings() {
+    folder("stepped");
+    let uid = |plugin: &Plugin| plugin.hosted.as_deref().map_or(0, |h| h.uid);
+    let clone = |p: &Project| vec![uid(&p.channels[1].plugin)];
+    let effect = |p: &Project| vec![uid(&p.mixer[0].effects[0].plugin)];
+    let all = |p: &Project| p.hosted().map(|h| h.uid).collect();
+    let cases: [(&str, &str, &dyn Fn(&Project) -> Vec<u64>); 3] = [
+        ("channel.clone {\"channel\": 0}", "edit.undo", &clone),
+        ("mixer.removeEffect {\"insert\": 0, \"slot\": 0}\nedit.undo", "edit.redo", &effect),
+        ("", "file.new", &all),
+    ];
+    for (n, (before, script, gone)) in cases.into_iter().enumerate() {
+        let mut s = Session::new(project(&format!("stepped-{n}"), b"kept"));
+        for line in before.lines() {
+            let (id, p) = line.split_once(' ').unwrap_or((line, "{}"));
+            run(&mut s, id, serde_json::from_str(p).unwrap());
+        }
+        turn(&s, b"turned");
+        let gone = gone(&s.project);
+        let text = format!("{script}\nchannel.select {{\"channel\": 99}}");
+        assert!(s.execute("script.run", &json!({"text": text})).is_err(), "{script}");
+        let states: Vec<_> = s.project.hosted().filter(|h| gone.contains(&h.uid)).map(Hosted::state_bytes).collect();
+        assert_eq!(states, vec![b"turned".to_vec(); gone.len()], "{script}: what the plugins it let go of load again with");
+        assert!(heard(&s).iter().all(|state| state == b"turned"), "{script}");
+    }
+}
+
+#[test]
 fn a_script_that_fails_without_removing_a_plugin_leaves_the_project_as_it_was() {
     folder("refused");
     let mut s = Session::new(project("refused", b"kept"));
