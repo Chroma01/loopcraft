@@ -260,7 +260,7 @@ impl Session {
         if !self.dirty || held {
             return Ok(false);
         }
-        crate::hosting::store_states(self);
+        let _ = crate::hosting::store_states(self);
         self.write_copy()
     }
 
@@ -268,7 +268,7 @@ impl Session {
     /// no command changed it ([`Self::take_in_plugin_edits`]). What automation changed before is not.
     pub fn plugin_editor_shown(&mut self, uid: u64) {
         if !self.shown_editors.contains(&uid) {
-            crate::hosting::store_states(self);
+            let _ = crate::hosting::store_states(self);
             self.shown_editors.insert(uid);
         }
     }
@@ -288,7 +288,7 @@ impl Session {
             return;
         }
         let before = self.project.clone();
-        crate::hosting::store_states(self);
+        let _ = crate::hosting::store_states(self);
         if self.edited_in_plugins(&before) {
             self.revision += 1;
         }
@@ -328,7 +328,7 @@ impl Session {
         // A named project also keeps each changed copy among its backups, stamped with the time it
         // is written there. From the bytes in hand: another session may have removed the file.
         if let Some(project) = &self.path
-            && let Err(e) = crate::workspace::keep_backup(project, None, |part| std::fs::write(part, &json))
+            && let Err(e) = crate::workspace::keep_backup(project, |part| std::fs::write(part, &json))
         {
             // Any revision but this one: the next interval tries again, and a save still clears the copy.
             self.autosaved = Some(self.revision.wrapping_sub(1));

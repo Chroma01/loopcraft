@@ -59,11 +59,14 @@ pub(crate) fn sandbox(name: &str) -> std::path::PathBuf {
     dir
 }
 
-/// A plugin of more parameters than a menu has room for (from 100 on), the second of
-/// which automation cannot drive.
+/// A plugin of more parameters than a menu has room for (from 100 on), the second of which
+/// automation cannot drive, and whose state is more than a project keeps.
 struct Knobs;
 impl hosted::Plugin for Knobs {
     fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {}
+    fn too_large(&self) -> bool {
+        true
+    }
     fn params(&self) -> Vec<Param> {
         let param =
             |id, name: &str, automatable| Param { id, name: name.into(), min: 0.0, max: 10.0, default: 2.5, normal_default: 0.25, steps: 0, automatable };

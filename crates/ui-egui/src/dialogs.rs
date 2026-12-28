@@ -422,12 +422,14 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
         let then = app.pending.unsaved.take();
         match (result.ok().map(|answer| answer.answer), then) {
             (Some(CloseAnswer::Save), Some((id, params))) => {
+                // What the save says, and only that, is in the hint bar once it has run.
+                app.status.clear();
                 app.invoke("file.save");
                 // A save that asks for its path goes on once the pick has saved; a failed save stays put.
                 if app.session.dirty {
                     app.pending.after_save = Some((id, params));
                 } else {
-                    go_on_saved(app, &id, params);
+                    after_saved(app, &id, params);
                 }
             }
             (Some(CloseAnswer::DontSave), Some((id, params))) => {
@@ -543,19 +545,27 @@ fn answer_pick(app: &mut LoopcraftApp, ui: &Ui) {
     let waiting = app.pick.is_some() || app.pending.ask.is_some();
     if !app.session.dirty {
         if let Some((id, params)) = app.pending.after_save.take() {
-            go_on_saved(app, &id, params);
+            after_saved(app, &id, params);
         }
     } else if !waiting {
         app.pending.after_save = None;
     }
 }
 
-/// Runs what waited for the save, now that all is saved. A plugin's state that moves on right after
-/// is no reason to ask again; an audio take that began while the question or the pick was up is.
-fn go_on_saved(app: &mut LoopcraftApp, id: &str, params: Value) {
-    app.end_take();
-    app.pending.confirmed = !app.session.dirty;
-    app.invoke_with(id, params);
+/// Runs `id`, which waited for a Save the Unsaved question asked for, now that the save has left
+/// the project clean; but not where the save warned (a plugin whose current settings it could not
+/// keep): the warning stays in the hint bar and the project stays open, so that it is read before
+/// what it warns about is gone. The command run again goes on, with nothing unsaved to ask about.
+/// A plugin's state that moves on right after the save is no reason to ask again; an audio take that
+/// began while the question or the pick was up is.
+fn after_saved(app: &mut LoopcraftApp, id: &str, params: Value) {
+    if app.status.is_empty() {
+        app.end_take();
+        app.pending.confirmed = !app.session.dirty;
+        app.invoke_with(id, params);
+    } else {
+        app.status = format!("{} (saved; the project stays open so this can be read: choose the command again to go on)", app.status);
+    }
 }
 
 /// Runs what waited for `path`.

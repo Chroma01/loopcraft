@@ -5,6 +5,7 @@
 
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use loopcraft_audio::hosted::Unkept;
 use loopcraft_project::{Channel, EffectSlot, Format, Hosted, MAX_EFFECTS, Plugin};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -248,17 +249,35 @@ fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Writes the state each loaded copy has now into the project, so that what is written to disk
-/// is what is heard. No undo step: the plugins' own editors changed it, not a command.
-pub(crate) fn store_states(s: &mut Session) {
+/// is what is heard. No undo step: the plugins' own editors changed it, not a command. Answers the
+/// uids of the plugins whose state it could not keep, and why ([`too_large_warnings`]).
+pub(crate) fn store_states(s: &mut Session) -> Vec<(u64, Unkept)> {
     if s.project.hosted().next().is_none() {
-        return;
+        return Vec::new();
     }
     let hosts = s.with_renderer(|r| r.hosts());
     let mut project = (*s.project).clone();
-    if hosts.store(&mut project) > 0 {
+    let (changed, too_large) = hosts.store_or_name(&mut project);
+    if changed > 0 {
         let before = std::mem::replace(&mut s.project, Arc::new(project));
         s.plugin_states_changed(&before);
     }
+    too_large
+}
+
+/// A warning for each plugin of `project` among `unkept`, whose state is more than a project keeps
+/// or that failed to give it: `kept` (the file, the package) has the one the project held before.
+pub(crate) fn too_large_warnings(project: &loopcraft_project::Project, unkept: &[(u64, Unkept)], kept: &str) -> Vec<String> {
+    let named = project.hosted().filter_map(|h| unkept.iter().find(|(uid, _)| *uid == h.uid).map(|(_, why)| (h, why)));
+    named
+        .map(|(h, why)| {
+            let why = match why {
+                Unkept::TooLarge => "its settings are too large to keep",
+                Unkept::Failed => "it failed to give its current settings",
+            };
+            format!("{}: {why} (the {kept} has the ones it was last saved with)", h.name)
+        })
+        .collect()
 }
 
 /// Gives the plugins of `to` the state they have in `from`.

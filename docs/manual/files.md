@@ -26,7 +26,10 @@ uses, which it refers to by path.
 New, Open, Recent, Revert, the demo songs and the templates replace the open project. So do a
 project file dropped on the window (or opened from the [browser](browser.md)) and a backup opened
 from File settings. With unsaved changes each of them asks first: **Save** (and then goes ahead,
-unless the save was cancelled), **Don't save** or **Cancel**.
+unless the save was cancelled or failed), **Don't save** or **Cancel**. A save that warns (an installed
+plugin whose current settings it could not keep) stops there instead: the project stays open, saved,
+with the warning in the hint bar, and choosing the command again goes ahead. This is so whether
+Save writes in place or first asks where.
 
 **Options ▸ General settings ▸ Reopen last project** starts LoopCraft on the project you last
 opened or saved instead of a new one (off unless you switch it on; a project given on the command
