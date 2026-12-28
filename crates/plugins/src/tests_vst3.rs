@@ -792,15 +792,16 @@ fn a_state_too_large_is_not_saved_in_part_and_says_so() {
 }
 
 /// A controller that fails to give its state gives no state at all, not the component's alone in
-/// place of the whole one last saved; one that has none of its own is no failure.
+/// place of the whole one last saved, and says it failed; one that has none of its own is no failure.
 #[test]
 fn a_state_its_controller_fails_to_give_is_not_saved_in_part() {
     let _module = module();
     let own = [&b"LCV3\x04\0\0\0"[..], &0.25f32.to_le_bytes()].concat();
     let whole = [&own[..], b"theirs"].concat();
     let mut failing = copy(&FAILING, &whole);
-    assert_eq!((failing.save(), failing.too_large()), (None, false));
-    assert_eq!(copy(&STATELESS, &whole).save(), Some(own));
+    assert_eq!((failing.save(), failing.too_large(), failing.failed()), (None, false, true));
+    let mut stateless = copy(&STATELESS, &whole);
+    assert_eq!((stateless.save(), stateless.failed()), (Some(own), false));
 }
 
 #[test]

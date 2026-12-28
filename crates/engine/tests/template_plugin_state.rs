@@ -20,10 +20,13 @@ const MOST: usize = loopcraft_project::hosted::MAX_STATE / 4 * 3;
 /// Whether the plugin gives no state then, as one whose own calls overflow does.
 static NONE: AtomicBool = AtomicBool::new(false);
 
+/// Whether the plugin gives no state then, as a VST3 plugin whose controller fails to give its own does.
+static FAILS: AtomicBool = AtomicBool::new(false);
+
 impl hosted::Plugin for Tweaked {
     fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {}
     fn save(&mut self) -> Option<Vec<u8>> {
-        if NONE.load(Ordering::SeqCst) {
+        if NONE.load(Ordering::SeqCst) || FAILS.load(Ordering::SeqCst) {
             return None;
         }
         Some(match LARGE.load(Ordering::SeqCst) {
@@ -33,6 +36,9 @@ impl hosted::Plugin for Tweaked {
     }
     fn too_large(&self) -> bool {
         NONE.load(Ordering::SeqCst)
+    }
+    fn failed(&self) -> bool {
+        FAILS.load(Ordering::SeqCst)
     }
 }
 
@@ -90,19 +96,21 @@ fn the_template_and_the_package_keep_an_installed_plugins_state_as_save_does() {
     let saved = root.join("saved.loopcraft");
     s.execute("file.save", &json!({"path": saved.to_str().unwrap()})).unwrap();
     let on_disk: Project = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    // Each package exported with the plugin's state of `len` bytes, and that package reopened.
+    let export = |s: &mut Session, len: usize, name: &str| {
+        LARGE.store(len, Ordering::SeqCst);
+        let path = root.join(name);
+        let answer = s.execute("file.exportZip", &json!({"path": path.to_str().unwrap()})).unwrap();
+        let mut reopened = Session::default();
+        reopened.execute("file.openZip", &json!({"path": path.to_str().unwrap()})).unwrap();
+        (answer, reopened)
+    };
     // A state just as large as fits: the package keeps it whole, and says nothing.
-    LARGE.store(MOST, Ordering::SeqCst);
-    let most = root.join("most.zip");
-    let at_most = s.execute("file.exportZip", &json!({"path": most.to_str().unwrap()})).unwrap();
-    let mut most_reopened = Session::default();
-    most_reopened.execute("file.openZip", &json!({"path": most.to_str().unwrap()})).unwrap();
+    let (at_most, most_reopened) = export(&mut s, MOST, "most.zip");
     // A state too large to keep, by one or two bytes the padding of its base64 takes past the cap:
-    // each file says so, and has the one the project kept.
-    let large = root.join("large.zip");
-    LARGE.store(MOST + 2, Ordering::SeqCst);
-    let two_over = s.execute("file.exportZip", &json!({"path": large.to_str().unwrap()})).unwrap();
-    LARGE.store(MOST + 1, Ordering::SeqCst);
-    let exported = s.execute("file.exportZip", &json!({"path": large.to_str().unwrap()})).unwrap();
+    // each package says so, and has the one the project kept.
+    let (one_over, one_reopened) = export(&mut s, MOST + 1, "one-over.zip");
+    let (two_over, two_reopened) = export(&mut s, MOST + 2, "two-over.zip");
     let again = s.execute("file.save", &json!({})).unwrap();
     let version = s.execute("file.saveNewVersion", &json!({})).unwrap();
     let template = s.execute("file.saveAsTemplate", &json!({"name": "Too large"})).unwrap();
@@ -110,19 +118,25 @@ fn the_template_and_the_package_keep_an_installed_plugins_state_as_save_does() {
     let none = s.execute("file.save", &json!({"path": saved.to_str().unwrap()})).unwrap();
     NONE.store(false, Ordering::SeqCst);
     let resaved: Project = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
-    let mut reopened = Session::default();
+    // A plugin that fails to give its state: the package names it, and has the one the project kept.
+    FAILS.store(true, Ordering::SeqCst);
+    let (failing, failing_reopened) = export(&mut s, 0, "failing.zip");
+    FAILS.store(false, Ordering::SeqCst);
     LARGE.store(0, Ordering::SeqCst);
-    reopened.execute("file.openZip", &json!({"path": large.to_str().unwrap()})).unwrap();
     let _ = std::fs::remove_dir_all(&root);
 
     assert_eq!(at_most["warnings"], json!([]), "a state just as large as fits is kept");
-    assert_eq!(kept(&most_reopened.project).map(|state| state.len()), Some(MOST), "reopening keeps it whole");
-    for answer in [two_over, exported, again, version, template, none] {
+    assert_eq!(kept(&most_reopened.project), Some(vec![0; MOST]), "reopening keeps it whole");
+    for answer in [one_over, two_over, again, version, template, none] {
         let warnings = answer["warnings"].as_array().unwrap_or_else(|| panic!("no warning: {answer}"));
         assert!(warnings.len() == 1 && warnings[0].as_str().unwrap().starts_with("Synth: its settings are too large"), "{warnings:?}");
     }
+    let warnings = failing["warnings"].as_array().unwrap_or_else(|| panic!("no warning: {failing}"));
+    assert!(warnings.len() == 1 && warnings[0].as_str().unwrap().starts_with("Synth: it failed to give"), "{warnings:?}");
     assert_eq!(kept(&resaved), kept(&on_disk), "Save keeps the settings it had");
-    assert_eq!(kept(&reopened.project), kept(&on_disk), "the settings it was last saved with");
+    for reopened in [one_reopened, two_reopened, failing_reopened] {
+        assert_eq!(kept(&reopened.project), kept(&on_disk), "the settings it was last saved with");
+    }
     assert_eq!(kept(&on_disk), Some(b"tweaked".to_vec()), "Save keeps what is heard");
     assert_eq!(kept(&fresh.project), kept(&on_disk), "the template keeps what is heard, as Save does");
     assert_eq!(kept(&unzipped.project), kept(&on_disk), "the package keeps what is heard, as Save does");

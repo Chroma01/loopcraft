@@ -112,6 +112,15 @@ pub struct Change {
     pub value: f32,
 }
 
+/// Why a loaded copy's state was not kept ([`Hosts::store_or_name`]): the project has the one it held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unkept {
+    /// It is more than a project keeps ([`loopcraft_project::hosted::MAX_STATE`]).
+    TooLarge,
+    /// The plugin failed to give it ([`Plugin::failed`]).
+    Failed,
+}
+
 /// One loaded copy of an installed plugin, as the render plays it.
 pub trait Plugin: Send {
     /// One block. An instrument plays `notes` into `l` and `r`, which come in as silence; an
@@ -131,6 +140,11 @@ pub trait Plugin: Send {
     /// Whether it last gave no state because that is more than a project keeps
     /// ([`loopcraft_project::hosted::MAX_STATE`]).
     fn too_large(&self) -> bool {
+        false
+    }
+    /// Whether it last gave no state because the plugin's own state call failed (not because it
+    /// has none to give).
+    fn failed(&self) -> bool {
         false
     }
     /// What reads its state as [`Plugin::save`] does without holding the copy's lock: a plugin's
@@ -402,16 +416,18 @@ impl Hosts {
         self.store_or_name(project).0
     }
 
-    /// [`Hosts::store`], which also answers the uids of the copies whose state is more than a
-    /// project keeps ([`loopcraft_project::hosted::MAX_STATE`]): their entries stay as they are.
-    pub fn store_or_name(&self, project: &mut Project) -> (usize, Vec<u64>) {
+    /// [`Hosts::store`], which also answers the uids of the copies whose state it could not keep,
+    /// and why ([`Unkept`]): their entries stay as they are.
+    pub fn store_or_name(&self, project: &mut Project) -> (usize, Vec<(u64, Unkept)>) {
         let (mut changed, mut too_large) = (0, Vec::new());
         for entry in project.hosted_mut() {
             let Some((_, shared)) = self.live.get(&entry.uid).filter(|(was, _)| was.is(entry)) else { continue };
             let mut plugin = lock(shared);
             let Some(state) = plugin.save() else {
                 if plugin.too_large() {
-                    too_large.push(entry.uid);
+                    too_large.push((entry.uid, Unkept::TooLarge));
+                } else if plugin.failed() {
+                    too_large.push((entry.uid, Unkept::Failed));
                 }
                 continue;
             };
@@ -421,7 +437,7 @@ impl Hosts {
                 changed += usize::from(entry.state != before);
             } else {
                 entry.state = before;
-                too_large.push(entry.uid);
+                too_large.push((entry.uid, Unkept::TooLarge));
             }
         }
         (changed, too_large)

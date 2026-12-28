@@ -855,6 +855,8 @@ pub struct Instance {
     latency: AtomicU32,
     /// Its state was too large when last asked for ([`Instance::save`]).
     too_large: AtomicBool,
+    /// Its component or controller failed to give its state when last asked ([`Instance::save`]).
+    failed: AtomicBool,
     editor: Mutex<Option<Editor>>,
     /// Its parameters as its controller described them once set up, by id, and the value (0..1)
     /// each had then.
@@ -942,6 +944,7 @@ impl Instance {
             crashed: AtomicU32::new(0),
             latency: AtomicU32::new(0),
             too_large: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
             editor: Mutex::new(None),
             params: Vec::new(),
             values: Vec::new(),
@@ -1125,9 +1128,12 @@ impl Instance {
 
     /// Its state as it saves it: the component's, then a separate controller's. Main thread. None,
     /// with `too_large` set, where either is more than a state may be: a part of it is not its state.
-    /// None too where either fails, but for a controller that has no state of its own.
+    /// None too, with `failed` set, where either fails, but for a controller that has no state of
+    /// its own.
     pub fn save(&self) -> Option<Vec<u8>> {
         self.too_large.store(false, Ordering::Release);
+        self.failed.store(false, Ordering::Release);
+        let failed = || self.failed.store(true, Ordering::Release);
         // The bytes, or what it answered instead; None where it crashed or gave too much.
         let state = |save: &dyn Fn(*mut IBStream) -> tresult| -> Option<Result<Vec<u8>, tresult>> {
             let stream = Stream::of(Vec::new());
@@ -1138,18 +1144,31 @@ impl Instance {
                 self.too_large.store(true, Ordering::Release);
                 return None;
             }
-            let saved = saved.ok()?;
+            let Ok(saved) = saved else {
+                failed();
+                return None;
+            };
             Some(if saved == kResultOk { Ok(stream.bytes.take()) } else { Err(saved) })
         };
         let component = &self.component;
         // SAFETY: the component's own state call, into our stream.
-        let own = state(&|s| unsafe { component.getState(s) })?.ok()?;
+        let own = match state(&|s| unsafe { component.getState(s) })? {
+            Ok(bytes) => bytes,
+            Err(answer) if answer == kNotImplemented => return None,
+            Err(_) => {
+                failed();
+                return None;
+            }
+        };
         let theirs = match self.controller.as_ref().filter(|_| self.separate) {
             // SAFETY: as above, for the controller.
             Some(controller) => match state(&|s| unsafe { controller.getState(s) })? {
                 Ok(bytes) => bytes,
                 Err(answer) if answer == kNotImplemented => Vec::new(),
-                Err(_) => return None,
+                Err(_) => {
+                    failed();
+                    return None;
+                }
             },
             None => Vec::new(),
         };
@@ -1597,6 +1616,10 @@ impl Played for Vst3 {
 
     fn too_large(&self) -> bool {
         self.instance.as_ref().is_some_and(|instance| instance.too_large.load(Ordering::Acquire))
+    }
+
+    fn failed(&self) -> bool {
+        self.instance.as_ref().is_some_and(|instance| instance.failed.load(Ordering::Acquire))
     }
 
     fn saver(&self) -> Option<Saver> {
