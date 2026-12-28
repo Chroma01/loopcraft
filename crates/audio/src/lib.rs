@@ -1320,10 +1320,14 @@ impl Renderer {
         (out.notes, out.sync) = (notes, sync);
     }
 
-    /// The notes that sound on the MIDI output end now: another port takes its place, and their
-    /// ends are for the one that sounds them.
-    pub fn end_midi_notes(&mut self) {
-        self.midi_out.silence(0.0);
+    /// Before another port takes the MIDI output's place: the sync pauses (no start or clock until
+    /// [`Renderer::pause_midi_sync`] lifts it with the new port open), the notes the old port
+    /// sounds end, and all the renderer holds for it goes to `send` now, even while audio
+    /// callbacks run: a callback after the switch would hand it to the new port. While a patch
+    /// waits ([`Renderer::hold_midi`]), what was noted since it was queued is for the port the
+    /// patch goes to, and stays until the patch has gone ([`Renderer::midi_patched`]).
+    pub fn leave_midi_port(&mut self, send: impl FnMut(&midiout::Outgoing)) {
+        self.midi_out.leave_port(send);
     }
 
     /// Another port took the MIDI output's place (or the same one was opened again), and what
@@ -1366,7 +1370,11 @@ impl Renderer {
     /// ([`Renderer::midi_patched`]), or after a quarter of a second without it.
     pub fn hold_midi(&mut self) {
         if !self.playing {
-            self.midi_out.hold = (self.sample_rate / 4.0) as usize;
+            let out = &mut self.midi_out;
+            if out.hold == 0 {
+                out.held_from = out.out.len();
+            }
+            out.hold = out.hold.max((self.sample_rate / 4.0) as usize);
         }
     }
 
@@ -1397,6 +1405,7 @@ impl Renderer {
     pub fn drain_midi_now(&mut self, send: impl FnMut(&midiout::Outgoing)) {
         self.midi_out.out.iter().for_each(send);
         self.midi_out.out.clear();
+        self.midi_out.held_from = 0;
     }
 
     /// Notes, at `now` on the caller's clock, whether a callback has drained since the last look

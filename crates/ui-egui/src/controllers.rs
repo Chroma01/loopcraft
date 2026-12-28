@@ -121,18 +121,14 @@ impl LoopcraftApp {
         self.session.with_renderer(|r| r.drain_midi_unheard(now, |o| settings.midi_send(o.message())));
     }
 
-    /// Before another port opens: the sync pauses (no callback starts it or sends its clock until
-    /// [`crate::settings::apply_midi_output`] lifts the pause), the notes that sound on the open
-    /// port end, and all the renderer holds for that port goes there now, even while audio
-    /// callbacks run: a callback after the switch would hand it to the new port. What the output
-    /// still holds for the old port, it sends or lets go of as that closes ([`crate::midi::MidiOutputHost::open`]).
+    /// Before another port opens: what the renderer holds for the open port goes there now
+    /// (`Renderer::leave_midi_port`: the sync pauses until [`crate::settings::apply_midi_output`]
+    /// lifts it, and the notes the port sounds end), but what waits for a patch queued for the
+    /// new port stays for it. What the output still holds for the old port, it sends or lets go
+    /// of as that closes ([`crate::midi::MidiOutputHost::open`]).
     pub(crate) fn release_midi_notes(&mut self) {
         let settings = &mut self.settings;
-        self.session.with_renderer(|r| {
-            r.pause_midi_sync(true);
-            r.end_midi_notes();
-            r.drain_midi_now(|o| settings.midi_send(o.message()));
-        });
+        self.session.with_renderer(|r| r.leave_midi_port(|o| settings.midi_send(o.message())));
     }
 }
 
@@ -1119,6 +1115,40 @@ midi.programChange {"program":21}"#;
         assert!(a.first() == Some(&0xFA) && a.last() == Some(&0xFC), "started and stopped: {a:02X?}");
         assert_eq!(b.get(..2), Some(&[0xF2, 0xFB][..]), "the position, then continue: {b:02X?}");
         assert!(!b.contains(&0xFC), "never stopped: {b:02X?}");
+    }
+
+    #[test]
+    fn playback_that_waits_for_a_new_ports_patch_goes_to_that_port_after_it() {
+        let ports = Ports::new();
+        let sent = ports.sent.clone();
+        let mut rig = crate::rig::Rig::hosted(Session::default(), 1.0 / 60.0, move |mut app| {
+            app.attach_midi_output(Box::new(ports));
+            app
+        });
+        rig.run("note.add", json!({"channel": 0, "start": 0, "key": 60, "len": 96, "vel": 1.0}));
+        rig.run("options.set", json!({"midi_output_port": "A"}));
+        rig.run("options.midiOutput", json!({"on": true}));
+        rig.run("options.midiSync", json!({"on": true}));
+        let audio = rig.h.state_mut().session.renderer.clone();
+        // A callback of 512 frames, well inside the quarter second a patch holds playback for.
+        let callback = |port: &str| {
+            let mut r = audio.lock().unwrap();
+            r.render(&mut [0.0; 1024]);
+            r.drain_midi(|o| sent.borrow_mut().push((port.into(), o.message().to_vec())));
+        };
+        sent.borrow_mut().clear();
+        // One script picks B, patches it and plays; a callback renders before the frontend opens B.
+        let script = "options.set {\"midi_output_port\":\"B\"}\nmidi.programChange {\"program\":19}\ntransport.play {}";
+        rig.h.state_mut().session.execute("script.run", &json!({"text": script})).unwrap();
+        callback("A");
+        rig.frames(1);
+        callback("B");
+        let to = |port: &str| sent.borrow().iter().filter(|(p, _)| p == port).map(|(_, m)| m[0]).collect::<Vec<_>>();
+        let (a, b) = (to("A"), to("B"));
+        assert!(a.is_empty(), "nothing of the new playback on the old port: {a:02X?}");
+        assert_eq!(b.first(), Some(&0xC0), "the patch first: {b:02X?}");
+        assert!(b.contains(&0xFA) && b.contains(&0x90), "then the start and the first note: {b:02X?}");
+        assert!(!b.contains(&0xFC) && !b.contains(&0x80), "neither stopped nor let go: {b:02X?}");
     }
 
     #[test]

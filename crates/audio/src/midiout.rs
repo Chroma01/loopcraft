@@ -113,6 +113,9 @@ pub(crate) struct MidiOut {
     /// Frames of the render calls to come in which nothing is handed over ([`MidiOut::drain`]):
     /// a patch for the port is still to go before it.
     pub hold: usize,
+    /// While [`MidiOut::hold`] lasts, how many messages at the front of the list were noted before
+    /// the patch was queued: they are the open port's, and the rest the patch's port's.
+    pub held_from: usize,
     /// Ticks played since the last clock, while the clock goes out.
     since: f64,
     /// The song tick the last stretch played up to: one that starts before it moved back (a wrap).
@@ -150,6 +153,7 @@ impl MidiOut {
             parked: None,
             paused: false,
             hold: 0,
+            held_from: 0,
             since: 0.0,
             reached: 0.0,
             ppq: f64::from(ppq.max(1)),
@@ -345,6 +349,7 @@ impl MidiOut {
             }
         }
         self.out.clear();
+        self.held_from = 0;
         self.tail = last.saturating_sub(call);
     }
 
@@ -444,8 +449,28 @@ impl MidiOut {
     /// While `on`, the port is being replaced: the sync is restarted and sends nothing, not even
     /// a start, until it is switched off again with the new port in place.
     pub fn pause(&mut self, on: bool) {
-        self.restart();
+        if on || self.paused {
+            self.restart();
+        }
         self.paused = on;
+    }
+
+    /// Before another port takes this one's place: the sync pauses ([`MidiOut::pause`]), the
+    /// notes the port sounds end, and all that is noted for it goes to `send` now. While a patch
+    /// for the next port waits ([`MidiOut::hold`]), what was noted since it was queued is that
+    /// port's: it stays as it is, the sync rolling on, until the patch has gone, however long the
+    /// port takes to open. Only what came before goes to the old port.
+    pub fn leave_port(&mut self, mut send: impl FnMut(&Outgoing)) {
+        let before = if self.hold > 0 {
+            self.hold = usize::MAX;
+            self.held_from.min(self.out.len())
+        } else {
+            self.pause(true);
+            self.silence(0.0);
+            self.out.len()
+        };
+        self.out.drain(..before).for_each(|o| send(&o));
+        self.held_from = 0;
     }
 
     /// The playhead was put on song tick `pos` with the song stopped: the devices that follow are

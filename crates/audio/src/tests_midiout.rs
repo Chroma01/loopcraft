@@ -420,6 +420,34 @@ fn the_sync_sends_nothing_while_its_port_is_replaced() {
 }
 
 #[test]
+fn what_waits_for_a_patch_stays_for_the_port_it_goes_to_and_what_came_before_goes_to_the_old_one() {
+    let mut r = Renderer::new(Arc::new(Project { tempo: 120.0, ..Project::default() }), Arc::new(SampleBank::new()), SR as f32);
+    r.set_midi_out(false, true);
+    let turn = |r: &mut Renderer, frames: usize| {
+        r.render(&mut vec![0.0; 2 * frames]);
+        let mut out = Vec::new();
+        r.drain_midi(|o| out.push(o.message().to_vec()));
+        out
+    };
+    r.play();
+    turn(&mut r, 7000);
+    // Stopped between two callbacks, a patch is queued for the next port and the song plays again.
+    r.stop();
+    r.hold_midi();
+    r.play();
+    assert!(turn(&mut r, 512).is_empty(), "held for the patch");
+    let mut old = Vec::new();
+    r.leave_midi_port(|o| old.push(o.message().to_vec()));
+    assert_eq!(old, [vec![0xFC], vec![0xF2, 0, 0]], "the old port only gets its stop, and where it stopped");
+    r.pause_midi_sync(false);
+    assert!(turn(&mut r, 512).is_empty(), "held while the port opens, however long");
+    r.midi_patched();
+    let new = turn(&mut r, 512);
+    assert_eq!(new[..2], [vec![0xFA], vec![0xF8]], "{new:?}");
+    assert!(!new.contains(&vec![0xFC]), "{new:?}");
+}
+
+#[test]
 fn the_sync_starts_on_the_sixteenth_a_marker_it_plays_through_lies_on() {
     // At 130 BPM from tick 90, the stretch that reaches the recording marker at tick 96 runs a hair
     // past it: the song position (sixteenth 4) and continue still go there, not a sixteenth later.
