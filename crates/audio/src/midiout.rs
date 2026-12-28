@@ -108,6 +108,8 @@ pub(crate) struct MidiOut {
     waiting: Option<f64>,
     /// Stopped: the sixteenth the devices that follow were last told the song is at.
     parked: Option<u16>,
+    /// The port is being replaced: the sync sends nothing ([`MidiOut::pause`]).
+    paused: bool,
     /// Frames of the render calls to come in which nothing is handed over ([`MidiOut::drain`]):
     /// a patch for the port is still to go before it.
     pub hold: usize,
@@ -146,6 +148,7 @@ impl MidiOut {
             rolling: false,
             waiting: None,
             parked: None,
+            paused: false,
             hold: 0,
             since: 0.0,
             reached: 0.0,
@@ -438,11 +441,18 @@ impl MidiOut {
         self.parked = None;
     }
 
+    /// While `on`, the port is being replaced: the sync is restarted and sends nothing, not even
+    /// a start, until it is switched off again with the new port in place.
+    pub fn pause(&mut self, on: bool) {
+        self.restart();
+        self.paused = on;
+    }
+
     /// The playhead was put on song tick `pos` with the song stopped: the devices that follow are
     /// told the sixteenth at or after it, where a continue would find them. Moved again before
     /// that is handed over, only the last place goes.
     pub fn located(&mut self, pos: f64) {
-        if !self.sync || !pos.is_finite() {
+        if !self.sync || self.paused || !pos.is_finite() {
             return;
         }
         let sixteenths = (pos / (self.ppq / 4.0) - 1e-6).ceil().clamp(0.0, 16383.0) as u16;
@@ -468,7 +478,7 @@ impl MidiOut {
     /// where the stretch ends though its last frame may run a hair past it: a clock on it goes
     /// where a loop comes round, and not at all if the song stops or jumps there.
     pub fn moved(&mut self, frame: usize, n: usize, pos: f64, tps: f64, until: f64) {
-        if !self.sync {
+        if !self.sync || self.paused {
             self.halt(frame as f64);
             return;
         }
@@ -480,13 +490,16 @@ impl MidiOut {
             self.waiting = Some((pos / sixteenth - 1e-6).ceil().max(0.0) * sixteenth);
         }
         let ticks = n as f64 * tps;
+        // Within half a frame before `until` is on it: the playhead and the clock add up errors of
+        // their own over a long song, and both clocks and the ticks a stretch ends on are whole.
+        let until = until - (tps / 2.0).min(0.5);
         let moved_back = pos < self.reached - 1e-6;
         self.reached = pos + ticks;
         let mut from = 0.0;
         if let Some(at) = self.waiting {
             // A song that wrapped (or was moved past it) before reaching it goes on from where it landed.
             let at = if at < pos - 1e-6 || moved_back { (pos / sixteenth - 1e-6).ceil().max(0.0) * sixteenth } else { at };
-            if at - pos >= ticks || at >= until - 1e-9 {
+            if at - pos >= ticks || at >= until {
                 self.waiting = Some(at);
                 return;
             }
@@ -513,7 +526,7 @@ impl MidiOut {
         // Room stays for the note offs of the notes that sound, as for a note on.
         let sent = self.held.iter().filter(|h| h.sent).count();
         let last = ticks.min(until - pos);
-        while due < last - 1e-9 {
+        while due < last {
             self.push(frame as f64 + due / tps, &[CLOCK], SPARE + sent);
             due += every;
         }
