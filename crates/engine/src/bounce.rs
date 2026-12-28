@@ -666,13 +666,15 @@ fn taken_among(own: &[String], typed: &str) -> Option<String> {
     taken_in(&Disk(templates_dir()?), own, typed)
 }
 
-/// [`taken_among`] in `folder`. The file the file system itself opens for the name, as typed and
-/// then as saving makes it, always wins (whatever it tells apart: `Å` from `Å`, `Café` from a
-/// decomposed `Café`). Only where there is none is a listed template that is the same once accents
-/// are composed (in the case typed first) or case is folded taken.
+/// [`taken_among`] in `folder`. The file the file system itself opens for the name always wins
+/// (whatever it tells apart: `Å` from `Å`, `Café` from a decomposed `Café`): as typed, where that
+/// is a name saving could have made (the same as [`template_name`] once composed), then as saving
+/// makes it. Only where there is none is a listed template that is the same once accents are
+/// composed (in the case typed first) or case is folded taken.
 fn taken_in(folder: &impl Folder, own: &[String], typed: &str) -> Option<String> {
     let name = template_name(typed);
-    let opened = [safe_name(typed), name.clone()].into_iter().find_map(|stem| folder.opens(&format!("{stem}.{PROJECT_EXTENSION}")));
+    let as_typed = (composed(typed) == name).then(|| typed.to_string());
+    let opened = as_typed.into_iter().chain([name.clone()]).find_map(|stem| folder.opens(&format!("{stem}.{PROJECT_EXTENSION}")));
     let listed = || own.iter().find(|own| composed(own) == name).or_else(|| own.iter().find(|own| folded(own) == folded(&name)));
     opened.or_else(|| listed().map(|own| format!("{own}.{PROJECT_EXTENSION}")))
 }
@@ -1290,6 +1292,11 @@ mod tests {
         // Opened nowhere (a folder that tells them apart): the listed one the same once composed.
         let folder = StandIn(vec![format!("Cafe\u{301}.{ext}")], |name| name.to_string());
         assert_eq!(taken_in(&folder, &listed, "caf\u{e9}"), Some(format!("Cafe\u{301}.{ext}")));
+        // Both accent forms and `Cafe_` in such a folder: each spelling is its own file.
+        let spellings = ["Cafe\u{301}", "Caf\u{e9}", "Cafe_"];
+        let folder = StandIn(spellings.iter().map(|own| format!("{own}.{ext}")).collect(), |name| name.to_string());
+        let listed = spellings.map(str::to_string);
+        assert_eq!(spellings.map(|typed| taken_in(&folder, &listed, typed)), spellings.map(|own| Some(format!("{own}.{ext}"))));
         assert_eq!(stem(&format!("my.song.{ext}")), "my.song");
     }
 
@@ -1312,13 +1319,19 @@ mod tests {
         assert_eq!(other, [alike[0].then_some(mixing), alike[1].then_some(cafe)]);
     }
 
-    /// Where a folder tells them apart, `Å` (U+212B) and `Å` (U+00C5) are two templates: each name
-    /// opens and replaces its own, and leaves the other alone.
+    /// Where a folder tells them apart, `Å` (U+212B) and `Å` (U+00C5) are two templates, and so are
+    /// a decomposed `Café` and a composed one: each name opens and replaces its own, and leaves the
+    /// other alone.
     #[test]
     fn a_template_spelled_exactly_as_typed_is_the_one_opened_and_replaced() {
+        for names in [["\u{212b}", "\u{c5}"], ["Cafe\u{301}", "Caf\u{e9}"]] {
+            spelled_exactly_as_typed(names);
+        }
+    }
+
+    fn spelled_exactly_as_typed(names: [&str; 2]) {
         let dir = templates_dir().unwrap();
         std::fs::create_dir_all(&dir).unwrap();
-        let names = ["\u{212b}", "\u{c5}"];
         let files = names.map(|name| dir.join(format!("{name}.{PROJECT_EXTENSION}")));
         let mut s = Session::default();
         for (file, bpm) in files.iter().zip([90.0, 140.0]) {

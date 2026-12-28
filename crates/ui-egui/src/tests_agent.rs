@@ -921,6 +921,9 @@ fn replace_writes_a_template_spelled_with_a_decomposed_accent_in_its_own_file() 
     rig.run("transport.tempo", json!({"bpm": 87}));
     rig.run("file.saveAsTemplate", json!({"name": "first"}));
     std::fs::rename(templates.join(format!("first.{}", loopcraft_engine::PROJECT_EXTENSION)), &file).unwrap();
+    // `Cafe_`, what the decomposed name becomes once cleaned as it is typed, is another template.
+    let cleaned = templates.join(format!("Cafe_.{}", loopcraft_engine::PROJECT_EXTENSION));
+    std::fs::write(&cleaned, b"mine").unwrap();
     rig.run("transport.tempo", json!({"bpm": 120}));
     choose(&mut rig, &["menu.file", "menu.file.saveAsTemplate"]);
     rig.text("caf\u{e9}");
@@ -928,7 +931,10 @@ fn replace_writes_a_template_spelled_with_a_decomposed_accent_in_its_own_file() 
     assert!(rig.has("confirm.replace"), "{}", rig.app().status);
     rig.click("confirm.replace");
     let tempo = bounce::own_template(decomposed).map(|project| project.tempo);
-    assert_eq!((bounce::templates(), tempo), (vec![decomposed.to_string()], Some(120.0)), "{}", rig.app().status);
+    let mut expected = vec![decomposed.to_string(), "Cafe_".to_string()];
+    expected.sort_by_key(|n| n.to_lowercase());
+    assert_eq!((bounce::templates(), tempo), (expected, Some(120.0)), "{}", rig.app().status);
+    assert_eq!(std::fs::read(&cleaned).unwrap(), b"mine");
     let _ = std::fs::remove_dir_all(dir);
 }
 
