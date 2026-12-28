@@ -932,11 +932,24 @@ mod tests {
         master: Master,
         now: f64,
         sent: Rc<RefCell<Vec<Delivery>>>,
+        /// An audio callback that runs while a port opens and while the ports are listed, sending
+        /// what it drains to the open port (nowhere while none is).
+        audio: Option<std::sync::Arc<std::sync::Mutex<loopcraft_audio::Renderer>>>,
     }
 
     impl Ports {
         fn new() -> Self {
-            Self { open: String::new(), master: Master::new(PPQ), now: 0.0, sent: Rc::default() }
+            Self { open: String::new(), master: Master::new(PPQ), now: 0.0, sent: Rc::default(), audio: None }
+        }
+
+        fn callback(&self) {
+            let Some(Ok(mut r)) = self.audio.as_ref().map(|a| a.lock()) else { return };
+            r.render(&mut [0.0; 48_000]);
+            r.drain_midi(|o| {
+                if !self.open.is_empty() {
+                    self.sent.borrow_mut().push((self.open.clone(), o.message().to_vec()));
+                }
+            });
         }
 
         fn advance_to_deadline(&mut self) {
@@ -949,10 +962,14 @@ mod tests {
 
     impl MidiOutputHost for Ports {
         fn ports(&self) -> Vec<String> {
+            self.callback();
             vec!["A".into(), "B".into()]
         }
 
         fn open(&mut self, port: &str) -> Result<(), String> {
+            // Closed while the new one connects.
+            self.open.clear();
+            self.callback();
             self.open = port.into();
             Ok(())
         }
@@ -1045,6 +1062,31 @@ midi.programChange {"program":21}"#;
         let (a, b) = (on("A"), on("B"));
         assert!(a.first() == Some(&0xFA) && a.contains(&0xF8) && a.last() == Some(&0xFC), "started and stopped: {a:02X?}");
         assert_eq!(b.get(..3), Some(&[0xF2, 0xFB, 0xF8][..]), "the position, continue, then the clock: {b:02X?}");
+    }
+
+    #[test]
+    fn audio_callbacks_while_a_port_opens_send_it_no_clock_before_its_continue() {
+        let ports = Ports::new();
+        let sent = ports.sent.clone();
+        let mut rig = crate::rig::Rig::hosted(Session::default(), 1.0 / 60.0, move |mut app| {
+            let mut ports = ports;
+            ports.audio = Some(app.session.renderer.clone());
+            app.attach_midi_output(Box::new(ports));
+            app
+        });
+        rig.run("options.set", json!({"midi_output_port": "A"}));
+        rig.run("options.midiSync", json!({"on": true}));
+        rig.h.state_mut().session.execute("transport.play", &json!({})).unwrap();
+        rig.h.state_mut().session.with_renderer(|r| r.render(&mut [0.0; 48_000]));
+        rig.frames(1);
+        // A second of audio plays while B connects (closed) and again while the ports are listed.
+        rig.run("options.set", json!({"midi_output_port": "B"}));
+        rig.h.state_mut().session.with_renderer(|r| r.render(&mut [0.0; 48_000]));
+        // (No callback comes after it: the frames send what it rendered once they have waited.)
+        rig.frames(180);
+        let b: Vec<_> = sent.borrow().iter().filter(|(p, m)| p == "B" && m[0] >= 0xF0).map(|(_, m)| m[0]).collect();
+        assert_eq!(b.get(..3), Some(&[0xF2, 0xFB, 0xF8][..]), "the position, continue, then the clock: {b:02X?}");
+        assert!(!b.contains(&0xFC), "never stopped: {b:02X?}");
     }
 
     #[test]

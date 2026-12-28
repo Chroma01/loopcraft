@@ -237,18 +237,20 @@ pub(crate) fn apply_midi_output(app: &mut LoopcraftApp, port: &str) {
     if app.settings.midi_out_applied.as_deref() == Some(port) {
         return;
     }
+    // No audio callback starts the sync or sends its clock until the new port is in place and listed.
+    app.session.with_renderer(|r| r.pause_midi_sync(true));
     app.release_midi_notes();
-    let Some(midi) = app.settings.midi_out.as_mut() else { return };
-    app.session.controllers.available_output = match midi.open(port) {
-        Ok(()) => midi.ports().into_iter().find(|name| !port.is_empty() && name == port),
-        Err(e) => {
-            app.status = format!("MIDI output: {e}");
-            None
-        }
-    };
-    // An audio callback may have started the sync again while the port was opened, on the old one.
-    app.session.with_renderer(|r| r.restart_midi_sync());
-    app.settings.midi_out_applied = Some(port.to_owned());
+    if let Some(midi) = app.settings.midi_out.as_mut() {
+        app.session.controllers.available_output = match midi.open(port) {
+            Ok(()) => midi.ports().into_iter().find(|name| !port.is_empty() && name == port),
+            Err(e) => {
+                app.status = format!("MIDI output: {e}");
+                None
+            }
+        };
+        app.settings.midi_out_applied = Some(port.to_owned());
+    }
+    app.session.with_renderer(|r| r.pause_midi_sync(false));
 }
 
 /// Tone expiry, then once per prefs revision the autosave interval, the MIDI in and out opening

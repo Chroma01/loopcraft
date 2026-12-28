@@ -1312,6 +1312,13 @@ impl Renderer {
         self.midi_out.restart();
     }
 
+    /// While `on`, the MIDI output's port is being replaced: the sync stops on the old one and
+    /// sends nothing (no start, no clock) until this is switched off with the new port open, and
+    /// then begins there as [`Renderer::restart_midi_sync`] does.
+    pub fn pause_midi_sync(&mut self, on: bool) {
+        self.midi_out.pause(on);
+    }
+
     /// Hands over what the MIDI output is to send, in order, each `at` frames into the last
     /// [`Renderer::render`] (0 for what came between calls): a host that drains it after each call
     /// sends each one that many frames after the block's own time. Like the metronome, each is

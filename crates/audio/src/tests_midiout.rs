@@ -331,6 +331,32 @@ fn no_clock_goes_out_where_the_song_stops_or_jumps() {
 }
 
 #[test]
+fn no_clock_goes_out_where_the_song_stops_after_minutes_of_small_blocks() {
+    // The playhead and the clock add up small errors of their own over thousands of blocks.
+    for (tempo, tick) in [(120.0, 12_288), (140.0, 9216)] {
+        let mut p = Project { tempo, markers: vec![Marker { tick, kind: MarkerKind::Stop, ..Marker::default() }], ..Project::default() };
+        let source = ClipSource::Pattern { index: 0 };
+        p.clips = vec![Clip { track: 0, start: 0, len: 2 * tick, offset: 0, source, muted: false, group: 0, audio: Default::default() }];
+        let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), SR as f32);
+        r.mode = PlayMode::Song;
+        r.set_midi_out(false, true);
+        r.play();
+        let (mut clocks, mut stopped) = (0, false);
+        let mut block = vec![0.0; 2 * 256];
+        while !stopped && clocks <= tick as usize {
+            r.render(&mut block);
+            r.drain_midi(|o| match o.message() {
+                [0xF8] if !stopped => clocks += 1,
+                [0xFC] => stopped = true,
+                _ => {}
+            });
+        }
+        assert!(stopped, "{tempo} BPM");
+        assert_eq!(clocks, tick as usize / 4, "{tempo} BPM");
+    }
+}
+
+#[test]
 fn the_clock_at_a_loops_end_goes_where_the_loop_comes_round() {
     // A bar of 384 ticks at 130 BPM is 88615.4 frames, played as 88616.
     let mut r = Renderer::new(Arc::new(Project { tempo: 130.0, ..Project::default() }), Arc::new(SampleBank::new()), SR as f32);
@@ -368,6 +394,29 @@ fn a_port_opened_again_is_told_where_the_song_is_before_the_next_clock() {
     r.restart_midi_sync();
     r.seek(96.0);
     assert_eq!(turn(&mut r, 100), [vec![0xF2, 4, 0]]);
+}
+
+#[test]
+fn the_sync_sends_nothing_while_its_port_is_replaced() {
+    let mut r = Renderer::new(Arc::new(Project { tempo: 120.0, ..Project::default() }), Arc::new(SampleBank::new()), SR as f32);
+    r.set_midi_out(false, true);
+    let turn = |r: &mut Renderer, frames: usize| {
+        r.render(&mut vec![0.0; 2 * frames]);
+        let mut out = Vec::new();
+        r.drain_midi(|o| out.push(o.message().to_vec()));
+        out
+    };
+    r.play();
+    turn(&mut r, 7000);
+    // The old port is stopped, then whole sixteenths go by with nothing at all, not even a start.
+    r.pause_midi_sync(true);
+    assert_eq!(turn(&mut r, 20_000), [vec![0xFC]]);
+    r.seek(96.0);
+    assert!(turn(&mut r, 20_000).is_empty());
+    r.pause_midi_sync(false);
+    let out = turn(&mut r, 7000);
+    assert_eq!(out[0][0], 0xF2, "{out:?}");
+    assert_eq!(out[1..3], [vec![0xFB], vec![0xF8]], "{out:?}");
 }
 
 #[test]
