@@ -465,6 +465,14 @@ pub(crate) fn check(s: &mut Session) {
     }
 }
 
+/// Drops the edits, gain envelope, marks and selection: the project they were made in goes.
+pub(crate) fn forget(s: &mut Session) {
+    let editor = &s.view.audio_editor;
+    s.view.audio_editor = editor.on(editor.channel, editor.pad);
+    s.editing.work = None;
+    mirror(s);
+}
+
 /// Starts the editor afresh on a sample whose file is in `paths`, as on another sample, and drops
 /// the edits of any of them: its edits, gain envelope, marks and selection were made on audio the
 /// file no longer holds (a package unpacked again where one was), and [`check`] sees the same path.
@@ -491,9 +499,29 @@ impl Session {
         audio(self, i, editor.pad).ok()
     }
 
-    /// Whether the editor has edits or a gain envelope not yet applied.
+    /// Whether the editor has edits or a gain envelope not yet applied. (An envelope over no audio,
+    /// once an undo took the sample back, is none.)
     pub fn editor_pending(&self) -> bool {
-        self.editing.work.as_ref().is_some_and(Work::has_edits) || !self.view.audio_editor.envelope.is_empty()
+        let envelope = !self.view.audio_editor.envelope.is_empty() && self.editor_audio().is_some();
+        envelope || self.editing.work.as_ref().is_some_and(Work::has_edits)
+    }
+
+    /// The editor's edits could not be applied: they stay there, and are unsaved work. Edits made
+    /// since the last time make a revision of their own.
+    pub fn editor_edits_unapplied(&mut self) {
+        let edits = (self.editing.work.as_ref().map(|w| w.version), self.view.audio_editor.envelope.clone());
+        if self.editing.unapplied.as_ref() != Some(&edits) {
+            self.editing.unapplied = Some(edits);
+            self.work_left_out();
+        }
+        self.dirty = true;
+    }
+
+    /// Applies the editor's edits with their audio next to the recovery copies, for an exit that
+    /// could not apply them: their usual folder takes no file, or is not there.
+    pub fn keep_editor_edits(&mut self) -> Result<()> {
+        let dir = crate::autosave::data_dir().ok_or_else(|| Error::Io("no user data folder to keep the edits in".into()))?;
+        commit_in(self, &dir).map(|_| ())
     }
 }
 
@@ -822,6 +850,14 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
 /// Writes the editor's edits (under its gain envelope) as the next edit file of its sample and
 /// points the channel at it. `None` when there is nothing to apply.
 fn commit(s: &mut Session) -> Result<Option<Value>> {
+    if !s.editor_pending() {
+        return Ok(None);
+    }
+    commit_in(s, &s.recordings_dir()?)
+}
+
+/// [`commit`], with the edit file in the folder `dir`.
+fn commit_in(s: &mut Session, dir: &Path) -> Result<Option<Value>> {
     let editor = &s.view.audio_editor;
     let Some(i) = s.project.channels.iter().position(|c| Some(c.id) == editor.channel) else { return Ok(None) };
     let pad = editor.pad;
@@ -831,23 +867,23 @@ fn commit(s: &mut Session) -> Result<Option<Value>> {
     }
     let out = edit::envelope(&*audio(s, i, pad)?, &editor.envelope);
     let regions = work.map(Work::regions).unwrap_or_default();
-    let written = write(s, i, pad, out, regions.moved, regions.looped)?;
+    let written = write(s, dir, (i, pad), out, regions.moved, regions.looped)?;
     s.editing.work = None;
     s.view.audio_editor.envelope.clear();
     mirror(s);
     Ok(Some(written))
 }
 
-/// Writes `out` as the next edit file of pad `pad` of channel `i` and points it there. `moved`:
-/// audio moved in time, so the sampler's regions go back to the whole file; `looped`: the loop
-/// a loop edit made, in frames of `out`.
-fn write(s: &mut Session, i: usize, pad: usize, out: AudioBuffer, moved: bool, looped: Option<(usize, usize)>) -> Result<Value> {
+/// Writes `out` in the folder `dir` as the next edit file of pad `pad` of channel `i` and points it
+/// there. `moved`: audio moved in time, so the sampler's regions go back to the whole file;
+/// `looped`: the loop a loop edit made, in frames of `out`.
+fn write(s: &mut Session, dir: &Path, (i, pad): (usize, usize), out: AudioBuffer, moved: bool, looped: Option<(usize, usize)>) -> Result<Value> {
     let left = out.frames();
     if left == 0 {
         return Err(Error::BadParam("that would leave no audio at all".into()));
     }
     let stem = edit_stem(file_at(s, i, pad).unwrap_or("")).to_string();
-    let path = s.keep_wav(&out, |n| format!("{stem} edit {n}.wav"))?;
+    let path = Session::keep_wav_in(dir, &out, |n| format!("{stem} edit {n}.wav"))?;
     s.add_sample(&path, out);
     let plugin = &mut s.edit().channels.get_mut(i).ok_or_else(|| missing("channel", i))?.plugin;
     let base = pad * drum_pads::STRIDE;
@@ -909,7 +945,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     };
     work.push(label, made, Marks::default())?;
     let regions = work.regions();
-    let mut out = write(s, i, pad, (*work.current()).clone(), regions.moved, regions.looped)?;
+    let mut out = write(s, &s.recordings_dir()?, (i, pad), (*work.current()).clone(), regions.moved, regions.looped)?;
     (out["from"], out["to"]) = (json!(from), json!(to));
     Ok(out)
 }
@@ -1298,6 +1334,29 @@ mod tests {
         let result = s.execute("audio.op", &json!({"channel": other, "op": "effect", "kind": "reverb", "background": "yes"}));
         assert!(matches!(result, Err(Error::BadParam(_))));
         assert_eq!(s.view.audio_editor, before);
+    }
+
+    /// Asking about them again and again would keep the project from being left.
+    #[test]
+    fn edits_that_cannot_be_applied_make_one_revision_for_each_change_of_them() {
+        let (mut s, _, i) = session("unapplied");
+        s.execute("audio.edit", &json!({"channel": i})).unwrap();
+        let changes = [
+            ("audio.op", json!({"op": "reverse"})),
+            ("audio.op", json!({"op": "reverse"})),
+            ("audio.envelope", json!({"points": [[0, -6.0]]})),
+            ("audio.envelope", json!({"points": [[0, -3.0]]})),
+            ("audio.undo", json!({})),
+        ];
+        for (command, params) in changes {
+            s.execute(command, &params).unwrap();
+            let before = s.revision;
+            for _ in 0..2 {
+                s.dirty = false;
+                s.editor_edits_unapplied();
+                assert!(s.dirty && s.revision == before + 1, "{command} {params}");
+            }
+        }
     }
 
     #[test]

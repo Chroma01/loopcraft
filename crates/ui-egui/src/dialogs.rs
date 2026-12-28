@@ -277,12 +277,22 @@ pub(crate) fn settle_recovery(app: &mut LoopcraftApp) {
     let unkept = if asked && plugins_move { Vec::new() } else { app.session.take_in_plugin_edits() };
     if work_let_go(app) || !app.session.dirty {
         app.session.clear_autosave();
-    } else if let Err(e) = app.session.autosave() {
-        // An earlier timed copy stays.
-        tell_terminal(&format!("the unsaved work could not be kept in full: {e}"));
+    } else {
+        keep_unsaved_work(app);
     }
     if !work_let_go(app) {
         unkept.iter().for_each(|warning| tell_terminal(warning));
+    }
+}
+
+/// Writes the recovery copy, with the audio editor's edits even if they could not be applied: the
+/// editor goes with the window.
+fn keep_unsaved_work(app: &mut LoopcraftApp) {
+    let edits = if app.session.editor_pending() { app.session.keep_editor_edits() } else { Ok(()) };
+    // Without a new copy, an earlier timed one stays.
+    let copy = app.session.autosave().map(|_| ());
+    for e in [edits, copy].into_iter().filter_map(Result::err) {
+        tell_terminal(&format!("the unsaved work could not be kept in full: {e}"));
     }
 }
 

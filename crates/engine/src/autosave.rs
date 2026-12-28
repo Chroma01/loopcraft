@@ -252,6 +252,12 @@ impl Session {
         self.write_copy()
     }
 
+    /// The project could not take in work that was done: it counts as unsaved all the same.
+    pub fn work_left_out(&mut self) {
+        self.revision += 1;
+        self.dirty = true;
+    }
+
     /// The own editor of the installed plugin `uid` is shown: what it changes is unsaved work, though
     /// no command changed it ([`Self::take_in_plugin_edits`]). What automation changed before is not.
     pub fn plugin_editor_shown(&mut self, uid: u64) {

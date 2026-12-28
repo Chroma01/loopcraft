@@ -957,6 +957,7 @@ impl Session {
         // The tool in hand is the user's, not the project's.
         self.view.arrange = self.view.arrange.kept();
         self.view.rack = steps::State::default();
+        audioedit::forget(self);
         self.live.retain_channels(&[]);
         midiio::forget_places(self);
         self.live.follow_patterns(&|_| None);

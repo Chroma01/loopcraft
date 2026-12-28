@@ -131,6 +131,7 @@ reports it too.
 | `templates` | Your templates |
 | `presets` | [Your presets](instruments.md#your-own-presets), a folder per plugin |
 | `recordings` | Takes, rendered patterns and audio edits of projects that were never saved |
+| `… edit 1.wav` and so on | Audio edits not applied when LoopCraft closed without asking, if the project's `recordings` folder could not take them |
 
 Beside each saved project file: a `recordings` folder with that project's takes, rendered patterns
 and audio edits.

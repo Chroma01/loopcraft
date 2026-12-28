@@ -260,11 +260,13 @@ pub struct Editing {
     pub(crate) clipboard: Option<Arc<AudioBuffer>>,
     /// [`BUDGET`], but for tests.
     pub(crate) budget: usize,
+    /// The edits (the version of the work, and the gain envelope) that could not be applied.
+    pub(crate) unapplied: Option<(Option<u64>, Vec<(usize, f32)>)>,
 }
 
 impl Default for Editing {
     fn default() -> Self {
-        Editing { work: None, clipboard: None, budget: BUDGET }
+        Editing { work: None, clipboard: None, budget: BUDGET, unapplied: None }
     }
 }
 

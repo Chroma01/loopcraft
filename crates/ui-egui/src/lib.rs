@@ -1006,7 +1006,10 @@ impl LoopcraftApp {
             match committed {
                 Ok(_) => Ok(file.trouble().map(str::to_string)),
                 // Kept it could not be for want of disk: what was recorded stays where it is.
-                Err(loopcraft_engine::Error::Io(e)) if file.frames() > 0 => Err(format!("{e}. The take is kept as it was recorded, in {}", file.keep())),
+                Err(loopcraft_engine::Error::Io(e)) if file.frames() > 0 => {
+                    self.session.work_left_out();
+                    Err(format!("{e}. The take is kept as it was recorded, in {}", file.keep()))
+                }
                 Err(e) => Err(e.to_string()),
             }
         });
@@ -1509,9 +1512,8 @@ impl LoopcraftApp {
         if self.notes_to_finish() {
             self.end_note_take();
         }
-        // Edits that could not be written stay in the editor, and are unsaved work there.
         if self.session.editor_pending() && self.exec("audio.commit", json!({})).is_none() {
-            self.session.dirty = true;
+            self.session.editor_edits_unapplied();
         }
     }
 
@@ -4536,6 +4538,8 @@ mod tests {
     fn with_plugin_editor(dir: &std::path::Path) -> rig::Rig {
         use loopcraft_project::{Hosted, Plugin, Project};
         std::fs::create_dir_all(dir).unwrap();
+        // Else what `edit_unwritable_sample` left.
+        let _ = std::fs::remove_file(dir.join("recordings"));
         rig::load_plugins();
         let path = dir.to_string_lossy().into_owned();
         rig::turn_knob(&path, 1);
@@ -4570,14 +4574,23 @@ mod tests {
     type Work = (&'static str, fn(&mut rig::Rig), fn(&loopcraft_project::Project) -> bool);
 
     /// Every kind there is, on the project of [`with_plugin_editor`]. A new one belongs here.
-    const WORK: [Work; 6] = [
+    const WORK: [Work; 7] = [
         ("an edit", |rig| _ = rig.run("transport.tempo", json!({"bpm": 135})), |project| project.tempo == 135.0),
         ("a plugin's own editor", |rig| turn_knob(rig, 2), |project| project.hosted().any(|plugin| plugin.state_bytes() == [2])),
         ("an audio take", begin_take, |project| project.clips.iter().any(|clip| matches!(clip.source, loopcraft_project::ClipSource::Audio { .. }))),
         ("a note still held", hold_note, |project| project.patterns[0].notes.values().flatten().any(|note| note.key == 60)),
         ("a performance", perform, |project| project.clips.len() == 2),
-        ("an edit of a sample, not applied", edit_sample, |project| project.channels.last().unwrap().plugin.sample.contains("pad edit ")),
+        ("an edit of a sample, not applied", edit_sample, has_sample_edit),
+        (UNWRITABLE, edit_unwritable_sample, has_sample_edit),
     ];
+
+    const UNWRITABLE: &str = "an edit of a sample, not applied, that its folder does not take";
+
+    /// Whether the edited sample is in the project, and its file is there.
+    fn has_sample_edit(project: &loopcraft_project::Project) -> bool {
+        let sample = &project.channels.last().unwrap().plugin.sample;
+        sample.contains("pad edit ") && std::path::Path::new(sample).is_file()
+    }
 
     /// Whether the project has it only once it ends, so that a save alone does not keep it.
     fn is_under_way(kind: &str) -> bool {
@@ -4658,6 +4671,8 @@ mod tests {
                 steps(&mut rig);
                 eframe::App::on_exit(rig.h.state_mut());
                 let left = loopcraft_engine::autosave::recovery();
+                // A save does not hold what could not be applied.
+                let kept = kept || (kind == UNWRITABLE && order == "saved when asked");
                 assert_eq!(left.is_some(), kept, "{kind}, {order}");
                 assert!(left.is_none_or(|project| has(&project)), "{kind}, {order}: it lacks the change");
                 rig.run("file.discardRecovery", json!({}));
@@ -4683,6 +4698,16 @@ mod tests {
         rig.run("audio.edit", json!({"channel": channel}));
         rig.run("audio.op", json!({"op": "reverse"}));
         assert!(rig.app().session.editor_pending());
+    }
+
+    /// The same, where the folder for its file can't be made.
+    fn edit_unwritable_sample(rig: &mut rig::Rig) {
+        let project = std::path::PathBuf::from(rig.app().session.path.as_ref().unwrap());
+        let folder = project.with_file_name("recordings");
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::write(folder, "no folder").unwrap();
+        edit_sample(rig);
+        rig.run("audio.envelope", json!({"points": [[0, -6.0]]}));
     }
 
     /// Performs the project's clip, and records that.
@@ -4786,8 +4811,7 @@ mod tests {
     fn an_edit_of_a_sample_that_cannot_be_applied_is_asked_about() {
         let dir = rig::sandbox("unapplied");
         let mut rig = with_plugin_editor(&dir);
-        std::fs::write(dir.join("recordings"), "no folder").unwrap();
-        edit_sample(&mut rig);
+        edit_unwritable_sample(&mut rig);
         for answer in ["confirm.cancel", "confirm.dontSave"] {
             assert!(rig.app().session.editor_pending());
             rig.h.state_mut().invoke("file.new");
@@ -4796,6 +4820,54 @@ mod tests {
             rig.frames(3);
         }
         assert!(!rig.has("confirm.save") && !rig.app().session.editor_pending() && rig.app().session.path.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The question comes up, before and after an answer, so that where the take is can be read.
+    #[test]
+    fn a_take_that_cannot_be_written_as_its_own_file_is_asked_about() {
+        let dir = rig::sandbox("unwritten-take");
+        for asked_before in [false, true] {
+            let mut rig = with_plugin_editor(&dir);
+            if asked_before {
+                rig.run("transport.tempo", json!({"bpm": 133}));
+                rig.h.state_mut().invoke("file.new");
+                rig.frames(3);
+            }
+            begin_take(&mut rig);
+            // The folder of the take's own file would have to be made inside the unfinished one.
+            let unfinished = dir.join("recordings").join("Unfinished take 1.wav");
+            assert!(unfinished.is_file());
+            rig.h.state_mut().session.path = Some(unfinished.join("song.loopproj").to_string_lossy().into_owned());
+            if asked_before {
+                rig.click("confirm.dontSave");
+            } else {
+                rig.h.state_mut().invoke("file.new");
+            }
+            rig.frames(3);
+            assert!(rig.has("confirm.save") && rig.app().status.contains("Unfinished take 1.wav"), "{asked_before}: {}", rig.app().status);
+            rig.click("confirm.dontSave");
+            rig.frames(3);
+            assert!(!rig.has("confirm.save") && rig.app().session.path.is_none() && unfinished.is_file());
+            std::fs::remove_dir_all(dir.join("recordings")).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Its envelope can't be applied, whatever folder there is: a save would bring the question back
+    /// each time.
+    #[test]
+    fn an_envelope_over_a_sample_that_was_taken_back_is_no_work() {
+        let dir = rig::sandbox("no-sample");
+        let mut rig = with_plugin_editor(&dir);
+        let channel = rig.app().session.project.channels.len() - 1;
+        rig.run("audio.edit", json!({"channel": channel}));
+        rig.run("audio.envelope", json!({"points": [[0, -6.0]]}));
+        assert!(rig.app().session.editor_pending());
+        std::sync::Arc::make_mut(&mut rig.h.state_mut().session.project).channels[channel].plugin.sample.clear();
+        rig.h.state_mut().invoke("file.new");
+        rig.frames(3);
+        assert!(!rig.has("confirm.save") && rig.app().session.path.is_none(), "{}", rig.app().status);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

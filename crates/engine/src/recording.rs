@@ -474,7 +474,7 @@ fn record_import(s: &mut Session, p: &Value) -> Result<Value> {
 impl Session {
     /// Where takes are written: `recordings` beside the project file, or in the user data folder
     /// while the project has never been saved.
-    fn recordings_dir(&self) -> Result<PathBuf> {
+    pub(crate) fn recordings_dir(&self) -> Result<PathBuf> {
         let base = match &self.path {
             Some(path) => Path::new(path).parent().map(Path::to_path_buf),
             None => crate::autosave::data_dir(),
@@ -555,6 +555,11 @@ impl Session {
         self.keep_bytes(&encode_wav(audio, WavFormat::Pcm24), name)
     }
 
+    /// [`Session::keep_wav`] in the folder `dir`.
+    pub(crate) fn keep_wav_in(dir: &Path, audio: &AudioBuffer, name: impl Fn(u32) -> String) -> Result<String> {
+        write_new(dir, &encode_wav(audio, WavFormat::Pcm24), name)
+    }
+
     /// [`Session::keep_wav`] in `format`, with a cue point at each of `markers` (frames) in the
     /// file. Audio the encoder makes nothing of is an error, and no file.
     pub(crate) fn keep_marked_wav(&self, audio: &AudioBuffer, markers: &[usize], format: WavFormat, name: impl Fn(u32) -> String) -> Result<String> {
@@ -565,17 +570,7 @@ impl Session {
 
     /// Writes `bytes` as a new file in the recordings folder, as [`Session::keep_wav`] does.
     fn keep_bytes(&self, bytes: &[u8], name: impl Fn(u32) -> String) -> Result<String> {
-        let dir = self.recordings_dir()?;
-        let io = |at: &Path, e: std::io::Error| Error::Io(format!("{}: {e}", at.display()));
-        std::fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
-        let file = Self::free_file(&dir, name)?;
-        let path = file.to_str().ok_or_else(|| Error::Io(format!("{}: the path is not valid Unicode", file.display())))?.to_string();
-        if let Err(e) = std::fs::write(&file, bytes) {
-            // A full disk leaves no half-written file behind.
-            let _ = std::fs::remove_file(&file);
-            return Err(io(&file, e));
-        }
-        Ok(path)
+        write_new(&self.recordings_dir()?, bytes, name)
     }
 
     /// The first of `name(1)`, `name(2)`… in `dir` that is not there yet.
@@ -589,6 +584,35 @@ impl Session {
         let longest = longest_take_secs(self.with_renderer(|r| r.sample_rate()));
         Ok(TakeFile::new(Self::free_file(&self.recordings_dir()?, |n| format!("Unfinished take {n}.wav"))?, longest))
     }
+}
+
+/// Writes `bytes` as a new file in `dir`, the first of `name(1)`, `name(2)`… that is not there
+/// yet, and returns its path.
+fn write_new(dir: &Path, bytes: &[u8], name: impl Fn(u32) -> String) -> Result<String> {
+    let io = |at: &Path, e: std::io::Error| Error::Io(format!("{}: {e}", at.display()));
+    std::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
+    let (file, mut out) = make_file(dir, name)?;
+    let path = file.to_str().ok_or_else(|| Error::Io(format!("{}: the path is not valid Unicode", file.display())));
+    let written = path.and_then(|path| out.write_all(bytes).map(|()| path.to_string()).map_err(|e| io(&file, e)));
+    if written.is_err() {
+        // A full disk leaves no half-written file behind.
+        drop(out);
+        let _ = std::fs::remove_file(&file);
+    }
+    written
+}
+
+/// Makes the first of `name(1)`, `name(2)`… in `dir` that is not there yet. Another window can
+/// take a name at any moment, so only the one that makes the file has it.
+fn make_file(dir: &Path, name: impl Fn(u32) -> String) -> Result<(PathBuf, std::fs::File)> {
+    for path in (1..=MAX_TAKES).map(|n| dir.join(name(n))) {
+        match std::fs::File::create_new(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(_) if path.symlink_metadata().is_ok() => {}
+            Err(e) => return Err(Error::Io(format!("{}: {e}", path.display()))),
+        }
+    }
+    Err(Error::Io(format!("{}: no free file name", dir.display())))
 }
 
 #[cfg(test)]
@@ -871,6 +895,27 @@ mod tests {
             assert!(s.execute("playlist.track", &bad).is_err(), "{bad}");
         }
         assert_eq!(*s.project, *before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Windows that quit together all write their files at once, into one folder.
+    #[test]
+    fn files_written_at_the_same_time_never_share_a_name() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-same-time-{}", std::process::id()));
+        let start = std::sync::Barrier::new(8);
+        let write = &|window: u8| {
+            start.wait();
+            let write = |_| write_new(&dir, &[window; 4096], |n| format!("pad edit {n}.wav")).unwrap();
+            (window, (0..50).map(write).collect::<Vec<_>>())
+        };
+        let written: Vec<_> = std::thread::scope(|s| {
+            let windows: Vec<_> = (0..8).map(|window| s.spawn(move || write(window))).collect();
+            windows.into_iter().map(|window| window.join().unwrap()).collect()
+        });
+        for (window, paths) in &written {
+            assert!(paths.iter().all(|path| std::fs::read(path).unwrap() == [*window; 4096]), "window {window} has its own audio");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 400);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
