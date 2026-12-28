@@ -980,18 +980,22 @@ impl Session {
         let track_edits = self.track_edits;
         let drag = gesture_key(id, params);
         // A gesture-relative command applies its totals to the project as the gesture found it: a total clamps once.
+        let mut from_base = false;
         if cmd.from_gesture_base
             && cmd.history
             && let Some(began) = self.gesture_base(id, params).cloned()
         {
             self.project = began;
+            from_base = true;
         }
         autoedit::leaving(self, id, params);
         let result = (cmd.run)(self, params);
         if result.is_err() {
             // A script that failed may have let go of installed plugins, which load again: it put
-            // the project back with the settings they had.
-            hosting::carry_states(&self.project, &mut before);
+            // the project back with the settings they had. The gesture's start holds older ones.
+            if !from_base {
+                hosting::carry_states(&self.project, &mut before);
+            }
             // The selection and the armed track go back with the project: they may name what the
             // command made or moved before it failed.
             (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (before, selected, armed);

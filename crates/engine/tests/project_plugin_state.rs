@@ -313,6 +313,39 @@ fn a_script_that_fails_after_a_delete_leaves_the_plugin_settings_as_they_were_tu
 }
 
 #[test]
+fn a_script_that_fails_without_removing_a_plugin_leaves_the_project_as_it_was() {
+    folder("refused");
+    let mut s = Session::new(project("refused", b"kept"));
+    let before = running(&s);
+    turn(&s, b"turned");
+    let unsaved = s.project.clone();
+    assert!(s.execute("script.run", &json!({"text": "channel.select {\"channel\": 99}"})).is_err());
+    assert!(Arc::ptr_eq(&s.project, &unsaved), "the project holds the settings it had");
+    let now = running(&s);
+    assert!(now.len() == 2 && now.iter().zip(&before).all(|(now, before)| Arc::ptr_eq(now, before)), "the plugins play on");
+    assert_eq!(heard(&s), both(b"turned"));
+}
+
+#[test]
+fn a_gesture_command_that_fails_after_the_settings_are_stored_keeps_them() {
+    folder("drag");
+    let mut s = Session::new(project("drag", b"kept"));
+    running(&s);
+    run(&mut s, "playlist.trackHeight", json!({"notches": 1, "drag": "height"}));
+    turn(&s, b"turned");
+    // The recovery copy takes the settings into the project, in the middle of the drag.
+    assert!(s.autosave().unwrap());
+    let stored = s.project.clone();
+    assert_eq!(stored.hosted().map(Hosted::state_bytes).collect::<Vec<_>>(), both(b"turned"));
+    assert!(s.execute("playlist.trackHeight", &json!({"notches": "many", "drag": "height"})).is_err());
+    assert!(Arc::ptr_eq(&s.project, &stored), "the project holds the settings stored, not the drag's first ones");
+    assert_eq!(heard(&s), both(b"turned"));
+    // The drag goes on from where it began.
+    run(&mut s, "playlist.trackHeight", json!({"notches": 2, "drag": "height"}));
+    assert_eq!(s.history().0, ["Track height"]);
+}
+
+#[test]
 fn redoing_an_added_plugin_brings_back_the_settings_it_was_given() {
     folder("redo");
     let mut s = Session::new(project("redo", b"kept"));

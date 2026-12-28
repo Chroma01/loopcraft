@@ -298,6 +298,21 @@ pub(crate) fn carry_states(now: &Project, to: &mut Arc<Project>) {
     }
 }
 
+/// Brings into `to`, the project a failed script goes back to, the settings `stored` (the project
+/// it started from, with the running settings) has for the installed plugins `left` has no longer:
+/// their running copies went, and they load again. The others play on, and keep the settings the
+/// project had.
+pub(crate) fn carry_removed(stored: &Project, left: &Project, to: &mut Arc<Project>) {
+    let newer = |hosted: &Hosted| stored.hosted().find(|h| h.uid == hosted.uid && h.state != hosted.state && !left.hosted().any(|l| l.uid == h.uid));
+    if to.hosted().any(|h| newer(h).is_some()) {
+        for hosted in Arc::make_mut(to).hosted_mut() {
+            if let Some(newer) = newer(hosted) {
+                hosted.state.clone_from(&newer.state);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
