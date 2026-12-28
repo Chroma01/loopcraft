@@ -659,15 +659,25 @@ fn template_name(name: &str) -> String {
 /// name is made by [`template_name`], and one spelled otherwise is the same file where case is ignored.
 /// A file [`templates`] does not list (`Mixing.LOOPPROJ`, say) counts too where it is that file.
 pub fn template_taken(name: &str) -> Option<String> {
-    taken_among(&templates(), name).map(|file| stem(&file))
+    template_file_taken(name).map(|file| stem(&file))
+}
+
+/// [`template_taken`] with its extension as the folder spells it (`Mixing.LOOPPROJ`): the file
+/// itself, which `Mixing.loopproj` is not.
+pub fn template_file_taken(name: &str) -> Option<String> {
+    taken_among(&templates(), name)
 }
 
 /// [`template_taken`] for `typed`, with `own` the templates listed: the name of the file it would
 /// replace, extension and all.
 fn taken_among(own: &[String], typed: &str) -> Option<String> {
     let name = template_name(typed);
-    // Its own spelling first: a folder that tells case or normalisation apart can hold both.
-    let listed = exact_among(own, typed).or_else(|| own.iter().find(|own| **own == name)).or_else(|| own.iter().find(|own| folded(own) == folded(&name)));
+    // Its own spelling first, then its own case: a folder that tells case or normalisation apart
+    // can hold both (HFSX keeps `Café` and `café` decomposed, as two files).
+    let listed = exact_among(own, typed)
+        .or_else(|| own.iter().find(|own| **own == name))
+        .or_else(|| own.iter().find(|own| composed(own) == name))
+        .or_else(|| own.iter().find(|own| folded(own) == folded(&name)));
     listed.map(|own| format!("{own}.{PROJECT_EXTENSION}")).or_else(|| {
         let dir = templates_dir()?;
         let file = format!("{name}.{PROJECT_EXTENSION}");
@@ -677,10 +687,17 @@ fn taken_among(own: &[String], typed: &str) -> Option<String> {
 
 /// The file in `dir` that is `file` where case and Unicode normalisation are ignored, as the folder
 /// spells it (`Mixing.LOOPPROJ` for `mixing.loopproj`, a decomposed `Café` for `café`), if the
-/// folder can be listed.
+/// folder can be listed. One in the same case wins where the folder holds both.
 fn spelled_in(dir: &std::path::Path, file: &str) -> Option<String> {
-    let file = folded(file);
-    std::fs::read_dir(dir).ok()?.flatten().filter_map(|entry| entry.file_name().into_string().ok()).find(|own| folded(own) == file)
+    let names: Vec<String> = std::fs::read_dir(dir).ok()?.flatten().filter_map(|entry| entry.file_name().into_string().ok()).collect();
+    let same_case = names.iter().find(|own| composed(own) == composed(file));
+    same_case.or_else(|| names.iter().find(|own| folded(own) == folded(file))).cloned()
+}
+
+/// `name` with its accents composed (NFC).
+fn composed(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    name.nfc().collect()
 }
 
 /// `name` as a folder that ignores case and normalises Unicode compares it (HFS+ keeps `é` as
@@ -1321,6 +1338,35 @@ mod tests {
         assert_eq!((shown.as_deref(), again.as_deref()), (Some(decomposed), Some(decomposed)));
         assert_eq!(saved, [json!(decomposed), json!(100.0), json!(decomposed), json!(110.0)].map(Some));
         assert_eq!(spelled, [file], "no other file is made");
+    }
+
+    /// A folder that tells case apart but keeps accents decomposed (HFSX) can hold `Café` and
+    /// `café` as two templates: each, typed with a composed accent, replaces its own file only.
+    #[test]
+    fn a_decomposed_template_in_the_case_typed_is_the_one_replaced() {
+        let mut s = Session::default();
+        let dir = templates_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = ["Bise\u{301}", "bise\u{301}"].map(|name| dir.join(format!("{name}.{PROJECT_EXTENSION}")));
+        for (file, bpm) in files.iter().zip([90.0, 140.0]) {
+            std::fs::write(file, serde_json::to_vec(&Project { tempo: bpm, ..Project::default() }).unwrap()).unwrap();
+        }
+        let tempo = |file: &PathBuf| std::fs::read(file).ok().and_then(|b| serde_json::from_slice::<Project>(&b).ok()).map(|p| p.tempo);
+        // A folder that ignores case holds one file for both.
+        let apart = tempo(&files[0]) == Some(90.0);
+        let mut heard = Vec::new();
+        for (typed, (mine, other)) in ["Bis\u{e9}", "bis\u{e9}"].iter().zip(files.iter().zip(files.iter().rev())) {
+            let before = std::fs::read(other).unwrap();
+            s.execute("transport.tempo", &json!({"bpm": 100})).unwrap();
+            let saved = s.execute("file.saveAsTemplate", &json!({"name": typed, "replace": true})).is_ok();
+            heard.push((saved, tempo(mine), std::fs::read(other).unwrap() == before));
+        }
+        for file in &files {
+            let _ = std::fs::remove_file(file);
+        }
+        if apart {
+            assert_eq!(heard, [(true, Some(100.0), true), (true, Some(100.0), true)]);
+        }
     }
 
     /// A file the folder's listing does not show is not written over either.
