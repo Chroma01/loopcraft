@@ -149,14 +149,15 @@ impl Session {
             None => self.copy.insert(claim(&dir).map_err(io)?).clone(),
         };
         let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
-        crate::hosting::store_states(self);
+        // (Save says which plugin's state is too large to keep: a copy made on a timer does not.)
+        let _ = crate::hosting::store_states(self);
         let json = serde_json::to_vec(&*self.project).map_err(|e| Error::Io(e.to_string()))?;
         craft_atomic::atomic_write(&path, &json).map_err(io)?;
         self.autosaved = Some(self.revision);
         // A named project also keeps each changed copy among its backups, stamped with the time it
         // is written there. From the bytes in hand: another session may replace the shared file.
         if let Some(project) = &self.path
-            && let Err(e) = crate::workspace::keep_backup(project, None, |part| std::fs::write(part, &json))
+            && let Err(e) = crate::workspace::keep_backup(project, |part| std::fs::write(part, &json))
         {
             // Any revision but this one: the next interval tries again, and a save still clears the copy.
             self.autosaved = Some(self.revision.wrapping_sub(1));

@@ -957,6 +957,59 @@ fn a_dropped_project_a_backup_and_a_recent_project_ask_about_unsaved_work_first(
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Save in the question about unsaved work does not go on to close the project when it warns (a
+/// plugin whose settings are too large to keep), after the pick of a path or with one: the warning
+/// is read first. New chosen again goes on.
+#[test]
+fn a_save_that_warns_keeps_the_project_open_for_its_warning_to_be_read() {
+    crate::pickers::tests::load_knobs();
+    crate::pickers::tests::installed();
+    let dir = sandbox("save-warns");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut rig = rig(bare());
+    // An installed plugin, once its copy has loaded (by another thread): its state is too large to keep.
+    let add = |rig: &mut Rig| {
+        let uid = rig.run("plugin.addInstalled", json!({"plugin": 0}))["uid"].as_u64().unwrap();
+        let loaded = (0..500).any(|_| {
+            rig.frames(1);
+            let loaded = rig.app().session.with_renderer(|r| r.hosts().get(uid).is_some());
+            if !loaded {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            loaded
+        });
+        assert!(loaded, "the plugin loads");
+    };
+    let new = |rig: &mut Rig| {
+        rig.h.state_mut().invoke("file.new");
+        rig.frames(3);
+    };
+    let open = |rig: &Rig| rig.app().session.project.hosted().next().is_some();
+    let warned = |rig: &Rig| rig.app().status.starts_with("Keys: its settings are too large to keep");
+
+    // Never saved: Save asks where, saves there, and stops.
+    add(&mut rig);
+    new(&mut rig);
+    assert!(rig.has("confirm.save"));
+    rig.files().queue(Picked::Saved { path: dir.join("song.loopproj"), file_type: None });
+    rig.click("confirm.save");
+    rig.frames(5);
+    assert!(open(&rig) && warned(&rig) && !rig.app().session.dirty, "{}", rig.app().status);
+    // Chosen again, New goes on: nothing is unsaved.
+    new(&mut rig);
+    assert!(!open(&rig) && !rig.has("confirm.save"), "{}", rig.app().status);
+
+    // Saved before: Save writes it in place, and stops.
+    add(&mut rig);
+    rig.run("file.save", json!({"path": dir.join("again.loopproj").to_str().unwrap()}));
+    rig.run("transport.tempo", json!({"bpm": 77}));
+    new(&mut rig);
+    rig.click("confirm.save");
+    rig.frames(3);
+    assert!(open(&rig) && warned(&rig) && !rig.app().session.dirty, "{}", rig.app().status);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Shows what `open` sets up, and adds to `gaps` the painted controls on screen that say nothing
 /// in the hint bar.
 fn hints(rig: &mut Rig, gaps: &mut Vec<String>, what: &str, open: impl FnOnce(&mut LoopcraftApp)) {
