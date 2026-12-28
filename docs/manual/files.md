@@ -105,11 +105,22 @@ deleted) is packed from the audio held in memory, as a WAV file. Any other file 
 when the package is written is left out, and that includes a SoundFont, even one that still plays:
 its `.sf2` is needed. The export still finishes; the hint bar names what it left out on one line,
 which a long path or several files can cut short. `file.exportZip` run by a script or an agent
-lists every file left out in its answer's `warnings`. **File ▸ Open zipped loop package…** unpacks the samples into a folder beside the zip (named
+lists every file left out in its answer's `warnings`. **File ▸ Open zipped loop package…** unpacks the samples into a new folder beside the zip (named
 after it, ending `_unpacked`) and opens the project unsaved: save it where you want to keep it. **File ▸ Open…** (Ctrl+O) and
 dropping a `.zip` on the window open a package the same way. Like opening a project, each asks
 first when the open project has unsaved changes, and a zip without a project in it is reported
 without closing the open one.
+If that folder is already there, from an earlier open or your own, it is left as it is and the
+samples go to `_unpacked_2`, then `_unpacked_3` and so on. Two samples whose names differ only
+by case (`Kick.wav` and `kick.wav`) are one file name on Windows and macOS, so the second is
+unpacked with a number in front (`2_kick.wav`), and each sampler still plays its own. A numbered
+name that would pass 255 bytes (fewer characters when they are not plain ASCII) is shortened before its extension. Folders whose names differ only by case are one folder, named as it first comes in the package. A package whose samples are in more than 64 folders does not open. A sample whose full path
+would be longer than the system can open (4096 bytes on Linux, 1024 on macOS and FreeBSD) is not unpacked, and
+the open fails. On Linux, macOS and FreeBSD, opening a package with samples also needs leave to
+list the zip's folder, not only to write in it. If the open
+fails after some samples were unpacked, they stay in the new folder, and the message names it:
+the open removes nothing, so it cannot remove a file that something else put there meanwhile.
+Delete the folder when you no longer want it.
 
 The size limit for opening and exporting a package is 256 MiB, including ZIP headers. Export
 stores every entry without compression. If you repack the ZIP, choose **Store** for every entry,
@@ -150,6 +161,7 @@ a preview tone.)
 | SoundFont | Built-in synths, or an `.sf2` file | Click for the file dialog: every channel then plays the SoundFont's preset for its track's bank and program (drums on the percussion bank) instead of a built-in synth. **Built-in** goes back to the synths. Not for Into pattern, and not in the web app |
 | Take | All parts, or one of them | Into pattern only, for a file of more than one import part (tracks or channels, as Channels splits it): click to go round them |
 | MIDI channels | 1 to 16, each on or off | Into pattern only: only the notes on the lit MIDI channels of the file are taken, whichever track they are on and whatever Take is set to. All are lit when the dialog opens; with none lit, or none of the taken part's channels, Import brings in nothing and says so |
+| Parts | Each import part of the file, on or off | New project and Add to project only: the parts (tracks or channels, as Channels splits it) brought in. All are lit when the dialog opens and again when Channels changes; a part left out makes no channel, notes, clips or automation, and its notes are counted in the report. With none lit, Import is out of reach |
 
 From the browser a MIDI file can also be dragged: onto the **channel rack** or the **playlist** it
 is added to the project at once (on the playlist its clips start on the track and at the bar under
@@ -185,7 +197,9 @@ wrong, and the command's answer lists every warning and everything dropped. Very
 held to bounds: 64 MB, 500,000 notes, 256 channels.
 
 By command (`file.importMidi`, see [Agents](agents.md)) the dialog's SoundFont is `soundfont`, the
-path of an `.sf2` file. A file that cannot be read as a SoundFont is refused: the hint bar says why,
+path of an `.sf2` file, and its Parts is `parts`, a list of the parts' places in the dialog's list
+(from 0; `view.midiImport` answers the list): all of them when it is not given. A place past the
+end of the list, or a list that leaves out every part, is refused. A file that cannot be read as a SoundFont is refused: the hint bar says why,
 and the dialog stays open.
 
 ## Export
@@ -294,7 +308,15 @@ Two more ways to make audio from the project:
 - **Patterns ▸ Render and replace** (<kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>R</kbd>) also swaps the
   pattern's clips in the playlist for the audio.
 
-Both render in the background too: the clip arrives, as one undo step, when the render is done.
+**Render as audio clip** and **Render and replace** ask first: turn **Master effects** off to leave
+the master track's effects out of the audio, which plays through them again in the playlist (the
+mixer tracks' effects stay in). **Quick render** goes ahead with the last choice. Both render in the
+background too: the clip arrives, as one undo step, when the render is done. A pattern that is
+edited before then keeps its clips, and the audio is kept in the recordings folder.
+
+The dialog targets the pattern selected when it opens, even if you move it or select another.
+Opening a project closes the dialog. Automation can set the same switch with
+`pattern.setRenderMasterFx` and a boolean `master_fx` before calling `pattern.quickRender`.
 
 **Tools ▸ Purge unused audio clips** removes sampler channels that were made for audio clips and no
 longer have any.
@@ -312,12 +334,12 @@ longer have any.
 - MIDI import and export were tested on files LoopCraft's tests build by hand and on its own
   exports, not on files from other programs. A MIDI export writes no pitch bend or controller
   curves: only each channel's volume and pan at the start.
-- Controllers belong to a MIDI channel: every channel of the project that plays a MIDI channel's
-  notes follows its controllers, wherever they are in the file (on a mixing track, say, or on
-  another track that plays it too). What a track sets up to the MIDI channel's first note (on any
-  track) is its own setting: a channel of the project starts at its track's own settings (at the MIDI channel's,
-  for one its track does not set), so tracks that share a MIDI channel keep their own. Every change
-  after that, on any track, moves every channel that plays the MIDI channel. When every such track
+- Controllers belong to a MIDI channel. When importing by track, only selected tracks and
+  controller-only tracks contribute controller changes and pitch bends. Every project channel
+  playing that MIDI channel follows those changes. Settings at or before the MIDI channel's
+  first included note set the starting values. Each project channel uses its track's own
+  settings and takes the MIDI channel's values for any its track leaves unset. Later changes
+  on a contributing track move every channel that plays the MIDI channel. When every such track
   sets a controller itself, other tracks' settings of it are counted as dropped. (In a format 2 file each track is a
   sequence of its own, so a track's controllers only go to its own notes.) A channel made of several MIDI
   channels (one track of several, or Merged) follows the controllers of the one that plays most of

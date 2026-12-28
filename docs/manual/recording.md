@@ -70,7 +70,10 @@ A click on the piano roll's ruler places the cursor. Nothing has to be playing.
 
 1. Pattern mode, select the channel, arm **Record** (<kbd>Shift</kbd>+<kbd>R</kbd>), press Play (with
    **Record starts playback** on, arming Record plays).
-2. Play. The notes land in the looping pattern, on the grid.
+2. Play. The notes land in the looping pattern, on the grid. With **Record as steps** off, a note
+   that snaps to the pattern's end lands at the start of the next lap, or on the last grid position
+   if there is none (Loop record off, or you stop first). With it on, such a note always lands on
+   the first step of the next lap.
 3. Stop. The take is one undo step. **Tools ▸ Macros ▸ Cancel recording** throws the take away
    instead.
 
@@ -158,6 +161,12 @@ and the next. With **Mono files** on a single channel is kept as a mono file; of
 with it on both sides. An input that runs at another sample rate than the output is resampled to
 the output's rate when the take is kept (a windowed-sinc resampler: some 70 dB down in the stop
 band, flat to near the top of the band), so it plays at the right pitch.
+
+**Take format** picks what kept takes are written in: **16-bit integer**, **24-bit integer** (the
+default) or **32-bit float** (`record_bits` 16, 24 or 32 in `options.set`). It changes only the
+saved file, not the depth the device records at. Integer files clip at full scale; 32-bit float
+keeps the input's full range, peaks above full scale included, so it is the one to choose when in
+doubt. Either way a sample the driver delivers broken (not a number) becomes silence.
 
 ### Latency
 

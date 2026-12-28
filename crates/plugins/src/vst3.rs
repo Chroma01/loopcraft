@@ -225,20 +225,19 @@ impl Module {
     /// loaded as the crash left it, and the crash is the error.
     fn unload(&mut self) -> Result<(), u32> {
         let Some(library) = self.library.take() else { return Ok(()) };
-        let factory = self.factory.take();
+        // Nothing here is let go but step by step below: what a crash stops short of stays as it is.
+        let mut held = std::mem::ManuallyDrop::new((self.factory.take(), library));
         let crashed = self.crashed.load(Ordering::Acquire);
         if crashed != 0 {
-            std::mem::forget((factory, library));
             return Err(crashed);
         }
         // The factory is released while its code is still there, then the bundle is told it is let
         // go, and its library is closed last, each step only once the one before it did not crash.
         // (Left to go as a field, the factory would be released after the library is closed: a call
         // into code no longer there.)
-        if let Err(code) = guard::call(move || drop(factory)).and_then(|()| guard::call(|| library.exit())) {
-            std::mem::forget(library);
-            return Err(code);
-        }
+        let factory = held.0.take();
+        guard::call(move || drop(factory)).and_then(|()| guard::call(|| held.1.exit()))?;
+        let (_, library) = std::mem::ManuallyDrop::into_inner(held);
         // Closing it runs the bundle's own unloading code too.
         guard::call(move || drop(library))
     }
@@ -828,9 +827,8 @@ pub(crate) struct Editor {
 /// One copy of a plugin, set up to play at one rate.
 ///
 /// Its fields are let go in the order they are declared: the processor before the component it
-/// is part of, as VST3 wants.
+/// is part of, as VST3 wants, and its bundle last.
 pub struct Instance {
-    module: Arc<Module>,
     processor: ComPtr<IAudioProcessor>,
     /// Its edit controller: a class of its own, or the component itself.
     controller: Option<ComPtr<IEditController>>,
@@ -854,6 +852,9 @@ pub struct Instance {
     /// each had then.
     params: Vec<Param>,
     values: Vec<ParamValue>,
+    /// Last: the bundle's exit and the closing of its library must come after everything it made
+    /// is released.
+    module: Arc<Module>,
 }
 
 /// The most parameters read of one plugin.
