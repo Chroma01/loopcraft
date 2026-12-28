@@ -144,12 +144,13 @@ pub(crate) fn read_file(path: impl AsRef<std::path::Path>) -> std::io::Result<Ve
 }
 
 /// Decodes an audio file a project plays, with the cue markers a WAV holds. One too large for
-/// [`read_file`] is decoded as it is read instead, without markers: what bounds it then is what
-/// it decodes to (a take kept in the capture of many inputs it was recorded into can be that large).
+/// [`read_file`] is decoded as it is read instead, without markers, if it is a PCM WAV (the one
+/// format read that way): what bounds it then is what it decodes to (a take kept in the capture of
+/// many inputs it was recorded into can be that large). Any other file that large is refused.
 pub(crate) fn read_audio(path: &str, ext: Option<&str>) -> std::result::Result<(AudioBuffer, Vec<usize>), String> {
     let large = std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > MAX_FILE_BYTES);
     if large {
-        return loopcraft_audiofile::decode_file(std::path::Path::new(path), ext).map(|buf| (buf, Vec::new())).map_err(|e| e.to_string());
+        return loopcraft_audiofile::decode_wav_file(std::path::Path::new(path)).map(|buf| (buf, Vec::new())).map_err(|e| e.to_string());
     }
     let bytes = read_file(path).map_err(|e| e.to_string())?;
     let markers = loopcraft_audiofile::wav_markers(&bytes);
