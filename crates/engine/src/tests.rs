@@ -205,11 +205,13 @@ fn a_tracks_effect_chain_is_bypassed_whole_and_comes_back_as_it_was() {
     run(&mut s, "mixer.effect", json!({"insert": insert, "slot": 1, "enabled": false, "mix": 0.6}));
     let wet = render(&s);
     assert_ne!(wet, dry, "the delay is heard");
+    run(&mut s, "mixer.set", json!({"insert": insert, "muted": true}));
     let processed = s.project.mixer[insert].clone();
+    assert!(processed.muted);
 
     run(&mut s, "mixer.set", json!({"insert": insert, "bypass": true}));
-    assert_eq!(render(&s), dry, "a bypassed chain renders dry");
     let bypassed = s.project.mixer[insert].clone();
+    assert!(bypassed.bypass);
     assert_eq!(loopcraft_project::Insert { bypass: false, ..bypassed.clone() }, processed, "nothing else on the strip changes");
 
     let saved = run(&mut s, "file.save", json!({"path": dir.join("bypass").to_str().unwrap()}));
@@ -219,8 +221,11 @@ fn a_tracks_effect_chain_is_bypassed_whole_and_comes_back_as_it_was() {
 
     run(&mut s, "mixer.set", json!({"insert": insert, "bypass": false}));
     assert_eq!(s.project.mixer[insert], processed);
+    run(&mut s, "mixer.set", json!({"insert": insert, "muted": false}));
     assert!(!s.project.mixer[insert].effects[1].enabled, "the distortion stays off");
     assert_eq!(render(&s), wet, "the delay is back");
+    run(&mut s, "mixer.set", json!({"insert": insert, "bypass": true}));
+    assert_eq!(render(&s), dry, "a bypassed chain renders dry");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
