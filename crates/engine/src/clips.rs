@@ -1116,12 +1116,22 @@ mod tests {
         let before = s.project.clone();
         // Copying up to 96 copies only the part the clip starts with: the rest is no part of anything.
         run(&mut s, "playlist.copyTime", json!({"start": 0, "end": 96}));
+        // Copied from 96, the audio's part starts with the curve's copied part, which starts with the step.
+        let err = s.execute("playlist.copyTime", &json!({"start": 96, "end": 192})).expect_err("refused");
+        assert!(format!("{err:?}").contains("pitch"), "it says why: {err:?}");
         // Cutting 48–96 has the parts from 96 start at 48, with the step: refused, it keeps what was copied.
         let err = s.execute("playlist.cutTime", &json!({"start": 48, "end": 96})).expect_err("refused");
         assert!(format!("{err:?}").contains("pitch"), "it says why: {err:?}");
         assert_eq!((&s.project.clips, &s.project.automation), (&before.clips, &before.automation));
         let pasted = run(&mut s, "playlist.pasteTime", json!({"at": 192}));
         assert_eq!((pasted["start"].as_u64(), pasted["end"].as_u64()), (Some(192), Some(288)), "the copy from 0 to 96 is still there");
+        let curve = pasted["clips"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| s.project.clips.get(i.as_u64()? as usize))
+            .find(|c| matches!(c.source, ClipSource::Automation { .. }));
+        assert_eq!(curve.map(|c| c.offset), Some(0), "the curve pasted is the one copied from 0, not from 96");
     }
 
     #[test]

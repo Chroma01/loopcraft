@@ -491,7 +491,7 @@ table is under [Keyboard and screen readers](interface.md#keyboard-and-screen-re
   part is checked with the automation as the cut leaves it, so a curve cut with the clip counts
   from where its own part starts. Time edits (insert space, delete or cut time, paste time) are
   checked the same way, where the edit leaves each part (paste time with what it pasted); a part
-  the edit takes out is not checked, and copy time checks only the parts it copies. A refused
+  the edit takes out is not checked, and copy time checks only the parts it copies, with the automation it copies with them. A refused
   edit changes nothing, the clipboard included.
   Once its start is trimmed it remembers what it was trimmed from, and can be cut anywhere unless
   its sampler moves its pitch: each cut makes two parts, also where it goes round its loop or

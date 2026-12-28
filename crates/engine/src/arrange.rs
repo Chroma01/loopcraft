@@ -728,14 +728,23 @@ fn take_time(s: &mut Session, p: &Value, copy: bool, remove: bool) -> Result<Val
         // Only the parts it copies of a reversed clip it cuts are checked, where they lie.
         let reversed = split_reversed(s, 0..s.project.clips.len(), &[from, to])?;
         let mut made = Vec::new();
-        let mut clips = Vec::new();
+        let mut parts = Vec::new();
         for (i, clip) in s.project.clips.iter().enumerate() {
             for part in pieces(clip, s.sound(clip), from, to) {
                 made.extend(fresh(&reversed, i, clip, &part, part.start));
-                clips.push(Clip { start: part.start - from, ..part });
+                parts.push(part);
             }
         }
-        keep(s, &made)?;
+        // They are checked as the copy plays them: with the automation parts copied with them, not
+        // the curves those were cut from. The song itself does not change.
+        if !made.is_empty() {
+            let song = Arc::clone(&s.project);
+            s.edit().clips = parts.clone();
+            let kept = keep(s, &made);
+            s.project = song;
+            kept?;
+        }
+        let clips = parts.into_iter().map(|part| Clip { start: part.start - from, ..part }).collect();
         copied = Some(Clipboard { clips, len: to - from, from: Some(s.project.clone()) });
     }
     if remove {
