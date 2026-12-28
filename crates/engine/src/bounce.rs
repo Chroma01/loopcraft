@@ -669,12 +669,13 @@ fn taken_among(own: &[String], typed: &str) -> Option<String> {
 /// [`taken_among`] in `folder`. The file the file system itself opens for the name always wins
 /// (whatever it tells apart: `Å` from `Å`, `Café` from a decomposed `Café`): as typed, where that
 /// is a name saving could have made (the same as [`template_name`] once composed), then as saving
-/// makes it. Only where there is none is a listed template that is the same once accents are
-/// composed (in the case typed first) or case is folded taken.
+/// makes it, then as earlier versions made it ([`safe_name`] of the name as typed: `Cafe_` for a
+/// decomposed `Café`). Only where there is none is a listed template that is the same once accents
+/// are composed (in the case typed first) or case is folded taken.
 fn taken_in(folder: &impl Folder, own: &[String], typed: &str) -> Option<String> {
     let name = template_name(typed);
     let as_typed = (composed(typed) == name).then(|| typed.to_string());
-    let opened = as_typed.into_iter().chain([name.clone()]).find_map(|stem| folder.opens(&format!("{stem}.{PROJECT_EXTENSION}")));
+    let opened = as_typed.into_iter().chain([name.clone(), safe_name(typed)]).find_map(|stem| folder.opens(&format!("{stem}.{PROJECT_EXTENSION}")));
     let listed = || own.iter().find(|own| composed(own) == name).or_else(|| own.iter().find(|own| folded(own) == folded(&name)));
     opened.or_else(|| listed().map(|own| format!("{own}.{PROJECT_EXTENSION}")))
 }
@@ -1297,6 +1298,9 @@ mod tests {
         let folder = StandIn(spellings.iter().map(|own| format!("{own}.{ext}")).collect(), |name| name.to_string());
         let listed = spellings.map(str::to_string);
         assert_eq!(spellings.map(|typed| taken_in(&folder, &listed, typed)), spellings.map(|own| Some(format!("{own}.{ext}"))));
+        // Only `Cafe_`, as earlier versions saved a decomposed `Café`: that name still finds it.
+        let folder = StandIn(vec![format!("Cafe_.{ext}")], |name| name.to_string());
+        assert_eq!(taken_in(&folder, &["Cafe_".to_string()], "Cafe\u{301}"), Some(format!("Cafe_.{ext}")));
         assert_eq!(stem(&format!("my.song.{ext}")), "my.song");
     }
 
@@ -1391,6 +1395,39 @@ mod tests {
         assert_eq!((shown.as_deref(), again.as_deref()), (Some(decomposed), Some(decomposed)));
         assert_eq!(saved, [json!(decomposed), json!(100.0), json!(decomposed), json!(110.0)].map(Some));
         assert_eq!(spelled, [file], "no other file is made");
+    }
+
+    /// A template earlier versions saved for a decomposed `Café` as `Cafe_` is opened by that name,
+    /// refused without `replace`, and replaced in its own file with it.
+    #[test]
+    fn a_template_saved_by_an_earlier_version_is_found_by_the_name_it_was_saved_as() {
+        let mut s = Session::default();
+        let dir = templates_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let typed = "Sore\u{301}e";
+        let file = dir.join(format!("Sore_e.{PROJECT_EXTENSION}"));
+        let old = serde_json::to_vec(&Project { tempo: 93.0, ..Project::default() }).unwrap();
+        std::fs::write(&file, &old).unwrap();
+        let opened = s.execute("file.newFromTemplate", &json!({"template": typed})).map(|_| s.project.tempo);
+        s.execute("transport.tempo", &json!({"bpm": 120})).unwrap();
+        let refused = s.execute("file.saveAsTemplate", &json!({"name": typed}));
+        let kept = std::fs::read(&file).unwrap();
+        let replaced = s.execute("file.saveAsTemplate", &json!({"name": typed, "replace": true}));
+        let after = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Project>(&b).ok()).map(|p| p.tempo);
+        let spelled: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|f| f.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with("sor")))
+            .collect();
+        for f in &spelled {
+            let _ = std::fs::remove_file(f);
+        }
+        assert_eq!(opened.ok(), Some(93.0));
+        assert!(matches!(refused, Err(Error::BadParam(_))), "{refused:?}");
+        assert_eq!(kept, old);
+        assert_eq!(replaced.map(|r| (r["template"].clone(), r["replaced"].clone())).ok(), Some((json!("Sore_e"), json!(true))));
+        assert_eq!((after, spelled), (Some(120.0), vec![file]), "no other file is made");
     }
 
     /// A folder that tells case apart but keeps accents decomposed (HFSX) can hold `Café` and

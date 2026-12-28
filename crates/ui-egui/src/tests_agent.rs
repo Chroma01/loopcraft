@@ -938,6 +938,29 @@ fn replace_writes_a_template_spelled_with_a_decomposed_accent_in_its_own_file() 
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Guards a template an earlier version saved for a decomposed `Café` as `Cafe_` being asked about,
+/// and replaced in its own file, when the same name is typed again.
+#[test]
+fn replace_asks_about_a_template_an_earlier_version_saved_under_the_cleaned_name() {
+    use loopcraft_engine::{PROJECT_EXTENSION, bounce};
+    let dir = sandbox("template-legacy");
+    let mut rig = rig(bare());
+    let templates = dir.join("templates");
+    rig.run("transport.tempo", json!({"bpm": 87}));
+    rig.run("file.saveAsTemplate", json!({"name": "Cafe_"}));
+    let file = templates.join(format!("Cafe_.{PROJECT_EXTENSION}"));
+    rig.run("transport.tempo", json!({"bpm": 120}));
+    choose(&mut rig, &["menu.file", "menu.file.saveAsTemplate"]);
+    rig.text("Cafe\u{301}");
+    rig.key("Enter");
+    assert!(rig.has("confirm.replace"), "{}", rig.app().status);
+    rig.click("confirm.replace");
+    let tempo = bounce::own_template("Cafe_").map(|project| project.tempo);
+    assert_eq!((bounce::templates(), tempo), (vec!["Cafe_".to_string()], Some(120.0)), "{}", rig.app().status);
+    assert!(file.exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Guards Replace being bound to the file it asked about, extension and all: where case is ignored
 /// (NTFS, APFS), `Mixing.LOOPPROJ` going and another project coming at `Mixing.loopproj` while it
 /// asks is not that file, and is left alone.
