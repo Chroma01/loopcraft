@@ -421,32 +421,27 @@ impl Hosts {
     pub fn store_or_name(&self, project: &mut Project) -> (usize, Vec<(u64, Unkept)>) {
         let (mut changed, mut too_large) = (0, Vec::new());
         for entry in project.hosted_mut() {
-            match self.keep_or_name(entry) {
+            match self.keep(entry) {
                 Ok(kept) => changed += usize::from(kept),
-                Err(Some(why)) => too_large.push((entry.uid, why)),
-                Err(None) => {}
+                Err(why) => too_large.push((entry.uid, why)),
             }
         }
         (changed, too_large)
     }
 
-    /// Writes the state of the loaded copy that plays `entry` into it; whether that changed it.
-    pub fn keep(&self, entry: &mut Entry) -> bool {
-        self.keep_or_name(entry).unwrap_or(false)
-    }
-
-    /// [`Hosts::keep`], which answers why the state could not be kept, when the copy says.
-    fn keep_or_name(&self, entry: &mut Entry) -> Result<bool, Option<Unkept>> {
+    /// Writes the state of the loaded copy that plays `entry` into it; whether that changed it. Or
+    /// why it could not ([`Unkept`]): the entry keeps the one it held.
+    pub fn keep(&self, entry: &mut Entry) -> Result<bool, Unkept> {
         let Some((_, shared)) = self.live.get(&entry.uid).filter(|(was, _)| was.is(entry)) else { return Ok(false) };
         let mut plugin = lock(shared);
         let Some(state) = plugin.save() else {
-            return Err(if plugin.too_large() {
-                Some(Unkept::TooLarge)
+            return if plugin.too_large() {
+                Err(Unkept::TooLarge)
             } else if plugin.failed() {
-                Some(Unkept::Failed)
+                Err(Unkept::Failed)
             } else {
-                None
-            });
+                Ok(false)
+            };
         };
         drop(plugin);
         let before = std::mem::take(&mut entry.state);
@@ -454,7 +449,7 @@ impl Hosts {
             return Ok(entry.state != before);
         }
         entry.state = before;
-        Err(Some(Unkept::TooLarge))
+        Err(Unkept::TooLarge)
     }
 }
 

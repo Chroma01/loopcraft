@@ -4,6 +4,7 @@
 //! [`Session::execute`]. Nothing here depends on a UI toolkit.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use craft_mcp::roots::Roots;
@@ -326,11 +327,22 @@ fn with_warnings(value: Value, warnings: Vec<String>) -> Value {
     value
 }
 
+/// The highest uid an installed plugin had in any project played in this process. A running copy is
+/// known by its uid and keeps its own settings, and the running copies are the process's (a fresh
+/// copy starts in the state of the live one under its uid, `loopcraft_audio::hosted::set_live`), so
+/// a plugin that comes in, in any session, gets one never used before.
+static LAST_UID: AtomicU64 = AtomicU64::new(0);
+
+/// The highest uid used in this process so far ([`LAST_UID`]).
+pub(crate) fn last_uid() -> u64 {
+    LAST_UID.load(Ordering::Relaxed)
+}
+
 /// Drops the note lists that hold nothing: a channel without notes in a pattern is one the
 /// pattern does not list. Kept true of every project a session holds, so that a command which
 /// only looked at a channel's notes, or took the last of them away, leaves the project as one
-/// that never had them. A plugin given a uid gets one past `last_uid` ([`Session::last_uid`]).
-fn prune(project: &mut Arc<Project>, last_uid: u64) {
+/// that never had them. A plugin given a uid gets one never used before ([`LAST_UID`]).
+fn prune(project: &mut Arc<Project>) {
     if project.patterns.iter().any(|pattern| pattern.notes.values().any(Vec::is_empty)) {
         for pattern in &mut Arc::make_mut(project).patterns {
             pattern.notes.retain(|_, notes| !notes.is_empty());
@@ -338,7 +350,7 @@ fn prune(project: &mut Arc<Project>, last_uid: u64) {
     }
     // A copied plugin plays a copy of its own.
     if !project.uids_given() {
-        Arc::make_mut(project).give_uids(last_uid);
+        Arc::make_mut(project).give_uids(last_uid());
     }
 }
 
@@ -451,9 +463,6 @@ pub struct Session {
     pub view: View,
     pub path: Option<String>,
     pub dirty: bool,
-    /// The highest uid an installed plugin had in any project played here. A running copy is known
-    /// by its uid and keeps its own settings, so a plugin that comes in gets one never used before.
-    last_uid: u64,
     /// Bumped on every project change; UIs cache against it.
     pub revision: u64,
     /// The revision that last changed what the channel rack shows, and the one for the mixer: a clip dragged in the
@@ -512,7 +521,7 @@ impl Session {
             project.hosted_mut().for_each(|hosted| hosted.uid = 0);
         }
         let mut project = Arc::new(project);
-        prune(&mut project, 0);
+        prune(&mut project);
         let saved_mixer = project.mixer.iter().map(|t| t.instance).collect();
         let bank = Arc::new(SampleBank::new());
         let mut s = Session {
@@ -549,7 +558,6 @@ impl Session {
             view: View::default(),
             path: None,
             dirty: false,
-            last_uid: 0,
             revision: 0,
             rack_revision: 0,
             mixer_revision: 0,
@@ -599,7 +607,7 @@ impl Session {
     /// Stretched sampler audio and reverb impulse responses the project newly asks for follow
     /// from a worker: until they are there, the renderer plays what it has.
     pub(crate) fn sync(&mut self) {
-        self.last_uid = self.last_uid.max(self.project.last_uid());
+        LAST_UID.fetch_max(self.project.last_uid(), Ordering::Relaxed);
         let last = |len: usize| len.saturating_sub(1);
         self.pattern = self.pattern.min(last(self.project.patterns.len()));
         self.channel = self.channel.min(last(self.project.channels.len()));
@@ -912,7 +920,7 @@ impl Session {
             hosting::let_go(self, &self.project.clone(), None, &project);
         }
         self.project = Arc::new(project);
-        prune(&mut self.project, self.last_uid);
+        prune(&mut self.project);
         self.saved_mixer = self.project.mixer.iter().map(|t| t.instance).collect();
         self.pattern_ids = Arc::default();
         self.view.composer.render = None;
@@ -1034,7 +1042,7 @@ impl Session {
         // A parameter moved while automation is recorded writes its curve too: the whole pass is one step.
         let (pass, failed) = autoedit::follow(self, id, params, &before);
         if !Arc::ptr_eq(&before, &self.project) {
-            prune(&mut self.project, self.last_uid);
+            prune(&mut self.project);
             midiio::follow_channel(self);
             self.renumbered(&before, id);
             // Before the check below, which takes an edit that left the project as it was for none.

@@ -29,6 +29,8 @@ static ONE_HOLDS: Mutex<()> = Mutex::new(());
 static HOLDING: AtomicBool = AtomicBool::new(false);
 static WATCHED: Mutex<Option<Arc<Mutex<Renderer>>>> = Mutex::new(None);
 static UNLOADED: AtomicU64 = AtomicU64::new(0);
+/// Settings a [`Knob`] turned to fails to give.
+const REFUSES: &[u8] = b"refuses";
 
 /// Whether the renderer watched plays the instrument no longer.
 fn unloaded() -> bool {
@@ -52,7 +54,10 @@ impl hosted::Plugin for Knob {
         if HOLDING.load(Ordering::SeqCst) && self.1 == *HELD_VERB.lock().unwrap() {
             wait_for(unloaded);
         }
-        Some(self.0.clone())
+        (!self.failed()).then(|| self.0.clone())
+    }
+    fn failed(&self) -> bool {
+        self.0 == REFUSES
     }
     fn automate(&mut self, changes: &[Change]) {
         self.0 = changes.iter().map(|change| change.id as u8).collect();
@@ -508,10 +513,26 @@ fn a_copy_has_the_settings_the_plugin_has_now_and_leaves_that_one_running() {
     assert_eq!(now.remove(3).lock().unwrap().save().unwrap(), b"since", "as it was copied");
     assert!(now.iter().zip(&before).all(|(now, before)| Arc::ptr_eq(now, before)), "the others play on");
 
+    // In another session, while the copies of this one play on turned since.
     let mut other = Session::default();
     run(&mut other, "channel.loadState", json!({"channel": 0, "path": channel}));
     run(&mut other, "mixer.loadState", json!({"insert": 0, "path": mixer}));
     assert_eq!(heard(&other), both(b"turned"), "the files have them");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_copy_or_a_state_file_of_a_plugin_that_fails_to_give_its_settings_says_so() {
+    let dir = folder("refused");
+    let mut s = Session::new(project("refused", b"saved"));
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    turn(&s, REFUSES);
+    let warned = |answer: Value| answer["warnings"].as_array().map_or(0, Vec::len);
+    assert_eq!(warned(run(&mut s, "channel.saveState", json!({"channel": 0, "path": path("synth.loopchan")}))), 1);
+    assert_eq!(warned(run(&mut s, "mixer.saveState", json!({"insert": 0, "path": path("verb.loopmix")}))), 1);
+    assert_eq!(warned(run(&mut s, "channel.clone", json!({"channel": 0}))), 1);
+    assert_eq!(warned(run(&mut s, "mixer.duplicate", json!({"insert": 0, "to": 2}))), 1);
+    assert_eq!(warned(run(&mut s, "mixer.copyEffect", json!({"insert": 0, "slot": 0}))), 1);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

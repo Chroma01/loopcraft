@@ -230,7 +230,7 @@ fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
     if found.instrument {
         crate::commands::room_in_rack(s, 1)?;
     }
-    let uid = s.project.fresh_uid().max(s.last_uid.saturating_add(1));
+    let uid = s.project.fresh_uid().max(crate::last_uid().saturating_add(1));
     let hosted = Hosted { format: found.format, path: found.path, id: found.id, name: found.name.clone(), vendor: found.vendor, state: String::new(), uid };
     let plugin = Plugin::of_hosted(hosted, found.instrument);
     if found.instrument {
@@ -249,12 +249,13 @@ fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Makes `plugin`, a clone of one of the project's, a copy with the settings that one has now: an
-/// installed plugin is loaded anew for it.
-pub(crate) fn copied(s: &Session, plugin: &mut Plugin) {
-    if let Some(hosted) = &mut plugin.hosted {
-        s.with_renderer(|r| r.hosts()).keep(hosted);
-        hosted.uid = 0;
-    }
+/// installed plugin is loaded anew for it. Answers a warning when that one could not give them:
+/// `kept` (the copy, the file) has the ones it was last saved with.
+pub(crate) fn copied(s: &Session, plugin: &mut Plugin, kept: &str) -> Option<String> {
+    let hosted = plugin.hosted.as_mut()?;
+    let unkept = s.with_renderer(|r| r.hosts()).keep(hosted).err();
+    hosted.uid = 0;
+    unkept.map(|why| unkept_warning(&hosted.name, why, kept))
 }
 
 /// Writes the state each loaded copy has now into the project, so that what is written to disk
@@ -277,15 +278,16 @@ pub(crate) fn store_states(s: &mut Session) -> Vec<(u64, Unkept)> {
 /// or that failed to give it: `kept` (the file, the package) has the one the project held before.
 pub(crate) fn too_large_warnings(project: &loopcraft_project::Project, unkept: &[(u64, Unkept)], kept: &str) -> Vec<String> {
     let named = project.hosted().filter_map(|h| unkept.iter().find(|(uid, _)| *uid == h.uid).map(|(_, why)| (h, why)));
-    named
-        .map(|(h, why)| {
-            let why = match why {
-                Unkept::TooLarge => "its settings are too large to keep",
-                Unkept::Failed => "it failed to give its current settings",
-            };
-            format!("{}: {why} (the {kept} has the ones it was last saved with)", h.name)
-        })
-        .collect()
+    named.map(|(h, why)| unkept_warning(&h.name, *why, kept)).collect()
+}
+
+/// The warning for the plugin `name`, whose current state `kept` could not have for `why`.
+fn unkept_warning(name: &str, why: Unkept, kept: &str) -> String {
+    let why = match why {
+        Unkept::TooLarge => "its settings are too large to keep",
+        Unkept::Failed => "it failed to give its current settings",
+    };
+    format!("{name}: {why} (the {kept} has the ones it was last saved with)")
 }
 
 /// The open project turns from `left` into `now`, by a command, a step of the history or a project
@@ -300,8 +302,9 @@ pub(crate) fn let_go(s: &mut Session, left: &Project, step: Option<&mut Arc<Proj
     }
     let hosts = s.with_renderer(|r| r.hosts());
     let mut gone: Vec<Hosted> = left.hosted().filter(removed).cloned().collect();
+    // One that cannot give its settings now comes back with those the project held.
     for hosted in &mut gone {
-        hosts.keep(hosted);
+        let _ = hosts.keep(hosted);
     }
     for to in step.into_iter().chain(&mut s.scripts.bases) {
         carry(|| gone.iter(), to);
