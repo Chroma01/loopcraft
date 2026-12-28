@@ -20,11 +20,12 @@ use serde_json::{Value, json};
 struct Knob(Vec<u8>, String);
 
 /// The plugins of [`a_script_that_fails_while_a_plugin_it_brought_back_waits_to_load_keeps_its_settings`],
-/// and whether they are `HOLDING`: the effect holds back what asks it for its state until the
-/// renderer `WATCHED` lets go of the instrument `UNLOADED` (by its uid), and the instrument does
-/// not load again.
+/// and whether they are `HOLDING`: the effect `HELD_VERB` holds back what asks it for its state
+/// until the renderer `WATCHED` lets go of the instrument `UNLOADED` (by its uid), and the
+/// instrument `RELOAD_SYNTH` does not load again. The tests that hold take `ONE_HOLDS` first.
 static RELOAD_SYNTH: &str = "reload-synth";
-static RELOAD_VERB: &str = "reload-verb";
+static HELD_VERB: Mutex<&str> = Mutex::new("");
+static ONE_HOLDS: Mutex<()> = Mutex::new(());
 static HOLDING: AtomicBool = AtomicBool::new(false);
 static WATCHED: Mutex<Option<Arc<Mutex<Renderer>>>> = Mutex::new(None);
 static UNLOADED: AtomicU64 = AtomicU64::new(0);
@@ -48,7 +49,7 @@ fn wait_for(done: impl Fn() -> bool) {
 impl hosted::Plugin for Knob {
     fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {}
     fn save(&mut self) -> Option<Vec<u8>> {
-        if self.1 == RELOAD_VERB && HOLDING.load(Ordering::SeqCst) {
+        if HOLDING.load(Ordering::SeqCst) && self.1 == *HELD_VERB.lock().unwrap() {
             wait_for(unloaded);
         }
         Some(self.0.clone())
@@ -352,6 +353,7 @@ fn a_script_that_fails_after_a_delete_leaves_the_plugin_settings_as_they_were_tu
 #[test]
 fn a_script_that_fails_while_a_plugin_it_brought_back_waits_to_load_keeps_its_settings() {
     folder("reload");
+    let _one = ONE_HOLDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut s = Session::new(project("reload", b"kept"));
     running(&s);
     turn(&s, b"turned");
@@ -359,6 +361,7 @@ fn a_script_that_fails_while_a_plugin_it_brought_back_waits_to_load_keeps_its_se
     // asks for that). The instrument the undo brings back is still waiting to load again when the
     // script fails.
     let instrument = s.project.channels[0].plugin.hosted.as_deref().map_or(0, |h| h.uid);
+    *HELD_VERB.lock().unwrap() = "reload-verb";
     UNLOADED.store(instrument, Ordering::SeqCst);
     *WATCHED.lock().unwrap() = Some(s.renderer.clone());
     HOLDING.store(true, Ordering::SeqCst);
@@ -371,6 +374,35 @@ fn a_script_that_fails_while_a_plugin_it_brought_back_waits_to_load_keeps_its_se
     assert!(not_loaded, "the instrument is not loaded again yet when the script fails");
     assert_eq!(s.project.channels[0].plugin.hosted.as_deref().map(Hosted::state_bytes), Some(b"turned".to_vec()), "what it loads again with");
     assert_eq!(heard(&s), both(b"turned"));
+}
+
+#[test]
+fn a_script_that_fails_after_it_carried_on_a_gesture_that_let_go_of_a_plugin_keeps_its_settings() {
+    let dir = folder("preset");
+    let _one = ONE_HOLDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut s = Session::new(project("preset", b"kept"));
+    running(&s);
+    let path = dir.join("synth.loopchan").to_str().unwrap().to_string();
+    run(&mut s, "channel.saveState", json!({"channel": 0, "path": path}));
+    // A state loaded under a drag key: the instrument it puts in is not in the start of the step.
+    let load = json!({"channel": 0, "path": path, "drag": "preset"});
+    run(&mut s, "channel.loadState", load.clone());
+    let loaded = s.project.channels[0].plugin.hosted.as_deref().map_or(0, |h| h.uid);
+    turn(&s, b"turned");
+    // The script loads the state again in the same gesture, and goes on once the instrument it
+    // replaced is let go of (the effect's copy asks for that) before it fails.
+    *HELD_VERB.lock().unwrap() = "preset-verb";
+    UNLOADED.store(loaded, Ordering::SeqCst);
+    *WATCHED.lock().unwrap() = Some(s.renderer.clone());
+    HOLDING.store(true, Ordering::SeqCst);
+    let text = format!("channel.loadState {load}\nmixer.copyEffect {{\"insert\": 0, \"slot\": 0}}\nchannel.select {{\"channel\": 99}}");
+    let failed = s.execute("script.run", &json!({"text": text}));
+    HOLDING.store(false, Ordering::SeqCst);
+    *WATCHED.lock().unwrap() = None;
+    assert!(failed.is_err());
+    assert_eq!(s.project.channels[0].plugin.hosted.as_deref().map(Hosted::state_bytes), Some(b"turned".to_vec()), "what it loads again with");
+    assert_eq!(heard(&s), both(b"turned"));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

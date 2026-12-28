@@ -288,40 +288,35 @@ pub(crate) fn too_large_warnings(project: &loopcraft_project::Project, unkept: &
         .collect()
 }
 
-/// The open project turns from `was` into `now`, by a command, a step of the history or a project
-/// replaced: the installed plugins `now` has no longer lose their running copies. `was`, which the
-/// history keeps, and the start of each script running, which a failed script goes back to, keep
-/// the settings those have now: an undo, or the failure, loads them again with those.
-pub(crate) fn let_go(s: &mut Session, was: &mut Arc<Project>, now: &Project) {
-    let removed = |hosted: &Hosted| !now.hosted().any(|h| h.uid == hosted.uid);
-    if !was.hosted().any(removed) {
+/// The open project turns from `left` into `now`, by a command, a step of the history or a project
+/// replaced: the installed plugins of `left` that `now` has no longer lose their running copies.
+/// `step`, the project the history keeps for an undo (from before `left` when a gesture goes on),
+/// and the start of each script running, which a failed script goes back to, keep the settings
+/// those have now: an undo, or the failure, loads them again with those.
+pub(crate) fn let_go(s: &mut Session, left: &Project, step: Option<&mut Arc<Project>>, now: &Project) {
+    let removed = |hosted: &&Hosted| !now.hosted().any(|h| h.uid == hosted.uid);
+    if !left.hosted().any(|h| removed(&h)) {
         return;
     }
     let hosts = s.with_renderer(|r| r.hosts());
-    for hosted in Arc::make_mut(was).hosted_mut().filter(|h| removed(h)) {
+    let mut gone: Vec<Hosted> = left.hosted().filter(removed).cloned().collect();
+    for hosted in &mut gone {
         hosts.keep(hosted);
     }
-    for base in &mut s.scripts.bases {
-        carry_gone(was, removed, base);
+    for to in step.into_iter().chain(&mut s.scripts.bases) {
+        carry(|| gone.iter(), to);
     }
 }
 
 /// Brings the installed plugins `to`, a project of the history, shares with `now` to the state
 /// `now` keeps: theirs may be from before it was last stored, and still have to be loaded.
 pub(crate) fn carry_states(now: &Project, to: &mut Arc<Project>) {
-    let newer = |hosted: &Hosted| now.hosted().find(|h| h.uid == hosted.uid && h.state != hosted.state);
-    if to.hosted().any(|h| newer(h).is_some()) {
-        for hosted in Arc::make_mut(to).hosted_mut() {
-            if let Some(newer) = newer(hosted) {
-                hosted.state.clone_from(&newer.state);
-            }
-        }
-    }
+    carry(|| now.hosted(), to);
 }
 
-/// Brings into `to` the settings `from` has for the installed plugins `gone` picks.
-fn carry_gone(from: &Project, gone: impl Fn(&Hosted) -> bool, to: &mut Arc<Project>) {
-    let newer = |hosted: &Hosted| from.hosted().find(|h| h.uid == hosted.uid && h.state != hosted.state && gone(h));
+/// Brings into `to` the settings the installed plugins `from` names have there.
+fn carry<'a, I: Iterator<Item = &'a Hosted>>(from: impl Fn() -> I, to: &mut Arc<Project>) {
+    let newer = |hosted: &Hosted| from().find(|h| h.uid == hosted.uid && h.state != hosted.state);
     if to.hosted().any(|h| newer(h).is_some()) {
         for hosted in Arc::make_mut(to).hosted_mut() {
             if let Some(newer) = newer(hosted) {
@@ -338,7 +333,8 @@ fn carry_gone(from: &Project, gone: impl Fn(&Hosted) -> bool, to: &mut Arc<Proje
 /// the settings the project had.
 pub(crate) fn carry_removed(s: &Session, kept: &Project, to: &mut Arc<Project>) {
     let hosts = s.with_renderer(|r| r.hosts());
-    carry_gone(kept, |h| !s.project.hosted().any(|l| l.uid == h.uid) || !hosts.plays(h), to);
+    let gone = |h: &&Hosted| !s.project.hosted().any(|l| l.uid == h.uid) || !hosts.plays(h);
+    carry(|| kept.hosted().filter(gone), to);
 }
 
 /// Gives the plugins of `to` the state they have in `from`.
