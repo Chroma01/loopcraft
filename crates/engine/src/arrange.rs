@@ -373,7 +373,8 @@ fn slice_clip(s: &mut Session, p: &Value) -> Result<Value> {
 /// Cut the selection at sorted song ticks and return its new indexes. Both halves
 /// of an automation clip keep its playback priority. Other tails go at the end.
 pub(crate) fn cut(s: &mut Session, list: &[usize], cuts: &[Tick]) -> Result<Vec<usize>> {
-    uncut(s, list.iter().copied(), cuts)?;
+    let made = cut_parts(s, list.iter().copied(), cuts)?;
+    let uncut = Arc::clone(&s.project);
     // What each reversed clip plays of its sample, as the parts need it.
     let sounds: Vec<Option<Sound>> = list.iter().map(|i| s.project.clips.get(*i).map(|c| s.sound(c))).collect();
     // A marker part plays on into its pieces from as far as its sampler has read.
@@ -414,6 +415,12 @@ pub(crate) fn cut(s: &mut Session, list: &[usize], cuts: &[Tick]) -> Result<Vec<
     selected.extend(clips.len()..clips.len() + appended.len());
     clips.extend(appended);
     project.clips = clips;
+    // Each part plays with the automation the cut leaves where it starts: an automation clip cut
+    // with it starts a part of its own there.
+    if let Err(refused) = parts_play(s, &made) {
+        s.project = uncut;
+        return Err(refused);
+    }
     Ok(selected)
 }
 
@@ -463,26 +470,55 @@ impl Sound {
 /// Refuses to cut a reversed clip at any of the song ticks `cuts` inside it where its parts could
 /// not play what it plays ([`Sound::bound`]).
 fn uncut(s: &Session, clips: impl IntoIterator<Item = usize>, cuts: &[Tick]) -> Result<()> {
+    parts_play(s, &cut_parts(s, clips, cuts)?)
+}
+
+/// The parts of the clips `clips` the song ticks `cuts` inside them start, each with its clip's
+/// index and the song tick that clip's sound ends at. Refuses a clip that is bound itself.
+fn cut_parts(s: &Session, clips: impl IntoIterator<Item = usize>, cuts: &[Tick]) -> Result<Vec<(usize, Tick, Vec<Clip>)>> {
+    let mut made = Vec::new();
     for i in clips {
         let Some(clip) = s.project.clips.get(i) else { continue };
         if !cuts.iter().any(|at| clip.start < *at && *at < clip.end()) {
             continue;
         }
         let sound = s.sound(clip);
-        // Each part a cut starts starts its sampler anew, with the automation playing there: it
-        // is bound as a clip of its own would be (one silent here can sound with that automation).
-        let part = |at: Tick| pieces(clip, sound, at, clip.end()).iter().find_map(|part| s.sound(part).bound);
-        let bound = sound.bound.or_else(|| cuts.iter().filter(|at| clip.start < **at && **at < clip.end()).find_map(|at| part(*at)));
-        let (how, off) = match bound {
-            Some(Bound::Loop) => ("round its sampler's loop", "the loop"),
-            Some(Bound::Pitch) => ("while its sampler moves its pitch", "the sampler's pitch envelope and pitch LFO"),
-            None => continue,
-        };
-        return Err(Error::BadParam(format!(
-            "clip {i} plays backwards {how}: cut there, its parts could not play what it plays (turn {off} off, or play it forwards, first)"
-        )));
+        if let Some(bound) = sound.bound {
+            return Err(bound_by(i, bound));
+        }
+        let parts = cuts.iter().filter(|at| clip.start < **at && **at < clip.end()).flat_map(|at| pieces(clip, sound, *at, clip.end()));
+        made.push((i, clip.start.saturating_add(sound.heard.min(clip.len)), parts.collect()));
+    }
+    Ok(made)
+}
+
+/// Refuses parts ([`cut_parts`]) that could not play what their clip played, as `s` plays them.
+/// Each starts its sampler anew, with the automation playing where it starts: it is bound as a
+/// clip of its own would be, and one in the silence after its clip's sound must stay silent.
+fn parts_play(s: &Session, made: &[(usize, Tick, Vec<Clip>)]) -> Result<()> {
+    for (i, heard, parts) in made {
+        for part in parts {
+            let sound = s.sound(part);
+            if let Some(bound) = sound.bound {
+                return Err(bound_by(*i, bound));
+            }
+            if part.start >= *heard && sound.heard > 0 {
+                return Err(Error::BadParam(format!(
+                    "clip {i} plays backwards into silence: cut there, a part could sound where it is silent, with the automation where that part starts (cut the clip after the automation changes, or play it forwards, first)"
+                )));
+            }
+        }
     }
     Ok(())
+}
+
+/// Why clip `i` is not cut: `bound` keeps its parts from playing what it plays.
+fn bound_by(i: usize, bound: Bound) -> Error {
+    let (how, off) = match bound {
+        Bound::Loop => ("round its sampler's loop", "the loop"),
+        Bound::Pitch => ("while its sampler moves its pitch", "the sampler's pitch envelope and pitch LFO"),
+    };
+    Error::BadParam(format!("clip {i} plays backwards {how}: cut there, its parts could not play what it plays (turn {off} off, or play it forwards, first)"))
 }
 
 /// The parts of a clip that lie in the song from `from` to `to`: one, none, or for a reversed clip

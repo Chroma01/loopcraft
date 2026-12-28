@@ -1049,6 +1049,53 @@ mod tests {
     }
 
     #[test]
+    fn a_reversed_clip_is_not_cut_where_automation_has_a_silent_part_sound() {
+        // As above, with a loop too short to play: the part from tick 48 on would play on through the whole region.
+        let (mut s, i) = session((0..2 * RATE as usize).map(|i| (i as f32 * 0.02).sin() * 0.5).collect());
+        let plugin = &mut s.edit().channels[i].plugin;
+        assert!(plugin.set(sampler::LOOP, 1.0) && plugin.set(sampler::LOOP_START, 0.5) && plugin.set(sampler::LOOP_END, 0.50003));
+        run(&mut s, "playlist.addClip", json!({"audio": i, "track": 0, "start": 0, "len": 576}));
+        run(&mut s, "playlist.clipProps", json!({"clip": 0, "reversed": true}));
+        automate(&mut s, i, sampler::END, 0.25, 48);
+        refused(&mut s, 24, "silence");
+        // With the curve muted the clip plays the whole region, and is cut as any other.
+        s.edit().clips[1].muted = true;
+        run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": 24}));
+        assert!(s.project.clips.len() > 2);
+    }
+
+    #[test]
+    fn a_reversed_clip_cut_with_its_automation_is_checked_with_the_automation_the_cut_leaves() {
+        use loopcraft_project::{AutoPoint, AutomationClip, CurveMode, Target};
+        let (mut s, i) = session((0..2 * RATE as usize).map(|i| (i as f32 * 0.02).sin() * 0.5).collect());
+        assert!(s.edit().channels[i].plugin.set(sampler::PITCH_DECAY, 1.0));
+        run(&mut s, "playlist.addClip", json!({"audio": i, "track": 0, "start": 0, "len": 192}));
+        run(&mut s, "playlist.clipProps", json!({"clip": 0, "reversed": true}));
+        // The depth holds at none up to tick 96 and steps to +12 there.
+        let target = Target::ChannelParam { channel: s.project.channels[i].id, param: sampler::PITCH_ENV };
+        let scale = s.project.automation_scale(&target).unwrap();
+        let points = vec![
+            AutoPoint { mode: CurveMode::Hold, ..AutoPoint::at(0, scale.level(0.0)) },
+            AutoPoint { mode: CurveMode::Hold, ..AutoPoint::at(96, scale.level(12.0)) },
+            AutoPoint::at(192, scale.level(12.0)),
+        ];
+        let project = s.edit();
+        project.automation.push(AutomationClip { target, points, ..AutomationClip::default() });
+        let source = ClipSource::Automation { index: 0 };
+        project.clips.push(Clip { track: 1, start: 0, len: 192, offset: 0, source, muted: false, group: 0, audio: Default::default() });
+        // The audio alone is cut: its part from 96 reads the curve just before the step, and starts no bend.
+        run(&mut s, "playlist.split", json!({"clips": [0], "tick": 96}));
+        assert!(s.project.clips.len() > 2);
+        run(&mut s, "edit.undo", json!({}));
+        // Cut with it, the curve's part starts at 96 with the step, and the audio's part with it would start the bend.
+        let before = s.project.clone();
+        let err = s.execute("playlist.split", &json!({"clips": [0, 1], "tick": 96})).expect_err("refused");
+        assert!(format!("{err:?}").contains("pitch"), "it says why: {err:?}");
+        assert_eq!(s.project.clips, before.clips);
+        assert_eq!(s.project.automation, before.automation);
+    }
+
+    #[test]
     fn a_reversed_clip_is_not_cut_round_a_loop_a_slower_tempo_lets_it_reach() {
         use loopcraft_project::{AutoPoint, AutomationClip, CurveMode, Target};
         // Two seconds of sample in 192 ticks at 60 BPM: at 30 BPM from tick 48 on, it comes to its loop at tick 120.
