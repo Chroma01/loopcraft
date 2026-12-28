@@ -52,11 +52,13 @@ goes into the user data folder instead, so save early.
   every fifteen seconds (the interval is in the same window). A save, a clean exit or a new project
   removes it. On macOS, ⌘Q, **Quit** in the Dock and logging out don't ask about unsaved work, so
   they leave the copy there. If it is still there at the next start, LoopCraft offers to recover it. Closing that
-  question with Escape keeps the copy, and the next start asks again; only **Discard** deletes it.
+  question with Escape keeps the copy, and the next start asks again; **Recover** puts a new copy in its
+  place, and **Discard** deletes it.
   Each open window keeps a copy of its own, also when two of them recover the same work.
-  When several are left, each start offers the newest. A copy that a newer LoopCraft wrote is not
-  offered, or stays after **Recover**, when this version would lose something in it. What you change in an installed plugin's own
-  editor is asked about and kept too, but the copy has it only once LoopCraft closes, or after the
+  When several are left, each start offers the newest. A copy that a newer LoopCraft wrote may not be
+  offered, or may stay after **Recover**, so that nothing in it that this version doesn't know is lost.
+  An earlier LoopCraft doesn't offer the copies of this one. What you change in an installed plugin's
+  own editor is asked about and kept too, but the copy has it only once LoopCraft closes, or after the
   next change to the project.
 
 ## Demo songs
