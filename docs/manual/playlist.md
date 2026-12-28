@@ -177,6 +177,7 @@ Its menu adds:
 | Fit to bars… | Stretches the clip to last that many bars |
 | Reset stretch | Returns the factor to 1 and keeps the same part of the sample. If the factor is already 1, it switches off Keep length. |
 | Chop at transients… | Cuts the clip at the hits of its sample. Sensitivity sets how faint a hit still cuts |
+| Chop at markers | Splits at embedded WAV cue points and keeps the audio before the first cut. Fades continue through each cut. The cuts follow the clip's offset, stretch and pitch, the sampler's pitch, tempo, loop and amp delay, and the song's tempo. Disabled when the clip or its sampler plays backwards, or no cue plays inside the clip (a sampler loop ends before the cues after it) |
 | Strip silence… | Takes the silent stretches out and leaves what sounds as clips of its own. Threshold is the level below which it counts as silence; the shortest silence is in milliseconds |
 
 Chopping and stripping silence are each one undo step, and need a clip that plays forwards.
@@ -285,6 +286,8 @@ Use it to save processor load on a finished track.
   with the project, so **Unfreeze** brings them back after a save and reload too, not only by undo.
 - **Unfreeze** removes the frozen clip from the current arrangement and unmutes its originals.
   If another clip uses the render, its channel stays available. The WAV stays on disk.
+- Until then the originals are left out when you edit a clip group they are in, and when
+  **Select all** or another command selects clips.
 - Clips that were muted when you froze the track are left alone.
 - While a track is frozen, edits to its channels and effects are not heard on it until you unfreeze
   and freeze again.
@@ -480,6 +483,8 @@ table is under [Keyboard and screen readers](interface.md#keyboard-and-screen-re
   length. No part of it could start where it is in the loop, so a slice, split or cut of time
   through it is refused and the clip is left as it is. Turn the loop off or play the clip
   forwards to cut it; time edits that only move it still work.
+  Once its start is trimmed it remembers what it was trimmed from, and can be cut anywhere: each
+  cut makes two parts, also where it goes round its loop or falls silent.
 - From the keyboard a clip is placed, selected, moved, trimmed at either end and removed; fades,
   gain, stretch and the points of an automation clip are the pointer's (or the clip menu's and the
   automation editor's).

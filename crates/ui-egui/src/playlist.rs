@@ -313,7 +313,27 @@ struct ClipDrag {
     revision: u64,
     /// A speed limit can keep a stretched clip longer than the request.
     stretch_from: Option<u32>,
+    reversed_from: Option<ReversedDrag>,
 }
+
+/// What the trims and slips of a reversed clip are worked out from.
+#[derive(Clone)]
+struct ReversedDrag {
+    /// The clip at the press, or as another command placed it during the drag.
+    whole: loopcraft_project::Clip,
+    /// How far the drag had come by `whole`.
+    done: i64,
+    /// Where the press was, while `whole` is the clip as it was there.
+    pressed: Option<PointerSpot>,
+    /// Where the drag last left the clip: anywhere else, another command placed it.
+    left: ClipPlace,
+}
+
+/// A clip's start, length and offset, and the whole play it is a part of.
+type ClipPlace = (u32, u32, u32, Option<loopcraft_project::Untrimmed>);
+
+/// How far across the screen the pointer is, and the time the view starts at.
+type PointerSpot = (f32, craft::time::Tick);
 
 /// Clips held by the body of one of them: they follow the pointer over time and tracks.
 struct Carried {
@@ -643,9 +663,9 @@ fn with_tool<'a>(lane: ClipLane<'a>, tool: Tool) -> ClipLane<'a> {
     .modifier_tool(Mods::CMD, TimelineTool::Selection)
 }
 
-/// Whether clip `clip` is in sight: not on a folded group's track.
+/// Whether clip `clip` is in sight: not on a folded group's track, nor hidden behind a frozen one's audio.
 fn clip_in_sight(project: &Project, clip: usize) -> bool {
-    project.clips.get(clip).is_some_and(|c| tracks::in_sight(project, c.track))
+    project.clips.get(clip).is_some_and(|c| !c.frozen_original() && tracks::in_sight(project, c.track))
 }
 
 /// The playlist panel's header controls: the tool strip and the pattern picker's switches.
@@ -1774,6 +1794,26 @@ mod tests {
         pick(&mut rig, 1, "unfreeze");
         let clips = &rig.app().session.project.clips;
         assert!(clips[..2].iter().all(|c| !c.muted && c.audio.frozen == 0), "{}", rig.app().status);
+    }
+
+    /// The originals behind a frozen track are out of Select all's reach and under no pointer.
+    #[test]
+    fn select_all_and_a_right_click_pass_a_frozen_tracks_originals_by() {
+        let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
+        for track in [0, 1] {
+            rig.run("playlist.addClip", json!({"track": track, "start": 0}));
+        }
+        let hidden = rig.rect("playlist.clip.0").center();
+        let original = &mut std::sync::Arc::make_mut(&mut rig.h.state_mut().session.project).clips[0];
+        (original.muted, original.audio.frozen) = (true, 99);
+        rig.send("ui.move", json!({"x": hidden.x, "y": hidden.y}));
+        assert!(!rig.has("playlist.clip.0"));
+        rig.h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        rig.frames(2);
+        assert_eq!(rig.app().playlist.selected, [1]);
+        rig.h.state_mut().playlist.selected.clear();
+        rig.click_at(hidden, json!({"button": "secondary"}));
+        assert_eq!(rig.app().session.project.clips.len(), 2, "nothing is shown there to delete");
     }
 
     #[test]

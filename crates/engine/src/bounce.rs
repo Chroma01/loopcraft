@@ -619,12 +619,12 @@ pub fn templates() -> Vec<String> {
 pub fn own_template(stem: &str) -> Option<Project> {
     // Only a name the folder lists: no other path is read.
     let listed = templates().into_iter().find(|name| name == stem)?;
-    serde_json::from_slice(&crate::read_file(templates_dir()?.join(format!("{listed}.{PROJECT_EXTENSION}"))).ok()?).ok()
+    Project::from_json(&crate::read_file(templates_dir()?.join(format!("{listed}.{PROJECT_EXTENSION}"))).ok()?).ok()
 }
 
 /// A user template by name, if there is one.
 pub fn template(name: &str) -> Option<Project> {
-    serde_json::from_slice(&crate::read_file(templates_dir()?.join(format!("{}.{PROJECT_EXTENSION}", safe_name(name)))).ok()?).ok()
+    Project::from_json(&crate::read_file(templates_dir()?.join(format!("{}.{PROJECT_EXTENSION}", safe_name(name)))).ok()?).ok()
 }
 
 fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
@@ -796,6 +796,32 @@ mod tests {
         assert!(played(&s) == heard);
         s.execute("playlist.unfreezeTrack", &json!({"track": 0})).unwrap();
         assert_eq!(s.project.channels, channels);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A clip group and the commands that pick clips reach the clips a track shows, not the
+    /// originals a freeze keeps muted behind its audio.
+    #[test]
+    fn frozen_originals_stay_out_of_clip_groups_and_picked_clips() {
+        let (mut s, dir) = saved_session("freeze-groups");
+        s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
+        for track in [0, 1] {
+            s.execute("playlist.addClip", &json!({"track": track, "start": 0})).unwrap();
+        }
+        s.execute("playlist.group", &json!({"clips": [0, 1]})).unwrap();
+        let original = s.project.clips[0].clone();
+        s.execute("playlist.freezeTrack", &json!({"track": 0, "tail": 0})).unwrap();
+        assert!(s.project.clips[0].frozen_original());
+        for muted in [true, false] {
+            s.execute("playlist.muteClips", &json!({"clips": [1], "muted": muted})).unwrap();
+            assert!(s.project.clips[0].muted && s.project.clips[1].muted == muted, "the original would sound on top of its render");
+        }
+        for (id, picked) in [("playlist.selectClipsInTime", json!([1, 2])), ("pattern.selectInPlaylist", json!([1]))] {
+            assert_eq!(s.execute(id, &json!({"start": 0, "end": 96})).unwrap()["clips"], picked, "{id}");
+        }
+        assert_eq!(s.execute("playlist.removeClips", &json!({"clips": [1]})).unwrap()["removed"], 1);
+        assert_eq!(s.execute("playlist.unfreezeTrack", &json!({"track": 0})).unwrap()["restored"], 1);
+        assert_eq!(s.project.clips, [original]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1108,6 +1134,21 @@ mod tests {
         assert!(fresh.execute("file.newFromTemplate", &json!({"template": "Mixing", "own": true})).is_err(), "a starter is not one of yours");
         assert!(fresh.execute("file.newFromTemplate", &json!({"template": "no such template", "own": true})).is_err());
         assert_eq!(fresh.project, Session::default().project, "and a refusal leaves the project as it was");
+
+        // One from a newer version says what was left out of it, by its name or as one's own; another says nothing.
+        let file = templates_dir().unwrap().join(format!("{name}.{PROJECT_EXTENSION}"));
+        for newer in [false, true] {
+            if newer {
+                let mut doc = serde_json::to_value(Project::default()).unwrap();
+                doc["version"] = json!(loopcraft_project::VERSION + 1);
+                doc["channels"][0]["plugin"]["kind"] = json!("future-synth");
+                std::fs::write(&file, serde_json::to_vec(&doc).unwrap()).unwrap();
+            }
+            for own in [false, true] {
+                let out = Session::default().execute("file.newFromTemplate", &json!({"template": name, "own": own})).unwrap();
+                assert_eq!((out.is_null(), out["warnings"].to_string().contains("newer LoopCraft")), (!newer, newer), "own: {own}, {out}");
+            }
+        }
 
         // `own` takes a file's own name, as file.templates lists it, not the name cleaned as saving
         // cleans it: two files that clean to the same name each open as themselves.
