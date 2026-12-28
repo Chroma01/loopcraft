@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use craft_atomic::RenameRetry;
+use loopcraft_audio::hosted::Unkept;
 use loopcraft_project::{Project, VERSION};
 use serde_json::{Value, json};
 
@@ -121,7 +122,7 @@ impl RecoveryCopy {
 
 /// Whether the file at `path` is `json`, as far as it can be read.
 fn has(path: &Path, json: &[u8]) -> bool {
-    std::fs::read(path).is_ok_and(|there| there == json)
+    crate::read_file(path).is_ok_and(|there| there == json)
 }
 
 /// Reads a recovery copy. One that a newer LoopCraft wrote in a newer format, or with an instrument or
@@ -264,6 +265,8 @@ impl Session {
     /// The own editor of the installed plugin `uid` is shown: what it changes is unsaved work, though
     /// no command changed it ([`Self::take_in_plugin_edits`]). What automation changed before is not.
     pub fn plugin_editor_shown(&mut self, uid: u64) {
+        // Shown again, it can have been changed since a save said that its settings are not in it.
+        self.unkept_editors.remove(&uid);
         if !self.shown_editors.contains(&uid) {
             let _ = crate::hosting::store_states(self);
             self.shown_editors.insert(uid);
@@ -273,22 +276,26 @@ impl Session {
     /// Forgets the shown editors but those of plugins that the project before this one, `before`,
     /// has too: the loaded copy of such a plugin plays on, and its editor stays open.
     pub(crate) fn keep_shown_editors(&mut self, before: &Project) {
+        self.unkept_editors.clear();
         let plugin = |project: &Project, uid| project.hosted().find(|h| h.uid == uid).map(|h| (h.format, h.path.clone(), h.id.clone()));
         let project = &self.project;
         self.shown_editors.retain(|uid| plugin(project, *uid).is_some_and(|now| plugin(before, *uid) == Some(now)));
     }
 
     /// Takes into the project what installed plugins hold by now, for a host about to ask whether to
-    /// save or to close. A change made in a plugin's own editor makes a revision of its own.
-    pub fn take_in_plugin_edits(&mut self) {
+    /// save or to close. A change made in a plugin's own editor makes a revision of its own. Answers a
+    /// warning for each plugin whose editor was shown and whose settings the project could not take in.
+    pub fn take_in_plugin_edits(&mut self) -> Vec<String> {
         if self.shown_editors.is_empty() {
-            return;
+            return Vec::new();
         }
-        let before = self.project.clone();
-        let _ = crate::hosting::store_states(self);
-        if self.edited_in_plugins(&before) {
+        let (before, counted) = (self.project.clone(), self.unkept_editors.clone());
+        let mut unkept = crate::hosting::store_states(self);
+        if self.edited_in_plugins(&before) || !self.unkept_editors.is_subset(&counted) {
             self.revision += 1;
         }
+        unkept.retain(|(uid, _)| self.shown_editors.contains(uid));
+        crate::hosting::too_large_warnings(&self.project, &unkept, "project")
     }
 
     /// The project took in the state of its plugins, which was that of `before`. No revision: a drag
@@ -297,6 +304,14 @@ impl Session {
         // The recovery copy has the states of before.
         self.autosaved = None;
         self.dirty |= self.edited_in_plugins(before);
+    }
+
+    /// The plugins `unkept` did not give their settings. Of one whose editor was shown they may have
+    /// changed, and count as unsaved work: once, since the save that follows says they are not in it.
+    pub(crate) fn plugin_states_unkept(&mut self, unkept: &[(u64, Unkept)]) {
+        let unkept = unkept.iter().map(|(uid, _)| *uid).filter(|uid| self.shown_editors.contains(uid)).collect();
+        let counted = std::mem::replace(&mut self.unkept_editors, unkept);
+        self.dirty |= !self.unkept_editors.is_subset(&counted);
     }
 
     /// Whether a plugin's state is another than in `before`, and its own editor was shown. The state
@@ -536,8 +551,16 @@ mod tests {
     #[test]
     fn a_copy_that_does_not_hold_the_work_is_written_again() {
         type Damage = fn(&Path) -> std::io::Result<()>;
-        let damages: [(&str, Damage); 5] = [
+        #[cfg(unix)]
+        let pipe: Damage = |path| {
+            std::fs::remove_file(path)?;
+            std::process::Command::new("mkfifo").arg(path).status().map(|made| assert!(made.success()))
+        };
+        let damages = [
+            #[cfg(unix)]
+            ("a pipe", pipe),
             ("gone", |path| std::fs::remove_file(path)),
+            ("too large", |path| File::create(path)?.set_len(crate::MAX_FILE_BYTES + 1)),
             ("a folder", |path| std::fs::remove_file(path).and_then(|()| std::fs::create_dir(path))),
             ("empty", |path| std::fs::write(path, b"")),
             ("cut off", |path| std::fs::read(path).and_then(|bytes| std::fs::write(path, &bytes[..bytes.len() / 2]))),

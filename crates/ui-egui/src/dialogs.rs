@@ -265,8 +265,10 @@ pub(crate) fn settle_recovery(app: &mut LoopcraftApp) {
     if !asked || app.notes_to_finish() {
         app.end_note_take();
     }
-    if !(asked && playing) {
-        app.session.take_in_plugin_edits();
+    let unkept = if asked && playing { Vec::new() } else { app.session.take_in_plugin_edits() };
+    if !work_let_go(app) {
+        // As below, only the terminal is left to say it.
+        unkept.iter().for_each(|warning| eprintln!("loopcraft: {warning}"));
     }
     if work_let_go(app) || !app.session.dirty {
         app.session.clear_autosave();

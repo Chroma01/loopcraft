@@ -63,7 +63,8 @@ goes into the user data folder instead, so save early.
   An earlier LoopCraft doesn't offer the copies of this one, nor one of its own that this one has
   offered: open this one to recover them. What you change in an installed plugin's
   own editor is asked about and kept too, but the copy has it only once LoopCraft closes, or after the
-  next change to the project.
+  next change to the project. A plugin whose editor was opened and that can't give its settings is asked
+  about once, and **Save** then says that they are not in the file.
 
 ## Demo songs
 

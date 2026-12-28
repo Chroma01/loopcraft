@@ -12,6 +12,9 @@ static KNOB: AtomicU8 = AtomicU8::new(1);
 /// As [`KNOB`], of another plugin: 0 for the state it was loaded with.
 static OTHER_KNOB: AtomicU8 = AtomicU8::new(0);
 
+/// Where [`KNOB`] is stuck: the plugin fails to give its state.
+const STUCK: u8 = u8::MAX;
+
 struct Synth;
 
 /// The plugin with the other knob, and the state it was loaded with.
@@ -30,7 +33,10 @@ impl hosted::Plugin for Other {
 impl hosted::Plugin for Synth {
     fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {}
     fn save(&mut self) -> Option<Vec<u8>> {
-        Some(vec![KNOB.load(Ordering::Relaxed)])
+        Some(KNOB.load(Ordering::Relaxed)).filter(|knob| *knob != STUCK).map(|knob| vec![knob])
+    }
+    fn failed(&self) -> bool {
+        KNOB.load(Ordering::Relaxed) == STUCK
     }
 }
 
@@ -107,6 +113,7 @@ fn what_a_plugins_own_editor_changed_is_unsaved_work_and_in_the_recovery_copy() 
     s.take_in_plugin_edits();
     assert!(!s.dirty, "not shown since");
     a_second_editor_shown_loses_no_edit_of_the_first(&mut s, &path);
+    settings_a_plugin_fails_to_give_are_unsaved_work_once(&mut s, &path);
     recovered_settings_play_though_the_saved_song_is_open(&mut s, &root);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -144,6 +151,38 @@ fn a_second_editor_shown_loses_no_edit_of_the_first(s: &mut Session, path: &Valu
     s.execute("file.save", path).unwrap();
     s.take_in_plugin_edits();
     assert!(!s.dirty && autosave::recovery().is_none());
+}
+
+/// Both plugins are loaded, and saved with their editors shown.
+fn settings_a_plugin_fails_to_give_are_unsaved_work_once(s: &mut Session, path: &Value) {
+    KNOB.store(STUCK, Ordering::Relaxed);
+    let revision = s.revision;
+    let warnings = s.take_in_plugin_edits();
+    assert!(warnings.len() == 1 && warnings[0].starts_with("Synth: it failed to give"), "{warnings:?}");
+    assert!(s.dirty && s.revision == revision + 1);
+    s.take_in_plugin_edits();
+    assert_eq!(s.revision, revision + 1, "an answer to the question is still about the same work");
+    let saved = s.execute("file.save", path).unwrap();
+    assert!(saved["warnings"][0].as_str().unwrap().starts_with("Synth: it failed to give"), "{saved}");
+    assert!(!s.dirty);
+    assert_eq!(s.take_in_plugin_edits().len(), 1);
+    assert!(!s.dirty, "the save said it");
+    // Another editor shown finds it out too.
+    s.plugin_editor_shown(7);
+    s.plugin_editor_shown(8);
+    s.execute("transport.tempo", &json!({"bpm": 97})).unwrap();
+    assert!(s.autosave().unwrap());
+    s.execute("file.save", path).unwrap();
+    // Once it gave its settings, the next time it fails counts again.
+    KNOB.store(8, Ordering::Relaxed);
+    s.take_in_plugin_edits();
+    assert!(s.dirty);
+    s.execute("file.save", path).unwrap();
+    KNOB.store(STUCK, Ordering::Relaxed);
+    s.take_in_plugin_edits();
+    assert!(s.dirty);
+    KNOB.store(8, Ordering::Relaxed);
+    s.execute("file.save", path).unwrap();
 }
 
 /// As at a start that opens the last project first, and then offers the unsaved work on it.

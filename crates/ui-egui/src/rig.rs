@@ -86,15 +86,27 @@ pub(crate) const KEPT: &str = "kept";
 /// Where the knob of each [`Kept`] is, by the plugin's path: each test has a path of its own.
 static KNOBS: Mutex<BTreeMap<String, u8>> = Mutex::new(BTreeMap::new());
 
+/// Where the knob of a [`Kept`] is stuck: it fails to give its state.
+pub(crate) const STUCK: u8 = u8::MAX;
+
 /// Turns the knob in the own editor of the [`Kept`] at `path`.
 pub(crate) fn turn_knob(path: &str, to: u8) {
     KNOBS.lock().unwrap().insert(path.into(), to);
 }
 
+impl Kept {
+    fn knob(&self) -> Option<u8> {
+        KNOBS.lock().unwrap().get(&self.path).copied()
+    }
+}
+
 impl hosted::Plugin for Kept {
     fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {}
     fn save(&mut self) -> Option<Vec<u8>> {
-        KNOBS.lock().unwrap().get(&self.path).map(|knob| vec![*knob])
+        self.knob().filter(|knob| *knob != STUCK).map(|knob| vec![knob])
+    }
+    fn failed(&self) -> bool {
+        self.knob() == Some(STUCK)
     }
     fn handle(&self) -> u64 {
         1

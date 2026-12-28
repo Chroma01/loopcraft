@@ -262,6 +262,7 @@ pub(crate) fn store_states(s: &mut Session) -> Vec<(u64, Unkept)> {
         let before = std::mem::replace(&mut s.project, Arc::new(project));
         s.plugin_states_changed(&before);
     }
+    s.plugin_states_unkept(&too_large);
     too_large
 }
 

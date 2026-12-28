@@ -4665,6 +4665,45 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// What its editor changed can't be read, so no one can tell that nothing is lost.
+    #[test]
+    fn a_plugin_that_fails_to_give_its_settings_is_asked_about_once() {
+        let dir = rig::sandbox("unkept-settings");
+        let failing = || {
+            let mut rig = with_plugin_editor(&dir);
+            turn_knob(&mut rig, rig::STUCK);
+            rig
+        };
+        let closes = |rig: &mut rig::Rig| dialogs::close_requested(rig.h.state_mut()) == craft::ui::shell::embed::CloseDecision::Close;
+        for discards in ["file.exit", "file.new"] {
+            let mut rig = failing();
+            rig.h.state_mut().invoke(discards);
+            rig.frames(3);
+            rig.click("confirm.save");
+            rig.frames(3);
+            let app = rig.app();
+            assert!(app.status.contains("Kept: it failed to give its current settings"), "{discards}: {}", app.status);
+            assert!(!app.session.dirty && app.session.path.is_some(), "{discards}: the project stays open to read that");
+            assert!(closes(&mut rig), "{discards}: it was said");
+            // In its editor again, more can be changed.
+            rig.click("plugin.Channel(0).editor");
+            assert!(!closes(&mut rig), "{discards}");
+        }
+        for (answer, kept) in [(Some("confirm.dontSave"), false), (Some("confirm.cancel"), true), (None, true)] {
+            let mut rig = failing();
+            if let Some(answer) = answer {
+                ask(&mut rig);
+                rig.click(answer);
+            }
+            eframe::App::on_exit(rig.h.state_mut());
+            let left = loopcraft_engine::autosave::recovery();
+            assert_eq!(left.is_some(), kept, "{answer:?}");
+            assert!(left.is_none_or(|project| project.hosted().any(|plugin| plugin.state_bytes() == [1])), "{answer:?}: the last settings it gave");
+            rig.run("file.discardRecovery", json!({}));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn what_goes_on_by_itself_after_the_answer_brings_no_work_back() {
         let dir = rig::sandbox("goes-on");
