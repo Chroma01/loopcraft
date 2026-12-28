@@ -634,18 +634,10 @@ pub fn own_template(stem: &str) -> Option<Project> {
     Project::from_json(&crate::read_file(templates_dir()?.join(format!("{listed}.{PROJECT_EXTENSION}"))).ok()?).ok()
 }
 
-/// A user template by name, if there is one.
+/// A user template by name, if there is one: the file [`template_taken`] finds.
 pub fn template(name: &str) -> Option<Project> {
-    let own = templates();
-    let file = exact_among(&own, name).cloned().unwrap_or_else(|| template_name(name));
-    Project::from_json(&crate::read_file(templates_dir()?.join(format!("{file}.{PROJECT_EXTENSION}"))).ok()?).ok()
-}
-
-/// The template in `own` whose file is named `name` as given, or as [`safe_name`] makes it before
-/// any normalisation: a folder that tells `Å` (U+212B) from `Å` (U+00C5) can hold both.
-fn exact_among<'a>(own: &'a [String], name: &str) -> Option<&'a String> {
-    let cleaned = safe_name(name);
-    own.iter().find(|own| **own == name).or_else(|| own.iter().find(|own| **own == cleaned))
+    let file = template_file_taken(name)?;
+    Project::from_json(&crate::read_file(templates_dir()?.join(file)).ok()?).ok()
 }
 
 /// The file name (without extension) a template saved as `name` gets: [`safe_name`] of its
@@ -655,9 +647,9 @@ fn template_name(name: &str) -> String {
     safe_name(&name.nfc().collect::<String>())
 }
 
-/// The user's template that saving under `name` would replace, as its file is spelled: the file
-/// name is made by [`template_name`], and one spelled otherwise is the same file where case is ignored.
-/// A file [`templates`] does not list (`Mixing.LOOPPROJ`, say) counts too where it is that file.
+/// The user's template that saving under `name` would replace (and opening it opens), as its file
+/// is spelled: the entry the file system opens for the name, listed or not (`Mixing.LOOPPROJ`,
+/// say), and only where there is none a listed one that differs in case or accent form.
 pub fn template_taken(name: &str) -> Option<String> {
     template_file_taken(name).map(|file| stem(&file))
 }
@@ -671,27 +663,55 @@ pub fn template_file_taken(name: &str) -> Option<String> {
 /// [`template_taken`] for `typed`, with `own` the templates listed: the name of the file it would
 /// replace, extension and all.
 fn taken_among(own: &[String], typed: &str) -> Option<String> {
-    let name = template_name(typed);
-    // Its own spelling first, then its own case: a folder that tells case or normalisation apart
-    // can hold both (HFSX keeps `Café` and `café` decomposed, as two files).
-    let listed = exact_among(own, typed)
-        .or_else(|| own.iter().find(|own| **own == name))
-        .or_else(|| own.iter().find(|own| composed(own) == name))
-        .or_else(|| own.iter().find(|own| folded(own) == folded(&name)));
-    listed.map(|own| format!("{own}.{PROJECT_EXTENSION}")).or_else(|| {
-        let dir = templates_dir()?;
-        let file = format!("{name}.{PROJECT_EXTENSION}");
-        dir.join(&file).exists().then(|| spelled_in(&dir, &file).unwrap_or(file))
-    })
+    taken_in(&Disk(templates_dir()?), own, typed)
 }
 
-/// The file in `dir` that is `file` where case and Unicode normalisation are ignored, as the folder
-/// spells it (`Mixing.LOOPPROJ` for `mixing.loopproj`, a decomposed `Café` for `café`), if the
-/// folder can be listed. One in the same case wins where the folder holds both.
-fn spelled_in(dir: &std::path::Path, file: &str) -> Option<String> {
-    let names: Vec<String> = std::fs::read_dir(dir).ok()?.flatten().filter_map(|entry| entry.file_name().into_string().ok()).collect();
-    let same_case = names.iter().find(|own| composed(own) == composed(file));
-    same_case.or_else(|| names.iter().find(|own| folded(own) == folded(file))).cloned()
+/// [`taken_among`] in `folder`. The file the file system itself opens for the name, as typed and
+/// then as saving makes it, always wins (whatever it tells apart: `Å` from `Å`, `Café` from a
+/// decomposed `Café`). Only where there is none is a listed template that is the same once accents
+/// are composed (in the case typed first) or case is folded taken.
+fn taken_in(folder: &impl Folder, own: &[String], typed: &str) -> Option<String> {
+    let name = template_name(typed);
+    let opened = [safe_name(typed), name.clone()].into_iter().find_map(|stem| folder.opens(&format!("{stem}.{PROJECT_EXTENSION}")));
+    let listed = || own.iter().find(|own| composed(own) == name).or_else(|| own.iter().find(|own| folded(own) == folded(&name)));
+    opened.or_else(|| listed().map(|own| format!("{own}.{PROJECT_EXTENSION}")))
+}
+
+/// What the template lookup asks of a folder, so a test can stand in for a file system this
+/// machine does not have.
+trait Folder {
+    /// The entry the file system opens for `file`, as the folder spells it, if there is one.
+    fn opens(&self, file: &str) -> Option<String>;
+}
+
+/// The folder on disk.
+struct Disk(PathBuf);
+
+impl Folder for Disk {
+    fn opens(&self, file: &str) -> Option<String> {
+        let path = self.0.join(file);
+        std::fs::metadata(&path).ok()?;
+        // A folder that cannot be listed: the path itself.
+        let Ok(entries) = std::fs::read_dir(&self.0) else { return Some(file.to_string()) };
+        let names: Vec<String> = entries.flatten().filter_map(|entry| entry.file_name().into_string().ok()).collect();
+        let entry = names.iter().find(|own| *own == file).or_else(|| names.iter().find(|own| is_entry(&path, &self.0.join(own))));
+        Some(entry.cloned().unwrap_or_else(|| file.to_string()))
+    }
+}
+
+/// Whether `entry` is the file `path` opens.
+#[cfg(unix)]
+fn is_entry(path: &Path, entry: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |p: &Path| std::fs::metadata(p).map(|m| (m.dev(), m.ino())).ok();
+    id(path).is_some_and(|opened| id(entry) == Some(opened))
+}
+
+/// Whether `entry` is the file `path` opens, as the file system names it (Windows gives the
+/// spelling it keeps).
+#[cfg(not(unix))]
+fn is_entry(path: &Path, entry: &Path) -> bool {
+    std::fs::canonicalize(path).ok().is_some_and(|opened| opened.file_name() == entry.file_name())
 }
 
 /// `name` with its accents composed (NFC).
@@ -1240,36 +1260,56 @@ mod tests {
         let _ = std::fs::remove_file(&capitals);
     }
 
-    /// The file a name is taken by is found as the folder spells it, extension and all.
-    #[test]
-    fn a_taken_template_file_is_found_as_the_folder_spells_it() {
-        let dir = std::env::temp_dir().join(format!("loopcraft-spelled-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let upper = format!("Mixing.{}", PROJECT_EXTENSION.to_uppercase());
-        std::fs::write(dir.join(&upper), b"mine").unwrap();
-        let found = spelled_in(&dir, &format!("mixing.{PROJECT_EXTENSION}"));
-        let other = spelled_in(&dir, &format!("mastering.{PROJECT_EXTENSION}"));
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(found.as_deref(), Some(upper.as_str()));
-        assert_eq!(stem(&upper), "Mixing");
-        assert_eq!(stem(&format!("my.song.{PROJECT_EXTENSION}")), "my.song");
-        assert_eq!(other, None);
+    /// A stand-in for a file system this machine may not have: its entries, and which of them it
+    /// opens for a name.
+    struct StandIn(Vec<String>, fn(&str) -> String);
+
+    impl Folder for StandIn {
+        fn opens(&self, file: &str) -> Option<String> {
+            self.0.iter().find(|own| (self.1)(own) == (self.1)(file)).cloned()
+        }
     }
 
-    /// A folder that normalises Unicode (HFS+) lists `Café` with a decomposed accent: a name typed
-    /// with the composed one is that template, and is found as the folder spells it.
+    /// The entry the file system opens for the name wins over a listed template that is only the
+    /// same once normalised; only where it opens none is the listing searched.
     #[test]
-    fn a_taken_template_is_found_whatever_the_form_of_its_accents() {
-        let (decomposed, composed) = ("Cafe\u{301}", "caf\u{e9}");
-        let dir = std::env::temp_dir().join(format!("loopcraft-accents-{}", std::process::id()));
+    fn the_file_the_file_system_opens_for_the_name_is_the_template_taken() {
+        let ext = PROJECT_EXTENSION;
+        let upper = ext.to_uppercase();
+        // NTFS ignores case but keeps normalisation forms apart.
+        let ntfs = |name: &str| name.to_uppercase();
+        let folder = StandIn(vec![format!("Caf\u{e9}.{upper}"), format!("Cafe\u{301}.{ext}"), format!("Mixing.{upper}")], ntfs);
+        let listed = ["Cafe\u{301}".to_string()];
+        let taken = |typed| taken_in(&folder, &listed, typed);
+        assert_eq!(taken("Caf\u{e9}"), Some(format!("Caf\u{e9}.{upper}")));
+        assert_eq!(taken("mixing"), Some(format!("Mixing.{upper}")));
+        assert_eq!(taken("mastering"), None);
+        // HFS+ ignores case and normalisation, and keeps accents decomposed.
+        let folder = StandIn(vec![format!("Cafe\u{301}.{upper}")], folded);
+        assert_eq!(taken_in(&folder, &[], "caf\u{e9}"), Some(format!("Cafe\u{301}.{upper}")));
+        // Opened nowhere (a folder that tells them apart): the listed one the same once composed.
+        let folder = StandIn(vec![format!("Cafe\u{301}.{ext}")], |name| name.to_string());
+        assert_eq!(taken_in(&folder, &listed, "caf\u{e9}"), Some(format!("Cafe\u{301}.{ext}")));
+        assert_eq!(stem(&format!("my.song.{ext}")), "my.song");
+    }
+
+    /// On a real folder, the entry opened for a name is found as the folder spells it.
+    #[test]
+    fn the_file_opened_for_a_name_is_found_in_a_real_folder() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-opened-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let upper = format!("{decomposed}.{}", PROJECT_EXTENSION.to_uppercase());
-        std::fs::write(dir.join(&upper), b"mine").unwrap();
-        let found = spelled_in(&dir, &format!("{composed}.{PROJECT_EXTENSION}"));
+        let (mixing, cafe) = (format!("Mixing.{PROJECT_EXTENSION}"), format!("Cafe\u{301}.{PROJECT_EXTENSION}"));
+        for file in [&mixing, &cafe] {
+            std::fs::write(dir.join(file), b"mine").unwrap();
+        }
+        let folder = Disk(dir.clone());
+        let found = [&mixing, &cafe, &format!("Mastering.{PROJECT_EXTENSION}")].map(|file| folder.opens(file));
+        // Where the folder ignores case or normalisation, another spelling opens the same entry.
+        let other = [format!("mixing.{PROJECT_EXTENSION}"), format!("Caf\u{e9}.{PROJECT_EXTENSION}")].map(|file| folder.opens(&file));
+        let alike = [dir.join(format!("mixing.{PROJECT_EXTENSION}")).exists(), dir.join(format!("Caf\u{e9}.{PROJECT_EXTENSION}")).exists()];
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(found.as_deref(), Some(upper.as_str()));
-        let listed = taken_among(&[decomposed.to_string()], composed);
-        assert_eq!(listed, Some(format!("{decomposed}.{PROJECT_EXTENSION}")));
+        assert_eq!(found, [Some(mixing.clone()), Some(cafe.clone()), None]);
+        assert_eq!(other, [alike[0].then_some(mixing), alike[1].then_some(cafe)]);
     }
 
     /// Where a folder tells them apart, `Å` (U+212B) and `Å` (U+00C5) are two templates: each name
