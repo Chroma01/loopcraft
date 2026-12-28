@@ -327,21 +327,30 @@ fn with_warnings(value: Value, warnings: Vec<String>) -> Value {
     value
 }
 
-/// The highest uid an installed plugin had in any project played in this process. A running copy is
-/// known by its uid and keeps its own settings, and the running copies are the process's (a fresh
-/// copy starts in the state of the live one under its uid, `loopcraft_audio::hosted::set_live`), so
-/// a plugin that comes in, in any session, gets one never used before.
+/// The last uid given to an installed plugin in this process. A running copy is known by its uid
+/// and keeps its own settings, and the running copies are the process's (a fresh copy starts in
+/// the state of the live one under its uid, `loopcraft_audio::hosted::set_live`), so every uid,
+/// in any session, is taken from here ([`new_uid`]).
 static LAST_UID: AtomicU64 = AtomicU64::new(0);
 
-/// The highest uid used in this process so far ([`LAST_UID`]).
-pub(crate) fn last_uid() -> u64 {
-    LAST_UID.load(Ordering::Relaxed)
+/// A uid no plugin of this process has had, taken at once: two sessions never get the same one.
+pub(crate) fn new_uid() -> u64 {
+    LAST_UID.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+}
+
+/// `project`, come in from outside the session (a file, a host), as the session holds it: its
+/// installed plugins are its own, never running copies some session has under the same uids.
+fn adopted(mut project: Project) -> Arc<Project> {
+    project.hosted_mut().for_each(|hosted| hosted.uid = 0);
+    let mut project = Arc::new(project);
+    prune(&mut project);
+    project
 }
 
 /// Drops the note lists that hold nothing: a channel without notes in a pattern is one the
 /// pattern does not list. Kept true of every project a session holds, so that a command which
 /// only looked at a channel's notes, or took the last of them away, leaves the project as one
-/// that never had them. A plugin given a uid gets one never used before ([`LAST_UID`]).
+/// that never had them. A plugin without a uid of its own gets a new one ([`new_uid`]).
 fn prune(project: &mut Arc<Project>) {
     if project.patterns.iter().any(|pattern| pattern.notes.values().any(Vec::is_empty)) {
         for pattern in &mut Arc::make_mut(project).patterns {
@@ -350,7 +359,7 @@ fn prune(project: &mut Arc<Project>) {
     }
     // A copied plugin plays a copy of its own.
     if !project.uids_given() {
-        Arc::make_mut(project).give_uids(last_uid());
+        Arc::make_mut(project).give_uids(new_uid);
     }
 }
 
@@ -516,12 +525,7 @@ impl Default for Session {
 impl Session {
     pub fn new(mut project: Project) -> Self {
         autoedit::restore_placement_modes(&mut project);
-        // Uids near the highest there is (a damaged file's) would leave none to give: count anew.
-        if project.last_uid() > u64::MAX / 2 {
-            project.hosted_mut().for_each(|hosted| hosted.uid = 0);
-        }
-        let mut project = Arc::new(project);
-        prune(&mut project);
+        let project = adopted(project);
         let saved_mixer = project.mixer.iter().map(|t| t.instance).collect();
         let bank = Arc::new(SampleBank::new());
         let mut s = Session {
@@ -607,7 +611,6 @@ impl Session {
     /// Stretched sampler audio and reverb impulse responses the project newly asks for follow
     /// from a worker: until they are there, the renderer plays what it has.
     pub(crate) fn sync(&mut self) {
-        LAST_UID.fetch_max(self.project.last_uid(), Ordering::Relaxed);
         let last = |len: usize| len.saturating_sub(1);
         self.pattern = self.pattern.min(last(self.project.patterns.len()));
         self.channel = self.channel.min(last(self.project.channels.len()));
@@ -913,14 +916,13 @@ impl Session {
         self.metronome_insert = None;
         self.monitor_insert = None;
         // Its installed plugins are its own, not the running ones of the project it replaces.
-        project.hosted_mut().for_each(|hosted| hosted.uid = 0);
+        let project = adopted(project);
         // Those of the project it replaces go: only a script running, should it fail, has a use for
         // their settings, as it goes back to that project.
         if !self.scripts.bases.is_empty() {
             hosting::let_go(self, &self.project.clone(), None, &project);
         }
-        self.project = Arc::new(project);
-        prune(&mut self.project);
+        self.project = project;
         self.saved_mixer = self.project.mixer.iter().map(|t| t.instance).collect();
         self.pattern_ids = Arc::default();
         self.view.composer.render = None;

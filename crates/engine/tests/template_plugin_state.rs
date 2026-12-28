@@ -64,8 +64,9 @@ fn the_template_and_the_package_keep_an_installed_plugins_state_as_save_does() {
     project.channels[0].plugin = Plugin::of_hosted(Hosted { id: "synth".into(), name: "Synth".into(), uid: 7, ..Hosted::default() }, true);
     let mut s = Session::new(project);
     s.execute("channel.select", &json!({"channel": 0})).unwrap();
+    let uid = s.project.hosted().next().map_or(0, |h| h.uid);
     let loaded = (0..500).any(|_| {
-        let loaded = s.with_renderer(|r| r.hosts().get(7).is_some());
+        let loaded = s.with_renderer(|r| r.hosts().get(uid).is_some());
         if !loaded {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }

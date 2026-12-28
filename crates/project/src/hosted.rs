@@ -81,15 +81,13 @@ impl crate::Project {
     }
 
     /// Gives every hosted plugin a uid of its own, in place of a missing or shared one (a copied
-    /// channel's, say): one past those it has and past `used`. Answers how many it gave.
-    pub fn give_uids(&mut self, used: u64) -> usize {
-        let mut next = self.last_uid().max(used);
+    /// channel's, say): each the next `fresh` gives. Answers how many it gave.
+    pub fn give_uids(&mut self, mut fresh: impl FnMut() -> u64) -> usize {
         let (mut seen, mut given) = (std::collections::BTreeSet::new(), 0);
         for h in self.hosted_mut() {
             if h.uid == 0 || !seen.insert(h.uid) {
-                next = next.saturating_add(1);
-                h.uid = next;
-                seen.insert(next);
+                h.uid = fresh();
+                seen.insert(h.uid);
                 given += 1;
             }
         }

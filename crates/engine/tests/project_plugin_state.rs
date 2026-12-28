@@ -537,6 +537,36 @@ fn a_copy_or_a_state_file_of_a_plugin_that_fails_to_give_its_settings_says_so() 
 }
 
 #[test]
+fn a_session_made_from_a_project_with_the_uids_of_another_sessions_plugins_plays_and_saves_its_own() {
+    let dir = folder("sessions");
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    std::fs::write(path("a.loopproj"), serde_json::to_vec(&project("sessions", b"a")).unwrap()).unwrap();
+    let mut first = Session::default();
+    run(&mut first, "file.open", json!({"path": path("a.loopproj")}));
+    turn(&first, b"turned");
+
+    // The same plugins under the same uids, with settings of their own.
+    let mut same = (*first.project).clone();
+    assert!(same.hosted_mut().all(|hosted| hosted.set_state(b"b")));
+    let mut second = Session::new(same);
+    assert_eq!(heard(&second), both(b"b"));
+    run(&mut second, "file.saveAs", json!({"path": path("b.loopproj")}));
+    assert_eq!(on_disk(&path("b.loopproj")), both(b"b"));
+    assert_eq!(heard(&first), both(b"turned"), "the first plays on as it was turned");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn sessions_made_at_the_same_time_give_their_plugins_uids_of_their_own() {
+    folder("together");
+    let made: Vec<_> =
+        (0..8).map(|_| std::thread::spawn(|| Session::new(project("together", b"kept")).project.hosted().map(|h| h.uid).collect::<Vec<_>>())).collect();
+    let uids: Vec<u64> = made.into_iter().flat_map(|made| made.join().unwrap()).collect();
+    let apart: std::collections::BTreeSet<_> = uids.iter().collect();
+    assert_eq!(apart.len(), uids.len(), "no uid twice: {uids:?}");
+}
+
+#[test]
 fn a_project_with_the_highest_uid_leaves_uids_for_the_next_ones() {
     let dir = folder("highest");
     let path = dir.join("next.loopproj").to_str().unwrap().to_string();
