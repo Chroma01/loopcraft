@@ -11,9 +11,10 @@
 //! when an undo needs it: every operation is a pure function of the audio before it, and what
 //! cannot be made again (a paste, an effect's render, a stroke of the pencil) carries its own audio.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use loopcraft_audio::FxRender;
 use loopcraft_audiofile::{WavFormat, encode_wav};
@@ -47,16 +48,42 @@ impl Op {
             Op::Paste { from, audio, .. } => edit::mix(buf, *from, audio),
         }
     }
+}
 
-    /// Where frame `at` of `before` is once the step has made `after` frames of it: what keeps the
-    /// editor's markers and gain envelope on the sound they were put on.
-    pub fn moves(&self, at: usize, before: &AudioBuffer, after: usize) -> usize {
-        let frames = before.frames();
-        let (from, to) = match self {
+/// Where a step puts what was in the audio before it: what keeps the editor's markers and gain
+/// envelope, and the region of a take, on the sound they were put on.
+pub(crate) struct Shift {
+    /// The step's, without the audio of a paste.
+    op: Op,
+    /// The frames before and after it.
+    before: usize,
+    after: usize,
+    /// The silence taken off the start.
+    lead: usize,
+}
+
+impl Shift {
+    pub fn new(op: &Op, before: &AudioBuffer, after: usize) -> Self {
+        let lead = if let Op::Edit(Edit::TrimSilence(db), ..) = op { edit::audible(before, *db).0 } else { 0 };
+        let op = match op {
+            Op::Paste { from, to, mix, .. } => {
+                Op::Paste { from: *from, to: *to, audio: Arc::new(AudioBuffer { sample_rate: 0, channels: Vec::new() }), mix: *mix }
+            }
+            edit => edit.clone(),
+        };
+        Shift { op, before: before.frames(), after, lead }
+    }
+
+    /// Where frame `at` is after the step.
+    pub fn place(&self, at: usize) -> usize {
+        let (frames, after) = (self.before, self.after);
+        let (from, to) = match &self.op {
             Op::Edit(Edit::Trim, from, _) => return at.saturating_sub(*from).min(after),
-            Op::Edit(Edit::TrimSilence(db), ..) => return at.saturating_sub(edit::audible(before, *db).0).min(after),
+            Op::Edit(Edit::TrimSilence(_), ..) => return at.saturating_sub(self.lead).min(after),
             Op::Edit(Edit::Resample(_), ..) => return (at as f64 * after as f64 / frames.max(1) as f64) as usize,
             Op::Paste { mix: true, .. } => return at.min(after),
+            // What runs on past the end (an effect's tail) moves nothing before it.
+            Op::Paste { to, .. } if *to >= frames && after > frames && at < frames => return at,
             Op::Edit(_, from, to) | Op::Paste { from, to, .. } => (*from, *to),
         };
         // A range replaced by `len` frames: what is before it stays, what is after it moves by the
@@ -72,6 +99,37 @@ impl Op {
         };
         moved.min(after)
     }
+
+    /// Where the region `(from, to)` of a take is after the step. What is put in at either end
+    /// joins it, and a trim to audio outside it is a choice of that audio.
+    fn region(&self, (from, to): (usize, usize)) -> (usize, usize) {
+        let joins = match self.op {
+            Op::Edit(Edit::Trim, first, last) if last <= from || first >= to => return (0, self.after),
+            Op::Edit(Edit::InsertSilence(_), at, _) => at == from,
+            Op::Paste { from: at, to, mix: false, .. } => (at, to) == (from, from),
+            _ => false,
+        };
+        (if joins { from } else { self.place(from) }, self.place(to))
+    }
+}
+
+/// The inputs a sampler plays of a file of several, copied out once and kept: the editor's window
+/// asks for its audio every frame.
+#[derive(Default)]
+pub(crate) struct Inputs(Mutex<Option<(Weak<AudioBuffer>, Range<usize>, Arc<AudioBuffer>)>>);
+
+impl Inputs {
+    /// The channels `played` of `file`.
+    pub fn of(&self, file: &Arc<AudioBuffer>, played: Range<usize>) -> Arc<AudioBuffer> {
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, _, audio)) = last.as_ref().filter(|(of, channels, _)| std::ptr::eq(of.as_ptr(), Arc::as_ptr(file)) && *channels == played) {
+            return Arc::clone(audio);
+        }
+        let channels = file.channels.get(played.clone()).unwrap_or_default().to_vec();
+        let audio = Arc::new(AudioBuffer { sample_rate: file.sample_rate, channels });
+        *last = Some((Arc::downgrade(file), played, Arc::clone(&audio)));
+        audio
+    }
 }
 
 /// The editor's markers and gain envelope (frames and decibels), as they were before a step.
@@ -82,6 +140,7 @@ pub(crate) struct Step {
     pub op: Op,
     /// Whether it moved audio in time: the sampler's regions no longer mean what they did.
     pub moved: bool,
+    shift: Shift,
     /// The markers and envelope before it (after it, while it is undone).
     pub marks: Marks,
     /// The audio it left, while the budget keeps it.
@@ -94,6 +153,9 @@ pub(crate) struct Step {
 pub(crate) struct Regions {
     pub moved: bool,
     pub looped: Option<(usize, usize)>,
+    /// The region of a sampler that plays only part of its file ([`loopcraft_project::Plugin::part`]),
+    /// in frames of the new one.
+    pub played: Option<(usize, usize)>,
 }
 
 impl Regions {
@@ -113,6 +175,7 @@ impl Regions {
 struct Folded {
     markers: Vec<usize>,
     regions: Regions,
+    shifts: Vec<Shift>,
 }
 
 /// The edits made to one open sample.
@@ -123,6 +186,8 @@ pub(crate) struct Work {
     pub file: String,
     /// The audio the chain starts from: the file's, or what the oldest steps folded into.
     base: Arc<AudioBuffer>,
+    /// The inputs it is of a file of several ([`loopcraft_project::Plugin::part`]).
+    pub inputs: Option<(u16, u16)>,
     folded: Option<Folded>,
     pub steps: Vec<Step>,
     /// The steps undone, the next to redo last.
@@ -151,6 +216,7 @@ impl Work {
             pad,
             file,
             base,
+            inputs: None,
             folded: None,
             steps: Vec::new(),
             redo: Vec::new(),
@@ -173,6 +239,12 @@ impl Work {
     pub fn regions(&self) -> Regions {
         let base = self.folded.as_ref().map_or_else(Regions::default, |f| f.regions);
         self.steps.iter().fold(base, Regions::after)
+    }
+
+    /// Where the region `at` of the file is once the edits are made.
+    pub fn follow(&self, at: (usize, usize)) -> (usize, usize) {
+        let folded = self.folded.iter().flat_map(|f| &f.shifts);
+        folded.chain(self.steps.iter().map(|step| &step.shift)).fold(at, |at, shift| shift.region(at))
     }
 
     /// The audio as the edits have left it.
@@ -201,15 +273,17 @@ impl Work {
         }
         fits_file(&after, self.most_frames)?;
         let moved = after.frames() != before.frames() || matches!(op, Op::Edit(e, ..) if e.changes_length());
+        let shift = Shift::new(&op, &before, after.frames());
         let after = Arc::new(after);
-        self.steps.push(Step { label, op, moved, marks, after: Some(after.clone()) });
+        self.steps.push(Step { label, op, moved, shift, marks, after: Some(after.clone()) });
         self.redo.clear();
         while self.steps.len() > MAX_STEPS {
             let first = self.steps.remove(0);
             if let Some(folded) = &mut self.folded {
                 folded.regions = folded.regions.after(&first);
+                folded.shifts.push(first.shift);
             } else {
-                self.folded = Some(Folded { regions: Regions::default().after(&first), markers: first.marks.0 });
+                self.folded = Some(Folded { regions: Regions::default().after(&first), markers: first.marks.0, shifts: vec![first.shift] });
             }
             self.base = first.after.unwrap_or_else(|| Arc::new(first.op.run(&self.base)));
         }
@@ -279,6 +353,7 @@ pub struct Editing {
     pub(crate) unapplied: Option<Unapplied>,
     /// The most frames an edited sample may have: what a file is loaded with, but for tests.
     pub(crate) most_frames: usize,
+    pub(crate) inputs: Inputs,
 }
 
 /// What tells the edits of the audio editor from others: the sample they are on, the version of the
@@ -294,7 +369,7 @@ pub(crate) struct Unapplied {
 
 impl Default for Editing {
     fn default() -> Self {
-        Editing { work: None, clipboard: None, budget: BUDGET, unapplied: None, most_frames: loopcraft_audiofile::MAX_FRAMES }
+        Editing { work: None, clipboard: None, budget: BUDGET, unapplied: None, most_frames: loopcraft_audiofile::MAX_FRAMES, inputs: Inputs::default() }
     }
 }
 
@@ -475,7 +550,7 @@ mod tests {
         let before = ramp(1000);
         let moves = |op: Op, at: usize| {
             let after = op.run(&before).frames();
-            op.moves(at, &before, after)
+            Shift::new(&op, &before, after).place(at)
         };
         assert_eq!([100, 300, 800].map(|at| moves(Op::Edit(Edit::Delete, 200, 400), at)), [100, 200, 600]);
         assert_eq!([100, 300, 800].map(|at| moves(Op::Edit(Edit::Trim, 200, 400), at)), [0, 100, 200]);
@@ -486,5 +561,8 @@ mod tests {
         let clip = Arc::new(AudioBuffer { sample_rate: 8000, channels: vec![vec![0.1; 10]] });
         assert_eq!(moves(Op::Paste { from: 500, to: 500, audio: clip.clone(), mix: false }, 600), 610);
         assert_eq!(moves(Op::Paste { from: 500, to: 500, audio: clip, mix: true }, 600), 600);
+        // An effect over the whole sample, with a tail past its end.
+        let wet = Arc::new(AudioBuffer { sample_rate: 8000, channels: vec![vec![0.1; 1100]] });
+        assert_eq!([300, 1000].map(|at| moves(Op::Paste { from: 0, to: 1000, audio: wet.clone(), mix: false }, at)), [300, 1100]);
     }
 }
