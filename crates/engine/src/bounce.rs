@@ -670,12 +670,16 @@ fn taken_among(own: &[String], typed: &str) -> Option<String> {
     taken_in(&Disk(templates_dir()?), own, typed)
 }
 
-/// [`taken_among`] in `folder`. The file the file system itself opens for the name always wins
-/// (whatever it tells apart: `Å` from `Å`, `Café` from a decomposed `Café`): as typed, where that
-/// is a name saving could have made (the same as [`template_name`] once composed), then as saving
-/// makes it, then as earlier versions made it ([`safe_name`] of the name as typed: `Cafe_` for a
-/// decomposed `Café`). Only where there is none is a listed template that is the same once accents
-/// are composed (in the case typed first) or case is folded taken.
+/// [`taken_among`] in `folder`. The order a name is looked for in, so a name that selected a file
+/// before still selects it:
+/// 1. the entry spelled exactly as typed (where saving could have made that name: the same as
+///    [`template_name`] once composed), so `Å` and `Å`, or a composed and a decomposed `Café`,
+///    each find their own;
+/// 2. the file the file system opens for the name earlier versions saved it as ([`safe_name`] of
+///    the name as typed: `Cafe_` for a decomposed `Café`);
+/// 3. the file it opens for the name saving makes now ([`template_name`]);
+/// 4. only where there is none, a listed template that is the same once accents are composed (in
+///    the case typed first) or case is folded. Opening a template stops before this one.
 fn taken_in(folder: &impl Folder, own: &[String], typed: &str) -> Option<String> {
     let name = template_name(typed);
     let listed = || own.iter().find(|own| composed(own) == name).or_else(|| own.iter().find(|own| folded(own) == folded(&name)));
@@ -685,9 +689,9 @@ fn taken_in(folder: &impl Folder, own: &[String], typed: &str) -> Option<String>
 /// The template file the file system itself opens in `folder` for the name `typed`, as the folder
 /// spells it: [`taken_in`] without the listed ones that are only alike.
 fn opened_in(folder: &impl Folder, typed: &str) -> Option<String> {
-    let name = template_name(typed);
-    let as_typed = (composed(typed) == name).then(|| typed.to_string());
-    as_typed.into_iter().chain([name, safe_name(typed)]).find_map(|stem| folder.opens(&format!("{stem}.{PROJECT_EXTENSION}")))
+    let file = |stem: &str| format!("{stem}.{PROJECT_EXTENSION}");
+    let exact = (composed(typed) == template_name(typed)).then(|| file(typed)).filter(|exact| folder.opens(exact).as_ref() == Some(exact));
+    exact.or_else(|| [safe_name(typed), template_name(typed)].iter().find_map(|stem| folder.opens(&file(stem))))
 }
 
 /// What the template lookup asks of a folder, so a test can stand in for a file system this
@@ -703,7 +707,8 @@ struct Disk(PathBuf);
 impl Folder for Disk {
     fn opens(&self, file: &str) -> Option<String> {
         let path = self.0.join(file);
-        std::fs::metadata(&path).ok()?;
+        // The entry itself: a link that leads nowhere still holds the name.
+        std::fs::symlink_metadata(&path).ok()?;
         // A folder that cannot be listed: the path itself.
         let Ok(entries) = std::fs::read_dir(&self.0) else { return Some(file.to_string()) };
         let names: Vec<String> = entries.flatten().filter_map(|entry| entry.file_name().into_string().ok()).collect();
@@ -770,18 +775,21 @@ fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
         own => own.unwrap_or_default(),
     };
     let taken = taken_among(&own, typed);
-    let refused = |own: &str| Error::BadParam(format!("you already have a template called '{own}': pass \"replace\": true to replace it"));
-    if let Some(own) = &taken
-        && !replace
-    {
-        return Err(refused(&stem(own)));
-    }
     // The one replaced keeps its file, and its spelling (its extension's too).
     let replaced = taken.is_some();
     let file_name = taken.unwrap_or_else(|| format!("{name}.{PROJECT_EXTENSION}"));
     let name = stem(&file_name);
     let dir = templates_dir().ok_or_else(|| Error::Io("no user data folder to keep templates in".into()))?;
     let file = dir.join(&file_name);
+    // Never written through, replacing or not: a link (live or leading nowhere) would put the
+    // template somewhere else.
+    if std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(Error::BadParam(format!("the template '{name}' is a link ({}): it was not saved; remove the link or choose another name", file.display())));
+    }
+    let refused = |own: &str| Error::BadParam(format!("you already have a template called '{own}': pass \"replace\": true to replace it"));
+    if replaced && !replace {
+        return Err(refused(&name));
+    }
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", file.display()));
     std::fs::create_dir_all(&dir).map_err(io)?;
     // What the plugins' own editors changed since they loaded, as Save keeps it, in a copy: the
@@ -1474,6 +1482,59 @@ mod tests {
         assert_eq!(kept, old);
         assert_eq!(replaced.map(|r| (r["template"].clone(), r["replaced"].clone())).ok(), Some((json!("Sore_e"), json!(true))));
         assert_eq!((after, spelled), (Some(120.0), vec![file]), "no other file is made");
+    }
+
+    /// Earlier versions saved a composed `Rosé` as `Rosé` and a decomposed one as `Rose_`: with
+    /// both files there, each spelling still opens and replaces the file it chose then.
+    #[test]
+    fn each_spelling_keeps_the_template_an_earlier_version_saved_it_as() {
+        let mut s = Session::default();
+        let dir = templates_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = ["Ros\u{e9}", "Rose_"].map(|stem| dir.join(format!("{stem}.{PROJECT_EXTENSION}")));
+        for (file, bpm) in files.iter().zip([90.0, 140.0]) {
+            std::fs::write(file, serde_json::to_vec(&Project { tempo: bpm, ..Project::default() }).unwrap()).unwrap();
+        }
+        let mut heard = Vec::new();
+        for (typed, other) in ["Ros\u{e9}", "Rose\u{301}"].iter().zip(files.iter().rev()) {
+            let before = std::fs::read(other).unwrap();
+            let opened = s.execute("file.newFromTemplate", &json!({"template": typed})).map(|_| s.project.tempo).ok();
+            let replaced = s.execute("file.saveAsTemplate", &json!({"name": typed, "replace": true})).map(|r| r["template"].clone()).ok();
+            heard.push((opened, replaced, std::fs::read(other).unwrap() == before));
+        }
+        for file in &files {
+            let _ = std::fs::remove_file(file);
+        }
+        assert_eq!(heard, [(Some(90.0), Some(json!("Ros\u{e9}")), true), (Some(140.0), Some(json!("Rose_")), true)]);
+    }
+
+    /// A template entry that is a link, to a file or to nowhere, is never saved through: the save
+    /// is refused and names it, and neither where it leads nor the link changes.
+    #[cfg(unix)]
+    #[test]
+    fn a_template_that_is_a_link_is_never_saved_through() {
+        let mut s = Session::default();
+        let dir = templates_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |stem: &str| dir.join(format!("{stem}.{PROJECT_EXTENSION}"));
+        let (live, target, dangling, nowhere) = (file("Linked"), file("Linked target"), file("Dangling"), file("Dangling target"));
+        std::fs::write(&target, b"kept").unwrap();
+        std::os::unix::fs::symlink(&target, &live).unwrap();
+        std::os::unix::fs::symlink(&nowhere, &dangling).unwrap();
+        let mut refused = Vec::new();
+        for name in ["Linked", "Dangling"] {
+            for replace in [false, true] {
+                refused.push(s.execute("file.saveAsTemplate", &json!({"name": name, "replace": replace})).err().map(|e| e.to_string()));
+            }
+        }
+        let after = (std::fs::read(&target).ok(), nowhere.exists(), live.is_symlink(), dangling.is_symlink());
+        for f in [&live, &target, &dangling, &nowhere] {
+            let _ = std::fs::remove_file(f);
+        }
+        for (r, name) in refused.iter().zip(["Linked", "Linked", "Dangling", "Dangling"]) {
+            assert!(r.as_ref().is_some_and(|m| m.contains(&format!("'{name}' is a link"))), "{r:?}");
+        }
+        assert_eq!(after, (Some(b"kept".to_vec()), false, true, true));
     }
 
     /// A folder that tells case apart but keeps accents decomposed (HFSX) can hold `Café` and

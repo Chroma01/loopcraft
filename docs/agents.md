@@ -114,7 +114,8 @@ what is heard) and `one_track` (true writes one track for all channels). A WAV f
 `file.saveAsTemplate {"name", "replace"?}` keeps the project as a template of the user's. A name
 whose file one of the user's templates already has (names are cleaned to a file name, and compared
 whatever their case) is refused unless `"replace": true` is given; the result says whether it
-`replaced` one. File ▸ Save as template… asks before it replaces one. `file.templates`
+`replaced` one. File ▸ Save as template… asks before it replaces one. A template file that is a
+link is never saved through: that save is refused. `file.templates`
 lists the built-in names, then the user's templates by file name.
 
 `file.newFromTemplate {"template"}` looks for the name in this order: `basic` and `empty` are
