@@ -191,6 +191,99 @@ fn float_wav_head(channels: u16, rate: u32, bytes: u32) -> Vec<u8> {
     head
 }
 
+/// Rates a capture is brought down to when it has more frames than a file decodes to: the first,
+/// from the top, at which it no longer has.
+const READ_RATES: [u32; 11] = [192_000, 176_400, 96_000, 88_200, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 8_000];
+/// Samples of a capture read (and brought to its new rate) at a time, across its inputs.
+const READ_BLOCK: u64 = 1 << 20;
+
+/// The channels, rate and frames of a file `len` bytes long that begins with `head`, if that is the
+/// header [`TakeFile`] writes (32-bit float, the samples straight after it), exactly: the one file
+/// whose format LoopCraft knows for certain, having written it.
+fn capture_format(head: &[u8; WAV_HEAD as usize], len: u64) -> Option<(u16, u32, u64)> {
+    let (channels, rate, bytes) = (
+        u16::from_le_bytes([head[22], head[23]]),
+        u32::from_le_bytes([head[24], head[25], head[26], head[27]]),
+        u32::from_le_bytes([head[40], head[41], head[42], head[43]]),
+    );
+    if channels == 0 || rate == 0 || float_wav_head(channels, rate, bytes) != head[..] {
+        return None;
+    }
+    // (While it records, its header says the most there can be: the file says how much there is.)
+    Some((channels, rate, u64::from(bytes).min(len.saturating_sub(WAV_HEAD)) / (u64::from(channels) * 4)))
+}
+
+/// The capture the recorder wrote at `path` (a take played from it, [`Session::commit_captured_take`])
+/// when it is more than the project reads whole ([`crate::MAX_FILE_BYTES`]) or than a file decodes to
+/// ([`loopcraft_audiofile::MAX_FRAMES`]), read as it was written; None for any other file, which keeps
+/// those limits. Every input is kept (the recorder keeps no more samples than a file decodes to); a
+/// capture with more frames than that is brought down as it is read to the first of [`READ_RATES`] at
+/// which it has no more, so it plays as it was recorded, at the same pitch, if with less treble.
+pub(crate) fn read_large_capture(path: &Path) -> Option<std::result::Result<AudioBuffer, String>> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut head = [0u8; WAV_HEAD as usize];
+    file.read_exact(&mut head).ok()?;
+    let format = capture_format(&head, len)?;
+    let large = len > crate::MAX_FILE_BYTES || format.2 > loopcraft_audiofile::MAX_FRAMES as u64;
+    large.then(|| read_capture(&mut file, format, loopcraft_audiofile::MAX_FRAMES as u64))
+}
+
+/// The `frames` frames of `channels` channels at `rate` that follow the header of the capture `file`,
+/// brought down, if there are more than `most`, to the first of [`READ_RATES`] at which there are not.
+fn read_capture(file: &mut std::fs::File, (channels, rate, frames): (u16, u32, u64), most: u64) -> std::result::Result<AudioBuffer, String> {
+    if frames == 0 {
+        return Err("empty audio".into());
+    }
+    let fits = |to: u32| u128::from(frames) * u128::from(to) / u128::from(rate) <= u128::from(most);
+    let to = std::iter::once(rate)
+        .chain(READ_RATES.into_iter().filter(|to| *to < rate))
+        .find(|to| fits(*to))
+        .ok_or_else(|| format!("{frames} frames at {rate} Hz: longer than LoopCraft plays from one file"))?;
+    let (mut up, mut down) = (u64::from(to), u64::from(rate));
+    let mut shared = (up, down);
+    while shared.1 != 0 {
+        shared = (shared.1, shared.0 % shared.1);
+    }
+    (up, down) = (up / shared.0.max(1), down / shared.0.max(1));
+    let kept = usize::try_from(frames * up / down).map_err(|_| "the capture is too long to read".to_string())?;
+    let mut out: Vec<Vec<f32>> = Vec::with_capacity(usize::from(channels));
+    for _ in 0..channels {
+        let mut channel = Vec::new();
+        channel.try_reserve_exact(kept).map_err(|_| "not enough memory to read the capture".to_string())?;
+        out.push(channel);
+    }
+    // Each block is read with the frames on either side that the resampler reaches for at its edges
+    // (and from a multiple of `down` frames, where an output frame falls): it comes out as the whole would.
+    let reach = if up == down { 0 } else { ((16 * down).div_ceil(up) + 2).div_ceil(down) * down };
+    let block = (READ_BLOCK / u64::from(channels) / down).max(1) * down;
+    let width = u64::from(channels) * 4;
+    let mut bytes = Vec::new();
+    let mut from = 0;
+    while from < frames {
+        let to_frame = from.saturating_add(block).min(frames);
+        let (lo, hi) = (from.saturating_sub(reach), to_frame.saturating_add(reach).min(frames));
+        bytes.resize(usize::try_from((hi - lo) * width).map_err(|_| "the capture is too long to read".to_string())?, 0);
+        file.seek(std::io::SeekFrom::Start(WAV_HEAD + lo * width)).and_then(|_| file.read_exact(&mut bytes)).map_err(|e| e.to_string())?;
+        let mut piece = AudioBuffer { sample_rate: rate, channels: vec![Vec::with_capacity((hi - lo) as usize); usize::from(channels)] };
+        for (n, sample) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            let sample = f32::from_le_bytes(*sample);
+            if let Some(channel) = piece.channels.get_mut(n % usize::from(channels)) {
+                channel.push(if sample.is_finite() { sample } else { 0.0 });
+            }
+        }
+        if up != down {
+            piece = loopcraft_dsp::resample(&piece, to);
+        }
+        let (skip, take) = (((from - lo) * up / down) as usize, (to_frame * up / down - from * up / down) as usize);
+        for (channel, made) in out.iter_mut().zip(&piece.channels) {
+            channel.extend(made.iter().skip(skip).take(take));
+        }
+        from = to_frame;
+    }
+    Ok(AudioBuffer { sample_rate: to, channels: out })
+}
+
 impl TakeFile {
     /// A take to be written to `path` once its input runs; the longest it is kept is `longest`
     /// seconds at the output's rate.
@@ -852,9 +945,6 @@ impl Session {
             return Err(format!("the take was recorded from input {} of {channels}", inputs.0 + 1));
         }
         let (whole, rate) = (capture.frames(), f64::from(capture.rate.max(1)));
-        // The project loads the whole file a clip plays (every input, at the rate it was captured
-        // at), no more of it than a file decodes to: a longer capture is left as it was recorded.
-        loopcraft_audiofile::check_size(whole, channels as u64).map_err(|e| format!("{e}: its capture is more than the project loads from one file"))?;
         // (What came off the head of the take as read back before it was given: a wait for the first sound.)
         let head = capture.read_frames.saturating_sub(given as u64);
         let read = |frame: usize| (frame.saturating_sub(pad).saturating_add(late) as u64).saturating_add(head);
@@ -1776,37 +1866,75 @@ mod tests {
     }
 
     /// A take with no room for a file of its own, captured at a rate above the one it is kept at
-    /// for longer than a file the project loads holds at that rate (though within the longest take
-    /// at the rate it is kept at): it is not placed, and its capture is left as it was recorded.
+    /// for longer than a file decodes to at its own rate (though within the longest take the
+    /// recorder keeps): it is placed, plays for as long as it was played and plays the same from the
+    /// project opened again in a session of its own.
     #[cfg(unix)]
     #[test]
-    fn a_capture_longer_than_the_project_loads_is_left_as_recorded() {
+    fn a_capture_longer_than_a_file_decodes_to_is_placed_and_plays_again_when_opened() {
         let (mut s, dir) = session("noroom-long");
         let mut capture = s.take_file().unwrap();
-        capture.begin(2, 96000);
-        capture.write(&[0.5; 4800 * 2]);
+        capture.begin(1, 96000);
+        capture.write(&[0.5; 9600]);
         let audio = capture.read().unwrap();
         let frames = loopcraft_audiofile::MAX_FRAMES as u64 + 1;
         assert!(frames as f64 / 96000.0 < longest_take_secs(48000.0), "a take the recorder keeps");
         lengthen(&mut capture, frames);
-        let head = |at: &Path| {
-            let mut head = [0u8; 64];
-            std::fs::File::open(at).unwrap().read_exact(&mut head).unwrap();
-            (head, std::fs::metadata(at).unwrap().len())
-        };
-        let (at, raw) = (capture.path().to_path_buf(), head(capture.path()));
-        let recordings = at.parent().unwrap().to_path_buf();
+        let recordings = capture.path().parent().unwrap().to_path_buf();
         let refused = refuse_new_files(&recordings, true);
         let committed = s.commit_captured_take(audio, 0, &Take { rate: 48000, ..Take::default() }, &mut capture);
         let handed = capture.handed_over();
-        let kept = capture.keep();
+        drop(capture);
         refuse_new_files(&recordings, false);
         if refused {
-            assert!(matches!(committed, Err(Error::Io(_))), "the take is not placed: {committed:?}");
-            assert!(!handed && s.project.clips.is_empty());
-            assert!(kept == at.to_str().unwrap() && head(&at) == raw, "the capture is as it was recorded, where it was");
+            committed.unwrap_or_else(|e| panic!("the take is not placed: {e}"));
+            assert!(handed && s.project.clips.len() == 1, "the take is placed");
+            let saved = dir.join("reopened.loopproj");
+            s.execute("file.save", &json!({"path": saved.to_str().unwrap()})).unwrap();
+            let mut opened = Session::default();
+            assert_eq!(opened.execute("file.open", &json!({"path": saved.to_str().unwrap()})).unwrap()["warnings"], json!([]));
+            let heard = |s: &Session| loopcraft_audio::render_span(s.project.clone(), s.bank(), 48000, loopcraft_audio::PlayMode::Song, None, 1.0).0;
+            let (now, again) = (heard(&s), heard(&opened));
+            let loud = |song: &AudioBuffer| song.channels[0].iter().filter(|x| x.abs() > 0.1).count();
+            // (A tenth of a second at 48 kHz: neither sped up nor slowed by the rate it was read at.)
+            assert!(loud(&now).abs_diff(4800) < 100, "the take plays for as long as it was played: {}", loud(&now));
+            assert_eq!(loud(&again), loud(&now), "the project opened again plays the take as it did");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A capture is read past the limits of a file a block at a time and brought to a lower rate as
+    /// it is read, coming out as it would read whole; only a file with the very header the recorder
+    /// writes is read so, and any other (a float WAV whose header says more, the size its own) keeps
+    /// the limit.
+    #[test]
+    fn a_capture_is_read_in_blocks_as_it_would_read_whole_and_no_other_file_is() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-blocks-{}", std::process::id()));
+        let mut capture = TakeFile::new(dir.join("capture.wav"), 3600.0);
+        capture.begin(2, 96000);
+        let frames = 3 * READ_BLOCK as usize + 1234;
+        let signal: Vec<f32> = (0..frames * 2).map(|n| ((n as f32 * 0.37).sin() * 0.5 + (n % 7) as f32 * 0.05).clamp(-1.0, 1.0)).collect();
+        capture.write(&signal);
+        let whole = capture.read().unwrap();
+        let mut file = std::fs::File::open(capture.path()).unwrap();
+        let read = read_capture(&mut file, (2, 96000, frames as u64), frames as u64 / 2).unwrap();
+        let wanted = loopcraft_dsp::resample(&whole, 48000);
+        assert_eq!((read.sample_rate, read.frames()), (48000, wanted.frames()), "brought to the rate at which it fits");
+        let off = read.channels.iter().flatten().zip(wanted.channels.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(off < 1e-5, "it reads as it would whole: {off}");
+        let mut file = std::fs::File::open(capture.path()).unwrap();
+        assert_eq!(read_capture(&mut file, (2, 96000, frames as u64), frames as u64).unwrap().channels, whole.channels, "at its own rate when it fits");
+        // (The same header but for one byte: a format, or a place for the samples, not the recorder's.)
+        let mut head = [0u8; WAV_HEAD as usize];
+        head.copy_from_slice(&float_wav_head(2, 96000, 4000));
+        assert!(capture_format(&head, 1 << 40).is_some_and(|format| format.2 == 500));
+        for at in [16, 20, 34, 36] {
+            let mut other = head;
+            other[at] ^= 1;
+            assert!(capture_format(&other, 1 << 40).is_none(), "byte {at} changed");
+        }
+        drop(capture);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A take on a disk that takes no write at all (no new file, nor a byte of its capture): the

@@ -65,34 +65,9 @@ pub fn decode(bytes: Vec<u8>, ext: Option<&str>) -> Result<AudioBuffer, Error> {
     decode_capped(&bytes, ext, MAX_FRAMES)
 }
 
-/// [`decode`] of the PCM or float WAV at `path`, read as it is decoded rather than held whole first:
-/// for a file too large to keep as bytes beside its samples. The same limits apply to what it decodes
-/// to. Any other file is an error, unread: the decoder reads every other format (FLAC, a compressed
-/// WAV…) whole first, whatever it is read from.
-pub fn decode_wav_file(path: &std::path::Path) -> Result<AudioBuffer, Error> {
-    let source = craft_audio::ReadSeekSource::new(std::fs::File::open(path)?)?;
-    let mut head = [0u8; 12];
-    let pcm = craft_audio::ByteSource::read_at(&source, 0, &mut head).is_ok()
-        && craft_audio::wav_range::sniff(&head)
-        && craft_audio::wav_range::WavRange::open(&source, u32::MAX, u32::MAX).is_ok();
-    if !pcm {
-        return Err(Error::TooLarge("a file this large is read only if it is a PCM WAV".into()));
-    }
-    decode_from(craft_audio::Decoder::open(source, Some("wav"), &craft_audio::DecodeOptions::default())?, MAX_FRAMES)
-}
-
-/// Whether `frames` frames of `channels` channels are within the limits of what [`decode`] gives
-/// from one file ([`MAX_FRAMES`], and a number of samples): the error it would give if not.
-pub fn check_size(frames: u64, channels: u64) -> Result<(), Error> {
-    check_decode_size(frames, channels, MAX_FRAMES, craft_audio::DEFAULT_MAX_SAMPLES).map(drop)
-}
-
 /// [`decode`] with a frame limit of `max_frames`.
 fn decode_capped(bytes: &[u8], ext: Option<&str>, max_frames: usize) -> Result<AudioBuffer, Error> {
-    decode_from(craft_audio::Decoder::from_bytes(bytes, ext, &craft_audio::DecodeOptions::default())?, max_frames)
-}
-
-fn decode_from(mut decoder: craft_audio::Decoder<'_>, max_frames: usize) -> Result<AudioBuffer, Error> {
+    let mut decoder = craft_audio::Decoder::from_bytes(bytes, ext, &craft_audio::DecodeOptions::default())?;
     if decoder.length_known() {
         let info = decoder.info();
         check_decode_size(info.frames, u64::from(info.channels), max_frames, craft_audio::DEFAULT_MAX_SAMPLES)?;
@@ -341,31 +316,6 @@ mod tests {
             let worst = src.channels.iter().flatten().zip(back.channels.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
             assert!(worst <= tolerance, "{format:?}: {worst}");
         }
-    }
-
-    /// Only a PCM WAV is decoded as its file is read: any other format (which the decoder would
-    /// read whole first) is refused, unread.
-    #[test]
-    fn only_a_pcm_wav_is_decoded_as_it_is_read() {
-        let dir = std::env::temp_dir().join(format!("loopcraft-wavfile-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let pcm = encode_wav(&tone(), WavFormat::Pcm16);
-        // (The same file, said to be ADPCM: a WAV the decoder reads whole.)
-        let mut adpcm = pcm.clone();
-        let tag = pcm.windows(4).position(|w| w == b"fmt ").unwrap() + 8;
-        assert_eq!(adpcm[tag..tag + 2], [1, 0], "a plain PCM header");
-        adpcm[tag] = 2;
-        for (name, bytes, streams) in
-            [("pcm.wav", encode_wav(&tone(), WavFormat::Float32), true), ("adpcm.wav", adpcm, false), ("tone.flac", encode_flac(&tone(), 16), false)]
-        {
-            let path = dir.join(name);
-            std::fs::write(&path, bytes).unwrap();
-            match decode_wav_file(&path) {
-                Ok(back) => assert!(streams && back.frames() == 2000 && back.channels == tone().channels, "{name}"),
-                Err(e) => assert!(!streams && matches!(e, Error::TooLarge(_)), "{name}: {e}"),
-            }
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

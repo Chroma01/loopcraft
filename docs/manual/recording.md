@@ -229,10 +229,11 @@ unfinished one as it was recorded (each pass of a loop recording a clip of its o
 of its audio is written again, and the hint bar says so, and where it is. Played that way, a take
 starts on a tick (up to a tick early with a negative recording offset), plays only the inputs you
 chose, and is not corrected for an output outage. An unfinished file over 2 GB (one of many inputs,
-recorded for a long time) is loaded too, also when the project is opened again. The project loads
-all of it, every input at the rate it was recorded at, so it plays only an unfinished file of at
-most 268,435,456 frames (about 46 minutes at 96 kHz) and 2^30 samples across its inputs. Where even
-that cannot be done, the unfinished one stays where it is and the hint bar says where.
+recorded for a long time) is loaded too, also when the project is opened again. One longer than
+LoopCraft loads from a file (over 268,435,456 frames: about 46 minutes at 96 kHz) is brought down to
+a lower rate as it is loaded, so it plays as long as it was recorded, at the same pitch, with less
+of its highest treble. Where the take cannot be placed at all, the unfinished one stays where it is
+and the hint bar says where.
 
 ## The score log
 
