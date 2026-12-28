@@ -216,7 +216,9 @@ impl RenderOptions {
         self.bits = number("bits")?.map_or(self.bits, |b| b as u8);
         self.bitrate = number("bitrate")?.map_or(self.bitrate, |b| b as u32);
         self.dither = flag(p, "dither")?.unwrap_or(self.dither);
-        self.include_master = choice(p, "include_master", self.include_master)?;
+        if p.get("include_master").is_some_and(|v| !v.is_null()) {
+            self.include_master = flag(p, "include_master")?.unwrap_or(self.include_master);
+        }
         self.master_fx = flag(p, "master_fx")?.unwrap_or(self.master_fx);
         self.insert_fx = flag(p, "insert_fx")?.unwrap_or(self.insert_fx);
         self.expand = flag(p, "expand")?.unwrap_or(self.expand);
@@ -1996,6 +1998,15 @@ mod tests {
         assert_eq!(wrapped.frames(), 4000);
         assert_eq!(wrapped.peak(), 1.0);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_full_mix_beside_the_stems_is_switched_like_the_other_options() {
+        for (given, on) in [(json!(0), false), (json!("false"), false), (json!(1), true), (json!("true"), true), (json!(null), true)] {
+            let options = RenderOptions::default().with(&json!({"include_master": given})).unwrap();
+            assert_eq!(options.include_master, on, "{given}");
+        }
+        assert!(RenderOptions::default().with(&json!({"include_master": "no thanks"})).is_err());
     }
 
     #[test]
