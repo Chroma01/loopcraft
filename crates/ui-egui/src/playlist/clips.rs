@@ -1233,8 +1233,10 @@ impl Looping {
         let offset = f64::from(clip.offset) + loopcraft_engine::clips::start_drawn(&p) * (hi - lo);
         let top = (offset + whole.len * rate).min(hi - lo);
         let (start, lead, tick_secs) = (f64::from(clip.start), whole.lead, tick_secs(project, set));
-        // It reads on at the tempo where it starts while the song's tempo moves: its length, in those ticks.
-        let span = (song_secs(project, set + whole.len) - song_secs(project, set)) / tick_secs;
+        // It reads on at the tempo where it starts while the song's tempo moves: its length, in those
+        // ticks. (Extended past its whole play, it plays on to the clip's end.)
+        let end = (set + whole.len).max(f64::from(clip.end()));
+        let span = (song_secs(project, end) - song_secs(project, set)) / tick_secs;
         let reached = rate > 0.0 && from >= offset - 1e-6 && from < top && (top - from) / rate < span - 1e-6;
         let cross = round.cross * ticks;
         reached.then_some(Self { top, rate, from, to, cross, bounce: round.bounce, region: (lo, hi), ticks, reversing, start, lead, tick_secs })
@@ -1418,6 +1420,18 @@ mod reversed_tests {
             drawn_as_played(&s, &format!("trimmed, moved to the start: {moved}"));
             assert!(columns_drawn(s) > 10);
         }
+    }
+
+    #[test]
+    fn a_reversed_clip_extended_past_its_whole_play_is_drawn_round_its_loop() {
+        use sampler::{LOOP, LOOP_END, LOOP_START};
+        // Its whole play stays 96 ticks long, to keep where it starts in the sample: its voice
+        // comes to the loop at its end and goes on round it to the clip's new end.
+        let mut s = looped(&[(LOOP, 1.0), (LOOP_START, 0.0), (LOOP_END, 0.5)], json!({}));
+        Arc::make_mut(&mut s.project).clips[0].len = 96;
+        s.execute("playlist.setClip", &json!({"clip": 0, "len": 384})).unwrap();
+        assert!(s.project.clips[0].audio.untrimmed.is_some_and(|whole| whole.len < 384.0));
+        drawn_as_played(&s, "extended");
     }
 
     #[test]
