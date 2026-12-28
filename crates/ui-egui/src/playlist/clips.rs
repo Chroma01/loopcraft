@@ -245,17 +245,20 @@ impl ClipLaneData<'_> {
             let (ticks, drawn, mirrored, (lead, shown)) = match channel.filter(|_| clip.audio.reversed) {
                 Some(ch) => {
                     let (rate, time) = loopcraft_engine::clips::sampler_pace(self.project, clip);
-                    let (ticks, rate) = (played_ticks(self.project, clip, &sample.buffer) * time as f32, rate as f32);
-                    let reversing = ch.plugin.get(sampler::REVERSE) >= 0.5;
-                    let window = played_window(&ch.plugin, clip, ticks, rate);
+                    let (ticks, rate) = (played_ticks(self.project, f64::from(clip.start), clip, &sample.buffer) * time as f32, rate as f32);
+                    // Its sampler as automation has it where its whole play starts, as its voice does.
+                    let set = f64::from(clip.start) - clip.untrimmed().lead;
+                    let p = loopcraft_audio::plugin_at(self.project, ch.id, set).unwrap_or_else(|| ch.plugin.clone());
+                    let reversing = p.get(sampler::REVERSE) >= 0.5;
+                    let window = played_window(&p, clip, ticks, rate);
                     (ticks, ticks / rate.max(1e-6), !reversing, window.unwrap_or((0.0, 0.0)))
                 }
                 None => (ticks, ticks, clip.audio.reversed, (lead(clip, ticks), clip.len as f32)),
             };
             let inner = Rect::from_min_size(pos2(picture.left() - lead * ppt, picture.top()), vec2((drawn * ppt).max(1.0), picture.height()));
-            // (One that starts past the end of the sample plays none of it, either way round.)
-            if (clip.offset as f32) < ticks
-                && shown > 0.0
+            // (One that starts past the end of the sample plays none of it, either way round. One
+            // that goes round a loop can have had its first pass trimmed off.)
+            if (looping.is_some() || ((clip.offset as f32) < ticks && shown > 0.0))
                 && let Some(peaks) = sample.peaks(cx.painter.ctx(), self.project, inner.width())
             {
                 if let Some(looping) = looping {
@@ -1135,11 +1138,11 @@ fn sample_ticks(project: &Project, clip: &Clip, buf: &AudioBuffer) -> f32 {
     if ticks.is_finite() { ticks.max(0.0) } else { 0.0 }
 }
 
-/// The ticks of song `buf` takes as a reversed `clip` plays it: at the song's tempo where the clip
-/// starts, as automation sets it, which the renderer counts its offset at.
-fn played_ticks(project: &Project, clip: &Clip, buf: &AudioBuffer) -> f32 {
+/// The ticks of song `buf` takes as a reversed `clip` plays it: at the song's tempo at song tick
+/// `at`, where its whole play starts, as automation sets it, which the renderer counts its offset at.
+fn played_ticks(project: &Project, at: f64, clip: &Clip, buf: &AudioBuffer) -> f32 {
     let seconds = buf.frames() as f64 / f64::from(buf.sample_rate.max(1));
-    let ticks = seconds / tick_secs(project, f64::from(clip.start)) / clip.audio.speed();
+    let ticks = seconds / tick_secs(project, at) / clip.audio.speed();
     if ticks.is_finite() { ticks.max(0.0) as f32 } else { 0.0 }
 }
 
@@ -1189,8 +1192,10 @@ struct Looping {
     region: (f64, f64),
     ticks: f64,
     reversing: bool,
-    /// The song tick the clip starts at, and the seconds a tick lasts there.
+    /// The song tick the clip starts at, how long before that its whole play starts, and the
+    /// seconds a tick lasts there.
     start: f64,
+    lead: f64,
     tick_secs: f64,
 }
 
@@ -1198,32 +1203,38 @@ impl Looping {
     /// How `clip`, playing `buf`, goes round its sampler's loop, the sampler as automation has it
     /// where the clip starts; `None` when the clip does not come to the loop (it falls silent, or
     /// ends, before), or its sampler moves its pitch as it plays (where it is in the loop then
-    /// depends on how far its pitch has moved), or it was trimmed (it plays a part of a longer play).
+    /// depends on how far its pitch has moved). A trimmed clip goes round as the whole play it is
+    /// a part of does.
     fn of(project: &Project, clip: &Clip, buf: &AudioBuffer) -> Option<Self> {
         let ClipSource::Audio { channel } = clip.source else { return None };
-        let p = loopcraft_audio::plugin_at(project, channel, f64::from(clip.start))?;
-        if loopcraft_audio::pitch_moves(&p) || clip.audio.untrimmed.is_some() {
+        // Its voice has the settings, and the tempo, its whole play starts with.
+        let set = f64::from(clip.start) - clip.untrimmed().lead;
+        let whole = clip.untrimmed().from_clip();
+        let p = loopcraft_audio::plugin_at(project, channel, set)?;
+        if loopcraft_audio::pitch_moves(&p) {
             return None;
         }
         let round = loopcraft_engine::clips::sampler_loop(project, clip, buf)?;
         let (rate, time) = loopcraft_engine::clips::sampler_pace(project, clip);
-        let ticks = f64::from(played_ticks(project, clip, buf)) * time;
+        let ticks = f64::from(played_ticks(project, set, clip, buf)) * time;
         let ((lo, hi), _) = sampler::regions(&p);
         let (lo, hi) = (f64::from(lo) * ticks, f64::from(hi) * ticks);
         let reversing = p.get(sampler::REVERSE) >= 0.5;
         let (from, to) = (round.from * ticks, round.to * ticks);
         let (from, to) = if reversing { (hi - to, hi - from) } else { (from - lo, to - lo) };
         let offset = f64::from(clip.offset) + loopcraft_engine::clips::start_drawn(&p) * (hi - lo);
-        let top = (offset + f64::from(clip.len) * rate).min(hi - lo);
-        let reached = rate > 0.0 && from >= offset - 1e-6 && from < top && (top - from) / rate < f64::from(clip.len);
-        let (start, tick_secs) = (f64::from(clip.start), tick_secs(project, f64::from(clip.start)));
-        reached.then_some(Self { top, rate, from, to, cross: round.cross * ticks, bounce: round.bounce, region: (lo, hi), ticks, reversing, start, tick_secs })
+        let top = (offset + whole.len * rate).min(hi - lo);
+        let reached = rate > 0.0 && from >= offset - 1e-6 && from < top && (top - from) / rate < whole.len;
+        let (start, lead, tick_secs) = (f64::from(clip.start), whole.lead, tick_secs(project, set));
+        let cross = round.cross * ticks;
+        reached.then_some(Self { top, rate, from, to, cross, bounce: round.bounce, region: (lo, hi), ticks, reversing, start, lead, tick_secs })
     }
 
-    /// How many ticks at the tempo where the clip starts its voice has played `tick` ticks of song
-    /// after its start, the song's tempo moving as automation moves it: what [`Looping::at`] counts.
+    /// How many ticks at the tempo where the clip's whole play starts its voice has played `tick`
+    /// ticks of song after the clip's start, the song's tempo moving as automation moves it: what
+    /// [`Looping::at`] counts.
     fn along(&self, project: &Project, tick: f64) -> f64 {
-        (loopcraft_audio::song_secs(project, self.start + tick) - loopcraft_audio::song_secs(project, self.start)) / self.tick_secs
+        (loopcraft_audio::song_secs(project, self.start + tick) - loopcraft_audio::song_secs(project, self.start - self.lead)) / self.tick_secs
     }
 
     /// Where in the sample (0 to 1) the clip is `tick` ticks after its start, and at what level it
@@ -1354,21 +1365,63 @@ mod reversed_tests {
         let out = loopcraft_audio::render_offline(s.project.clone(), s.bank(), 9600, loopcraft_audio::PlayMode::Song, 0.0);
         let frame = |tick: f64| (loopcraft_audio::song_secs(&s.project, tick) * 9600.0) as usize;
         let played = |tick: f64| f64::from(out.channels[0].get(frame(tick)).copied().unwrap_or_default());
+        let start = f64::from(clip.start);
         let level = |tick: f64| {
-            looping.at(looping.along(&s.project, tick)).map(|heard| heard.iter().map(|(part, gain)| f64::from(gain * (0.1 + 0.4 * part))).sum::<f64>())
+            let heard = looping.at(looping.along(&s.project, tick - start))?;
+            Some(heard.iter().map(|(part, gain)| f64::from(gain * (0.1 + 0.4 * part))).sum::<f64>())
         };
-        let scale = played(20.0) / level(20.0).unwrap();
+        let scale = played(start + 20.0) / level(start + 20.0).unwrap();
         // Away from where it starts over (there the voice smooths the step).
         let smooth = |tick: f64| {
             let near = [-1.0, 0.0, 1.0].map(|by| level(tick + by).unwrap_or_default());
             near.iter().all(|x| (x - near[1]).abs() < 0.02)
         };
-        let ticks: Vec<f64> = (4..570).map(f64::from).filter(|tick| smooth(*tick)).collect();
+        let ticks: Vec<f64> = (clip.start + 4..570).map(f64::from).filter(|tick| smooth(*tick)).collect();
         assert!(ticks.len() > 300, "{what}: {}", ticks.len());
         for tick in ticks {
             let drawn = level(tick).unwrap_or_default() * scale;
             assert!((played(tick) - drawn).abs() < 0.01 * scale, "{what} at {tick}: plays {}, drawn {drawn}", played(tick));
         }
+    }
+
+    /// How many columns of its waveform the playlist draws in clip 0 of `s`.
+    fn columns_drawn(mut s: Session) -> usize {
+        s.view.browser = false;
+        let rig = crate::rig::Rig::with(s, 1.0 / 60.0);
+        let clip = rig.rect("playlist.clip.0");
+        let upright =
+            |shape: &egui::Shape| matches!(shape, egui::Shape::LineSegment { points: [a, b], .. } if a.x == b.x && clip.contains(*a) && clip.contains(*b));
+        rig.painted().iter().filter(|painted| upright(&painted.shape)).count()
+    }
+
+    #[test]
+    fn a_reversed_clip_trimmed_past_its_first_pass_is_drawn_round_its_loop() {
+        use sampler::{LOOP, LOOP_END, LOOP_START};
+        let mut s = looped(&[(LOOP, 1.0), (LOOP_START, 0.25), (LOOP_END, 0.75)], json!({}));
+        // Its first pass lasts 144 ticks: what is left of it plays the later ones.
+        let trimmed = s.trim_start(&s.project.clips[0].clone(), 192, 1);
+        assert!(trimmed.audio.untrimmed.is_some());
+        Arc::make_mut(&mut s.project).clips[0] = trimmed;
+        drawn_as_played(&s, "trimmed");
+        assert!(columns_drawn(s) > 10);
+    }
+
+    #[test]
+    fn a_reversed_clip_is_drawn_round_a_loop_its_automated_region_reaches() {
+        use sampler::{END, LOOP, LOOP_END, LOOP_START};
+        // Stored, the region ends before the clip's offset; automation has it reach the whole sample.
+        let set = [(END, 0.25), (LOOP, 1.0), (LOOP_START, 0.5), (LOOP_END, 0.75)];
+        let automated = |muted: bool| {
+            let mut s = looped(&set, json!({}));
+            Arc::make_mut(&mut s.project).clips[0].offset = 60;
+            let channel = s.project.channels.iter().find(|c| c.plugin.kind == PluginKind::Sampler).unwrap().id;
+            automate(&mut s, loopcraft_project::Target::ChannelParam { channel, param: END }, 1.0);
+            Arc::make_mut(&mut s.project).clips[1].muted = muted;
+            s
+        };
+        drawn_as_played(&automated(false), "an automated region end");
+        let (drawn, silent) = (columns_drawn(automated(false)), columns_drawn(automated(true)));
+        assert!(drawn > 10 && silent * 4 < drawn, "{drawn} columns drawn, {silent} with the curve muted");
     }
 
     #[test]
