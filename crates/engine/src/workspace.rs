@@ -443,6 +443,8 @@ fn own_saving_folder() -> std::io::Result<PathBuf> {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
         }
     }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }
 
