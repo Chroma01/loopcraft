@@ -533,7 +533,31 @@ fn a_copy_or_a_state_file_of_a_plugin_that_fails_to_give_its_settings_says_so() 
     assert_eq!(warned(run(&mut s, "channel.clone", json!({"channel": 0}))), 1);
     assert_eq!(warned(run(&mut s, "mixer.duplicate", json!({"insert": 0, "to": 2}))), 1);
     assert_eq!(warned(run(&mut s, "mixer.copyEffect", json!({"insert": 0, "slot": 0}))), 1);
+    // Cloned with another channel, whose copy gives its settings.
+    let answer = run(&mut s, "channel.clone", json!({"channels": [0, 2]}));
+    assert!(says(&answer, "synth"), "{answer}");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Whether `answer` warns of the plugin `name`.
+fn says(answer: &Value, name: &str) -> bool {
+    answer["warnings"].as_array().is_some_and(|said| said.len() == 1 && said.iter().filter_map(Value::as_str).all(|w| w.starts_with(name)))
+}
+
+#[test]
+fn letting_go_of_a_plugin_that_fails_to_give_its_settings_says_so_and_undo_brings_back_those_kept() {
+    folder("refused-delete");
+    let mut s = Session::new(project("refused-delete", b"saved"));
+    turn(&s, REFUSES);
+    let answer = run(&mut s, "channel.remove", json!({"channel": 0}));
+    assert!(says(&answer, "synth"), "{answer}");
+    assert_eq!(running(&s).len(), 1, "the renderer lets go of it");
+    let answer = run(&mut s, "edit.undo", json!({}));
+    assert!(answer.get("warnings").is_none(), "{answer}");
+    let uid = s.project.channels[0].plugin.hosted.as_ref().unwrap().uid;
+    running(&s);
+    let synth = s.with_renderer(|r| r.hosts()).get(uid).cloned().unwrap();
+    assert_eq!(synth.lock().unwrap().save(), Some(b"saved".to_vec()), "it comes back with those the project held");
 }
 
 #[test]

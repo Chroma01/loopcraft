@@ -500,6 +500,9 @@ pub struct Session {
     pub(crate) log: std::collections::VecDeque<views::LogEntry>,
     /// What scripts answered, and the macro being recorded (View ▸ Script output).
     pub(crate) scripts: scripts::Console,
+    /// The warnings for the installed plugins the command running let go of with older settings
+    /// than they ran with ([`hosting::let_go`]): its answer gives them.
+    pub(crate) unkept: Vec<String>,
     /// The project the rack's selection (channel ids) was last checked against.
     rack_held: Held,
     /// The most frames an export or a render to audio makes at once: a longer range is refused
@@ -577,6 +580,7 @@ impl Session {
             effect_clip: None,
             log: std::collections::VecDeque::new(),
             scripts: scripts::Console::default(),
+            unkept: Vec::new(),
             rack_held: Held::default(),
             render_limit: loopcraft_audio::MAX_RENDER_FRAMES,
             keep_recent: false,
@@ -1013,6 +1017,8 @@ impl Session {
         autoedit::leaving(self, id, params);
         let result = (cmd.run)(self, params);
         if result.is_err() {
+            // What it let go of comes back as it was.
+            self.unkept.clear();
             // A script that failed may have let go of installed plugins, which load again: it put
             // the project back with the settings they had. The gesture's start holds older ones,
             // and a save that failed left the project it stored, which goes back too.
@@ -1103,7 +1109,7 @@ impl Session {
         }
         self.sync();
         // A plugin whose state is too large to keep is named: the file has the one it was last saved with.
-        let failed = failed.into_iter().chain(hosting::too_large_warnings(&self.project, &too_large, "file")).collect();
+        let failed = failed.into_iter().chain(hosting::too_large_warnings(&self.project, &too_large, "file")).chain(std::mem::take(&mut self.unkept)).collect();
         result.map(|value| with_warnings(value, failed))
     }
 

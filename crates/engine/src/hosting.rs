@@ -294,7 +294,8 @@ fn unkept_warning(name: &str, why: Unkept, kept: &str) -> String {
 /// replaced: the installed plugins of `left` that `now` has no longer lose their running copies.
 /// `step`, the project the history keeps for an undo (from before `left` when a gesture goes on),
 /// and the start of each script running, which a failed script goes back to, keep the settings
-/// those have now: an undo, or the failure, loads them again with those.
+/// those have now: an undo, or the failure, loads them again with those. One that cannot give
+/// them comes back with those the project held, and the command that let go of it says so.
 pub(crate) fn let_go(s: &mut Session, left: &Project, step: Option<&mut Arc<Project>>, now: &Project) {
     let removed = |hosted: &&Hosted| !now.hosted().any(|h| h.uid == hosted.uid);
     if !left.hosted().any(|h| removed(&h)) {
@@ -302,9 +303,11 @@ pub(crate) fn let_go(s: &mut Session, left: &Project, step: Option<&mut Arc<Proj
     }
     let hosts = s.with_renderer(|r| r.hosts());
     let mut gone: Vec<Hosted> = left.hosted().filter(removed).cloned().collect();
-    // One that cannot give its settings now comes back with those the project held.
+    let kept = if step.is_some() { "undo step" } else { "script's start" };
     for hosted in &mut gone {
-        let _ = hosts.keep(hosted);
+        if let Err(why) = hosts.keep(hosted) {
+            s.unkept.push(unkept_warning(&hosted.name, why, kept));
+        }
     }
     for to in step.into_iter().chain(&mut s.scripts.bases) {
         carry(|| gone.iter(), to);
