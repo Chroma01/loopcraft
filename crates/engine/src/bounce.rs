@@ -762,7 +762,7 @@ fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
     // What the plugins' own editors changed since they loaded, as Save keeps it, in a copy: the
     // open project is not edited (no undo step, no unsaved work).
     let mut project = (*s.project).clone();
-    s.with_renderer(|r| r.hosts()).store(&mut project);
+    let (_, too_large) = s.with_renderer(|r| r.hosts()).store_or_name(&mut project);
     // Atomic: a failed save never truncates the template that was there.
     let bytes = serde_json::to_vec_pretty(&project).map_err(|e| Error::Io(e.to_string()))?;
     if replace {
@@ -771,7 +771,8 @@ fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
         // Not asked to replace: it never writes over a file, not even one that came just now.
         craft_atomic::write_new(&file, &bytes).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { refused(&name) } else { io(e) })?;
     }
-    Ok(json!({"template": name, "replaced": replaced}))
+    let warnings = crate::hosting::too_large_warnings(&project, &too_large, "template");
+    Ok(crate::with_warnings(json!({"template": name, "replaced": replaced}), warnings))
 }
 
 #[cfg(test)]
