@@ -244,10 +244,11 @@ impl ClipLaneData<'_> {
             let looping = channel.filter(|_| clip.audio.reversed).and_then(|_| Looping::of(self.project, clip, &sample.buffer));
             let (ticks, drawn, mirrored, (lead, shown)) = match channel.filter(|_| clip.audio.reversed) {
                 Some(ch) => {
-                    let (rate, time) = loopcraft_engine::clips::sampler_pace(self.project, clip);
-                    let (ticks, rate) = (played_ticks(self.project, f64::from(clip.start), clip, &sample.buffer) * time as f32, rate as f32);
                     // Its sampler as automation has it where its whole play starts, as its voice does.
                     let set = f64::from(clip.start) - clip.untrimmed().lead;
+                    let (rate, time) =
+                        (loopcraft_engine::clips::channel_rate_at(self.project, ch.id, set), loopcraft_engine::clips::sampler_pace(self.project, clip).1);
+                    let (ticks, rate) = (played_ticks(self.project, f64::from(clip.start), clip, &sample.buffer) * time as f32, rate as f32);
                     let p = loopcraft_audio::plugin_at(self.project, ch.id, set).unwrap_or_else(|| ch.plugin.clone());
                     let reversing = p.get(sampler::REVERSE) >= 0.5;
                     let window = played_window(&p, clip, ticks, rate);
@@ -1146,9 +1147,16 @@ fn played_ticks(project: &Project, at: f64, clip: &Clip, buf: &AudioBuffer) -> f
     if ticks.is_finite() { ticks.max(0.0) as f32 } else { 0.0 }
 }
 
-/// The seconds the song's tick at `tick` lasts.
+/// The seconds the song's tick at `tick` lasts: before the song, as long as its first.
 fn tick_secs(project: &Project, tick: f64) -> f64 {
+    let tick = tick.max(0.0);
     (loopcraft_audio::song_secs(project, tick + 1.0) - loopcraft_audio::song_secs(project, tick)).max(1e-12)
+}
+
+/// The song's seconds at `tick`, as the renderer times a reversed clip's whole play: what lies
+/// before the song at its opening tempo.
+fn song_secs(project: &Project, tick: f64) -> f64 {
+    loopcraft_audio::song_secs(project, tick.max(0.0)) + tick.min(0.0) * tick_secs(project, 0.0)
 }
 
 /// [`reversed_window`] of `clip` as the sampler `p` plays it, from where its random start puts it:
@@ -1215,7 +1223,7 @@ impl Looping {
             return None;
         }
         let round = loopcraft_engine::clips::sampler_loop(project, clip, buf)?;
-        let (rate, time) = loopcraft_engine::clips::sampler_pace(project, clip);
+        let (rate, time) = (loopcraft_engine::clips::channel_rate_at(project, channel, set), loopcraft_engine::clips::sampler_pace(project, clip).1);
         let ticks = f64::from(played_ticks(project, set, clip, buf)) * time;
         let ((lo, hi), _) = sampler::regions(&p);
         let (lo, hi) = (f64::from(lo) * ticks, f64::from(hi) * ticks);
@@ -1224,8 +1232,10 @@ impl Looping {
         let (from, to) = if reversing { (hi - to, hi - from) } else { (from - lo, to - lo) };
         let offset = f64::from(clip.offset) + loopcraft_engine::clips::start_drawn(&p) * (hi - lo);
         let top = (offset + whole.len * rate).min(hi - lo);
-        let reached = rate > 0.0 && from >= offset - 1e-6 && from < top && (top - from) / rate < whole.len;
         let (start, lead, tick_secs) = (f64::from(clip.start), whole.lead, tick_secs(project, set));
+        // It reads on at the tempo where it starts while the song's tempo moves: its length, in those ticks.
+        let span = (song_secs(project, set + whole.len) - song_secs(project, set)) / tick_secs;
+        let reached = rate > 0.0 && from >= offset - 1e-6 && from < top && (top - from) / rate < span - 1e-6;
         let cross = round.cross * ticks;
         reached.then_some(Self { top, rate, from, to, cross, bounce: round.bounce, region: (lo, hi), ticks, reversing, start, lead, tick_secs })
     }
@@ -1234,7 +1244,7 @@ impl Looping {
     /// ticks of song after the clip's start, the song's tempo moving as automation moves it: what
     /// [`Looping::at`] counts.
     fn along(&self, project: &Project, tick: f64) -> f64 {
-        (loopcraft_audio::song_secs(project, self.start + tick) - loopcraft_audio::song_secs(project, self.start - self.lead)) / self.tick_secs
+        (song_secs(project, self.start + tick) - song_secs(project, self.start - self.lead)) / self.tick_secs
     }
 
     /// Where in the sample (0 to 1) the clip is `tick` ticks after its start, and at what level it
@@ -1376,8 +1386,9 @@ mod reversed_tests {
             let near = [-1.0, 0.0, 1.0].map(|by| level(tick + by).unwrap_or_default());
             near.iter().all(|x| (x - near[1]).abs() < 0.02)
         };
-        let ticks: Vec<f64> = (clip.start + 4..570).map(f64::from).filter(|tick| smooth(*tick)).collect();
-        assert!(ticks.len() > 300, "{what}: {}", ticks.len());
+        let end = clip.end().min(570);
+        let ticks: Vec<f64> = (clip.start + 4..end).map(f64::from).filter(|tick| smooth(*tick)).collect();
+        assert!(ticks.len() * 2 > (end - clip.start) as usize, "{what}: {}", ticks.len());
         for tick in ticks {
             let drawn = level(tick).unwrap_or_default() * scale;
             assert!((played(tick) - drawn).abs() < 0.01 * scale, "{what} at {tick}: plays {}, drawn {drawn}", played(tick));
@@ -1397,13 +1408,47 @@ mod reversed_tests {
     #[test]
     fn a_reversed_clip_trimmed_past_its_first_pass_is_drawn_round_its_loop() {
         use sampler::{LOOP, LOOP_END, LOOP_START};
+        // Its first pass lasts 144 ticks: what is left of it plays the later ones. Moved to the
+        // song's start, its whole play starts before the song, timed at its opening tempo.
+        for moved in [false, true] {
+            let mut s = looped(&[(LOOP, 1.0), (LOOP_START, 0.25), (LOOP_END, 0.75)], json!({}));
+            let trimmed = s.trim_start(&s.project.clips[0].clone(), 192, 1);
+            assert!(trimmed.audio.untrimmed.is_some());
+            Arc::make_mut(&mut s.project).clips[0] = Clip { start: if moved { 0 } else { trimmed.start }, ..trimmed };
+            drawn_as_played(&s, &format!("trimmed, moved to the start: {moved}"));
+            assert!(columns_drawn(s) > 10);
+        }
+    }
+
+    #[test]
+    fn a_reversed_clip_is_drawn_round_its_loop_at_its_automated_channel_pitch() {
+        use sampler::{LOOP, LOOP_END, LOOP_START};
+        // An octave up throughout, it comes to the loop in half the ticks.
         let mut s = looped(&[(LOOP, 1.0), (LOOP_START, 0.25), (LOOP_END, 0.75)], json!({}));
-        // Its first pass lasts 144 ticks: what is left of it plays the later ones.
-        let trimmed = s.trim_start(&s.project.clips[0].clone(), 192, 1);
-        assert!(trimmed.audio.untrimmed.is_some());
-        Arc::make_mut(&mut s.project).clips[0] = trimmed;
-        drawn_as_played(&s, "trimmed");
-        assert!(columns_drawn(s) > 10);
+        let channel = s.project.channels.iter().find(|c| c.plugin.kind == PluginKind::Sampler).unwrap().id;
+        automate(&mut s, loopcraft_project::Target::ChannelPitch { channel }, 12.0);
+        drawn_as_played(&s, "an automated channel pitch");
+    }
+
+    #[test]
+    fn a_reversed_clip_is_drawn_round_a_loop_a_slower_tempo_lets_it_reach() {
+        use loopcraft_project::{AutoPoint, AutomationClip, CurveMode, Target};
+        use sampler::{LOOP, LOOP_END, LOOP_START};
+        // Two seconds of sample in 192 ticks at 60 BPM: at 30 BPM from tick 48 on, it comes to its loop at tick 120.
+        let mut s = looped(&[(LOOP, 1.0), (LOOP_START, 0.0), (LOOP_END, 0.5)], json!({}));
+        Arc::make_mut(&mut s.project).clips[0].len = 192;
+        assert!(Looping::of(&s.project, &s.project.clips[0], s.sample("ramp").unwrap()).is_none(), "at one tempo it never comes to the loop");
+        let scale = s.project.automation_scale(&Target::Tempo).unwrap();
+        let points = vec![
+            AutoPoint { mode: CurveMode::Hold, ..AutoPoint::at(0, scale.level(60.0)) },
+            AutoPoint::at(48, scale.level(30.0)),
+            AutoPoint::at(192, scale.level(30.0)),
+        ];
+        let project = Arc::make_mut(&mut s.project);
+        project.automation.push(AutomationClip { target: Target::Tempo, points, ..AutomationClip::default() });
+        let source = ClipSource::Automation { index: 0 };
+        project.clips.push(Clip { track: 1, start: 0, len: 192, offset: 0, source, muted: false, group: 0, audio: Default::default() });
+        drawn_as_played(&s, "slowed down");
     }
 
     #[test]
