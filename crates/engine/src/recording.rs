@@ -851,12 +851,6 @@ impl Session {
         if inputs.0.saturating_add(inputs.1) > channels {
             return Err(format!("the take was recorded from input {} of {channels}", inputs.0 + 1));
         }
-        // A file the project would not load again when it is opened is not placed, to go silent then.
-        let size = std::fs::metadata(capture.path()).map_err(|e| format!("{}: {e}", capture.path().display()))?.len();
-        if size > crate::MAX_FILE_BYTES {
-            let mb = |bytes: u64| bytes >> 20;
-            return Err(format!("at {} MB it is more than the {} MB a file can be to load again with the project", mb(size), mb(crate::MAX_FILE_BYTES)));
-        }
         let (whole, rate) = (capture.frames(), f64::from(capture.rate.max(1)));
         // (What came off the head of the take as read back before it was given: a wait for the first sound.)
         let head = capture.read_frames.saturating_sub(given as u64);
@@ -885,8 +879,7 @@ impl Session {
         let path = at.to_str().map(str::to_string).ok_or_else(|| format!("{}: the path is not valid Unicode", at.display()))?;
         let unread = |e: String| format!("{path}: {e}");
         // (Read as the project reads it when it is opened again.)
-        let bytes = crate::read_file(&at).map_err(|e| unread(e.to_string()))?;
-        let mut audio = Some(loopcraft_audiofile::decode(bytes, Some("wav")).map_err(|e| unread(e.to_string()))?);
+        let mut audio = Some(crate::read_audio(&path, Some("wav")).map_err(unread)?.0);
         let kept = parts
             .into_iter()
             .map(|(start, part, inputs, len)| Kept { start, audio: audio.take(), path: Some(path.clone()), part: Some((part, inputs, len)) })
@@ -1731,11 +1724,12 @@ mod tests {
         }
     }
 
-    /// A take with no room for a file of its own whose capture is too large for the project to load
-    /// again when it is opened is not placed, to go silent then: the capture is left, and why is said.
+    /// A take with no room for a file of its own whose capture is too large to read whole (more
+    /// inputs than the take was made of, for a long time) is placed all the same, and plays from the
+    /// project opened again in a session of its own: it is decoded as it is read.
     #[cfg(unix)]
     #[test]
-    fn a_capture_too_large_to_load_again_is_not_placed() {
+    fn a_capture_too_large_to_read_whole_is_placed_and_plays_again_when_opened() {
         let (mut s, dir) = session("noroom-vast");
         let mut capture = s.take_file().unwrap();
         capture.begin(1, 48000);
@@ -1750,9 +1744,17 @@ mod tests {
         drop(capture);
         refuse_new_files(&recordings, false);
         if refused {
-            let Err(Error::Io(e)) = committed else { panic!("placed, or not for want of disk: {committed:?}") };
-            assert!(e.contains("load again"), "{e}");
-            assert!(!handed && s.project.clips.is_empty(), "nothing is placed");
+            committed.unwrap_or_else(|e| panic!("the take is not placed: {e}"));
+            assert!(handed && s.project.clips.len() == 1, "the take is placed");
+            let saved = dir.join("reopened.loopproj");
+            s.execute("file.save", &json!({"path": saved.to_str().unwrap()})).unwrap();
+            let mut opened = Session::default();
+            assert_eq!(opened.execute("file.open", &json!({"path": saved.to_str().unwrap()})).unwrap()["warnings"], json!([]));
+            let heard = |s: &Session| loopcraft_audio::render_span(s.project.clone(), s.bank(), 48000, loopcraft_audio::PlayMode::Song, None, 1.0).0;
+            let (now, again) = (heard(&s), heard(&opened));
+            let loud = |song: &AudioBuffer| song.channels.iter().flatten().filter(|x| x.abs() > 0.1).count();
+            assert!(loud(&now) > 4000, "the take plays");
+            assert_eq!(loud(&again), loud(&now), "the project opened again plays the take as it did");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

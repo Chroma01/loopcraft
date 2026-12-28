@@ -65,9 +65,19 @@ pub fn decode(bytes: Vec<u8>, ext: Option<&str>) -> Result<AudioBuffer, Error> {
     decode_capped(&bytes, ext, MAX_FRAMES)
 }
 
+/// [`decode`] of the file at `path`, read as it is decoded rather than held whole first: for a file
+/// too large to keep as bytes beside its samples. The same limits apply to what it decodes to.
+pub fn decode_file(path: &std::path::Path, ext: Option<&str>) -> Result<AudioBuffer, Error> {
+    let source = craft_audio::ReadSeekSource::new(std::fs::File::open(path)?)?;
+    decode_from(craft_audio::Decoder::open(source, ext, &craft_audio::DecodeOptions::default())?, MAX_FRAMES)
+}
+
 /// [`decode`] with a frame limit of `max_frames`.
 fn decode_capped(bytes: &[u8], ext: Option<&str>, max_frames: usize) -> Result<AudioBuffer, Error> {
-    let mut decoder = craft_audio::Decoder::from_bytes(bytes, ext, &craft_audio::DecodeOptions::default())?;
+    decode_from(craft_audio::Decoder::from_bytes(bytes, ext, &craft_audio::DecodeOptions::default())?, max_frames)
+}
+
+fn decode_from(mut decoder: craft_audio::Decoder<'_>, max_frames: usize) -> Result<AudioBuffer, Error> {
     if decoder.length_known() {
         let info = decoder.info();
         check_decode_size(info.frames, u64::from(info.channels), max_frames, craft_audio::DEFAULT_MAX_SAMPLES)?;

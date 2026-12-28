@@ -143,6 +143,19 @@ pub(crate) fn read_file(path: impl AsRef<std::path::Path>) -> std::io::Result<Ve
     }
 }
 
+/// Decodes an audio file a project plays, with the cue markers a WAV holds. One too large for
+/// [`read_file`] is decoded as it is read instead, without markers: what bounds it then is what
+/// it decodes to (a take kept in the capture of many inputs it was recorded into can be that large).
+pub(crate) fn read_audio(path: &str, ext: Option<&str>) -> std::result::Result<(AudioBuffer, Vec<usize>), String> {
+    let large = std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > MAX_FILE_BYTES);
+    if large {
+        return loopcraft_audiofile::decode_file(std::path::Path::new(path), ext).map(|buf| (buf, Vec::new())).map_err(|e| e.to_string());
+    }
+    let bytes = read_file(path).map_err(|e| e.to_string())?;
+    let markers = loopcraft_audiofile::wav_markers(&bytes);
+    loopcraft_audiofile::decode(bytes, ext).map(|buf| (buf, markers)).map_err(|e| e.to_string())
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
     UnknownCommand(String),
@@ -689,16 +702,14 @@ impl Session {
                 continue;
             }
             let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
-            let loaded = crate::read_file(path).map_err(|e| e.to_string()).and_then(|bytes| {
-                if font {
-                    loopcraft_audiofile::parse_sf2(&bytes).map(|parsed| self.add_soundfont(path, parsed))
-                } else {
-                    // The markers a WAV file holds are where a Slicer in Markers mode cuts it.
-                    let markers = loopcraft_audiofile::wav_markers(&bytes);
-                    loopcraft_audiofile::decode(bytes, ext.as_deref()).map(|buf| self.add_marked_sample(path, buf, markers))
-                }
-                .map_err(|e| e.to_string())
-            });
+            let loaded = if font {
+                crate::read_file(path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|bytes| loopcraft_audiofile::parse_sf2(&bytes).map(|parsed| self.add_soundfont(path, parsed)).map_err(|e| e.to_string()))
+            } else {
+                // The markers a WAV file holds are where a Slicer in Markers mode cuts it.
+                crate::read_audio(path, ext.as_deref()).map(|(buf, markers)| self.add_marked_sample(path, buf, markers))
+            };
             if let Err(e) = loaded {
                 problems.push(format!("{path}: {e}"));
             }
