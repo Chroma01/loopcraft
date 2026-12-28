@@ -136,11 +136,18 @@ const MAX_FILE_BYTES: u64 = 1 << 31;
 /// fits is read: a device (`CON`, `/dev/zero`), a pipe or a folder is an error, never a read
 /// that does not end or a buffer that does not fit.
 pub(crate) fn read_file(path: impl AsRef<std::path::Path>) -> std::io::Result<Vec<u8>> {
-    let refuse = |why: &str| Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, why));
-    match std::fs::metadata(&path)? {
-        meta if !meta.is_file() => refuse("not a file"),
-        meta if meta.len() > MAX_FILE_BYTES => refuse("the file is too large to load"),
-        _ => std::fs::read(path),
+    if regular_file(&path)? > MAX_FILE_BYTES {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "the file is too large to load"));
+    }
+    std::fs::read(path)
+}
+
+/// The length of the regular file at `path`, told before it is opened: a device, a pipe or a folder
+/// is an error.
+pub(crate) fn regular_file(path: impl AsRef<std::path::Path>) -> std::io::Result<u64> {
+    match std::fs::metadata(path)? {
+        meta if meta.is_file() => Ok(meta.len()),
+        _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file")),
     }
 }
 

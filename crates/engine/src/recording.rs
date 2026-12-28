@@ -196,6 +196,13 @@ fn float_wav_head(channels: u16, rate: u32, bytes: u32) -> Vec<u8> {
 const READ_RATES: [u32; 11] = [192_000, 176_400, 96_000, 88_200, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 8_000];
 /// Samples of a capture read (and brought to its new rate) at a time, across its inputs.
 const READ_BLOCK: u64 = 1 << 20;
+/// The most bytes of a capture read at a time, whatever its rate and the one it is brought to.
+const READ_BYTES: u64 = 4 * 4 * READ_BLOCK;
+/// The rates a capture past a file's limits is read at: the standard rates of the range the engine
+/// runs at (8 to 384 kHz). A capture at any other rate keeps those limits.
+const CAPTURE_RATES: [u32; 13] = [8_000, 11_025, 16_000, 22_050, 32_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000];
+/// The most inputs of a capture past a file's limits that is read; one with more keeps those limits.
+const CAPTURE_CHANNELS: u16 = 64;
 
 /// The channels, rate and frames of a file `len` bytes long that begins with `head`, if that is the
 /// header [`TakeFile`] writes (32-bit float, the samples straight after it), exactly: the one file
@@ -206,7 +213,7 @@ fn capture_format(head: &[u8; WAV_HEAD as usize], len: u64) -> Option<(u16, u32,
         u32::from_le_bytes([head[24], head[25], head[26], head[27]]),
         u32::from_le_bytes([head[40], head[41], head[42], head[43]]),
     );
-    if channels == 0 || rate == 0 || float_wav_head(channels, rate, bytes) != head[..] {
+    if !(1..=CAPTURE_CHANNELS).contains(&channels) || !CAPTURE_RATES.contains(&rate) || float_wav_head(channels, rate, bytes) != head[..] {
         return None;
     }
     // (While it records, its header says the most there can be: the file says how much there is.)
@@ -220,8 +227,10 @@ fn capture_format(head: &[u8; WAV_HEAD as usize], len: u64) -> Option<(u16, u32,
 /// capture with more frames than that is brought down as it is read to the first of [`READ_RATES`] at
 /// which it has no more, so it plays as it was recorded, at the same pitch, if with less treble.
 pub(crate) fn read_large_capture(path: &Path) -> Option<std::result::Result<AudioBuffer, String>> {
+    // (Only a regular file is opened: a pipe can keep its opening waiting for ever.)
+    crate::regular_file(path).ok()?;
     let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
+    let len = file.metadata().ok().filter(std::fs::Metadata::is_file)?.len();
     let mut head = [0u8; WAV_HEAD as usize];
     file.read_exact(&mut head).ok()?;
     let format = capture_format(&head, len)?;
@@ -240,12 +249,7 @@ fn read_capture(file: &mut std::fs::File, (channels, rate, frames): (u16, u32, u
         .chain(READ_RATES.into_iter().filter(|to| *to < rate))
         .find(|to| fits(*to))
         .ok_or_else(|| format!("{frames} frames at {rate} Hz: longer than LoopCraft plays from one file"))?;
-    let (mut up, mut down) = (u64::from(to), u64::from(rate));
-    let mut shared = (up, down);
-    while shared.1 != 0 {
-        shared = (shared.1, shared.0 % shared.1);
-    }
-    (up, down) = (up / shared.0.max(1), down / shared.0.max(1));
+    let (up, down, reach, block) = read_steps(channels, rate, to).ok_or_else(|| format!("a capture at {rate} Hz is not read at {to} Hz"))?;
     let kept = usize::try_from(frames * up / down).map_err(|_| "the capture is too long to read".to_string())?;
     let mut out: Vec<Vec<f32>> = Vec::with_capacity(usize::from(channels));
     for _ in 0..channels {
@@ -253,10 +257,6 @@ fn read_capture(file: &mut std::fs::File, (channels, rate, frames): (u16, u32, u
         channel.try_reserve_exact(kept).map_err(|_| "not enough memory to read the capture".to_string())?;
         out.push(channel);
     }
-    // Each block is read with the frames on either side that the resampler reaches for at its edges
-    // (and from a multiple of `down` frames, where an output frame falls): it comes out as the whole would.
-    let reach = if up == down { 0 } else { ((16 * down).div_ceil(up) + 2).div_ceil(down) * down };
-    let block = (READ_BLOCK / u64::from(channels) / down).max(1) * down;
     let width = u64::from(channels) * 4;
     let mut bytes = Vec::new();
     let mut from = 0;
@@ -282,6 +282,24 @@ fn read_capture(file: &mut std::fs::File, (channels, rate, frames): (u16, u32, u
         from = to_frame;
     }
     Ok(AudioBuffer { sample_rate: to, channels: out })
+}
+
+/// How a capture of `channels` at `rate` is read to bring it to `to`: the ratio of the two rates in
+/// lowest terms (up, down), the frames read on either side of a block, and the frames of a block.
+/// None if a block would be more than [`READ_BYTES`].
+fn read_steps(channels: u16, rate: u32, to: u32) -> Option<(u64, u64, u64, u64)> {
+    let (mut up, mut down) = (u64::from(to), u64::from(rate));
+    let mut shared = (up, down);
+    while shared.1 != 0 {
+        shared = (shared.1, shared.0 % shared.1);
+    }
+    (up, down) = (up / shared.0.max(1), (down / shared.0.max(1)).max(1));
+    // Each block is read with the frames on either side that the resampler reaches for at its edges
+    // (and from a multiple of `down` frames, where an output frame falls): it comes out as the whole would.
+    let reach = if up == down { 0 } else { ((16 * down).div_ceil(up.max(1)) + 2).div_ceil(down) * down };
+    let block = (READ_BLOCK / u64::from(channels.max(1)) / down).max(1) * down;
+    let bytes = block.checked_add(reach.checked_mul(2)?)?.checked_mul(u64::from(channels) * 4)?;
+    (bytes <= READ_BYTES).then_some((up, down, reach, block))
 }
 
 impl TakeFile {
@@ -1935,6 +1953,58 @@ mod tests {
         }
         drop(capture);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A header that says it is a capture is not trusted for what it reads: a rate or a count of
+    /// inputs no recorder writes is refused unread, and every capture that is read, at any rate it
+    /// may be brought to, is read a bounded block at a time.
+    #[cfg(unix)]
+    #[test]
+    fn a_capture_header_no_recorder_writes_is_refused_unread() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-hostile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("capture.wav");
+        let frames: u64 = 536_870_913;
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(&float_wav_head(1, 300_000_001, u32::try_from(frames * 4).unwrap())).unwrap();
+        file.set_len(WAV_HEAD + frames * 4).unwrap();
+        drop(file);
+        assert!(read_large_capture(&path).is_none(), "not read as a capture");
+        assert!(crate::read_audio(path.to_str().unwrap(), Some("wav")).is_err(), "and too large to read whole");
+        let mut head = [0u8; WAV_HEAD as usize];
+        head.copy_from_slice(&float_wav_head(CAPTURE_CHANNELS + 1, 48_000, 4000));
+        assert!(capture_format(&head, 1 << 40).is_none(), "more inputs than are read");
+        for rate in CAPTURE_RATES {
+            for to in std::iter::once(rate).chain(READ_RATES.into_iter().filter(|to| *to < rate)) {
+                for channels in [1, 2, CAPTURE_CHANNELS] {
+                    assert!(read_steps(channels, rate, to).is_some(), "{channels} inputs at {rate} Hz to {to} Hz");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A sample that is no regular file (a pipe no one writes to) is refused before it is opened,
+    /// never a project that waits for ever to open.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_named_as_a_sample_is_refused_unopened() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-pipe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pipe = dir.join("sample.wav");
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let at = pipe.to_str().unwrap().to_string();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::read_audio(&at, Some("wav")).is_err());
+        });
+        let refused = rx.recv_timeout(std::time::Duration::from_secs(10));
+        if refused.is_err() {
+            // (Opened for writing, the pipe lets the waiting read go, so the test ends.)
+            let _ = std::fs::OpenOptions::new().write(true).open(&pipe);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(refused, Ok(true), "the pipe is refused at once");
     }
 
     /// A take on a disk that takes no write at all (no new file, nor a byte of its capture): the
