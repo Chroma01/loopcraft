@@ -54,7 +54,8 @@ goes into the user data folder instead, so save early.
   they leave the copy there. If it is still there at the next start, LoopCraft offers to recover it. Closing that
   question with Escape keeps the copy, and the next start asks again; only **Discard** deletes it.
   Each open window keeps a copy of its own, also when two of them recover the same work.
-  When several are left, each start offers the newest. What you change in an installed plugin's own
+  When several are left, each start offers the newest. A copy that a newer LoopCraft wrote is not
+  offered, or stays after **Recover**, when this version would lose something in it. What you change in an installed plugin's own
   editor is asked about and kept too, but the copy has it only once LoopCraft closes, or after the
   next change to the project.
 
