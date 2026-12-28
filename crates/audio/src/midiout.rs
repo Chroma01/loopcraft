@@ -463,6 +463,8 @@ impl MidiOut {
     pub fn leave_port(&mut self, mut send: impl FnMut(&Outgoing)) {
         let before = if self.hold > 0 {
             self.hold = usize::MAX;
+            // The new port was told nothing yet: the stopped playhead put where the old one was told is told again.
+            self.parked = None;
             self.held_from.min(self.out.len())
         } else {
             self.pause(true);

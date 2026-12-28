@@ -214,6 +214,12 @@ impl State {
         self.midi_out.as_ref().is_some_and(|host| host.waiting())
     }
 
+    /// Whether the MIDI output port the preferences pick is the one in place ([`apply_midi_output`]),
+    /// or there is no output host.
+    pub fn midi_output_in_place(&self) -> bool {
+        self.midi_out.is_none() || self.midi_out_applied.as_deref().is_some_and(prefs::midi_output_port_is)
+    }
+
     /// Sends messages to another MIDI output port, leaving the open one as it is.
     pub fn midi_send_to(&mut self, port: &str, messages: &[Vec<u8>]) -> Result<(), String> {
         self.midi_out.as_mut().map_or(Ok(()), |host| host.send_to(port, messages))

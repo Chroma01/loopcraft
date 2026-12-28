@@ -53,15 +53,18 @@ pub(crate) struct State {
 }
 
 impl LoopcraftApp {
-    /// Send queued changes before playback sends new notes, even when the window is hidden. A
-    /// change for a port other than the selected one goes there beside it, so the playback port
-    /// keeps its notes and sync.
+    /// Open the MIDI output port picked and send queued changes before playback sends new notes,
+    /// even when the window is hidden. A change for a port other than the selected one goes there
+    /// beside it, so the playback port keeps its notes and sync.
     pub(crate) fn send_program_changes(&mut self) {
-        if self.session.controllers.outbox.is_empty() {
+        let opened = self.settings.midi_output_in_place();
+        if opened && self.session.controllers.outbox.is_empty() {
             return;
         }
         let selected = self.session.prefs().midi_output_port;
-        crate::settings::apply_midi_output(self, &selected);
+        if !opened {
+            crate::settings::apply_midi_output(self, &selected);
+        }
         for (port, change) in std::mem::take(&mut self.session.controllers.outbox) {
             if port != selected {
                 if let Err(e) = self.settings.midi_send_to(&port, &change.messages()) {
@@ -96,10 +99,11 @@ impl LoopcraftApp {
         let wrap = Some((f64::from(start), f64::from(end)));
         let bpm = f64::from(project.tempo) * if session.half_speed_active() { 0.5 } else { 1.0 };
         self.settings.midi_cue(Cue { clock: false, timecode, rolling, tick, bpm, wrap });
-        let patched = self.session.controllers.outbox.is_empty();
+        let patched = self.session.controllers.outbox.is_empty() && self.settings.midi_output_in_place();
         self.session.with_renderer(|r| {
             r.set_midi_out(midi_output, midi_sync);
-            // The patches the notes waited for went out before this ([`Self::send_program_changes`]).
+            // The patches the notes waited for went out before this ([`Self::send_program_changes`]),
+            // to the port picked, which is open.
             if patched {
                 r.midi_patched();
             }
@@ -1118,37 +1122,46 @@ midi.programChange {"program":21}"#;
     }
 
     #[test]
-    fn playback_that_waits_for_a_new_ports_patch_goes_to_that_port_after_it() {
-        let ports = Ports::new();
-        let sent = ports.sent.clone();
-        let mut rig = crate::rig::Rig::hosted(Session::default(), 1.0 / 60.0, move |mut app| {
-            app.attach_midi_output(Box::new(ports));
-            app
-        });
-        rig.run("note.add", json!({"channel": 0, "start": 0, "key": 60, "len": 96, "vel": 1.0}));
-        rig.run("options.set", json!({"midi_output_port": "A"}));
-        rig.run("options.midiOutput", json!({"on": true}));
-        rig.run("options.midiSync", json!({"on": true}));
-        let audio = rig.h.state_mut().session.renderer.clone();
-        // A callback of 512 frames, well inside the quarter second a patch holds playback for.
-        let callback = |port: &str| {
-            let mut r = audio.lock().unwrap();
-            r.render(&mut [0.0; 1024]);
-            r.drain_midi(|o| sent.borrow_mut().push((port.into(), o.message().to_vec())));
-        };
-        sent.borrow_mut().clear();
-        // One script picks B, patches it and plays; a callback renders before the frontend opens B.
-        let script = "options.set {\"midi_output_port\":\"B\"}\nmidi.programChange {\"program\":19}\ntransport.play {}";
-        rig.h.state_mut().session.execute("script.run", &json!({"text": script})).unwrap();
-        callback("A");
-        rig.frames(1);
-        callback("B");
-        let to = |port: &str| sent.borrow().iter().filter(|(p, _)| p == port).map(|(_, m)| m[0]).collect::<Vec<_>>();
-        let (a, b) = (to("A"), to("B"));
-        assert!(a.is_empty(), "nothing of the new playback on the old port: {a:02X?}");
-        assert_eq!(b.first(), Some(&0xC0), "the patch first: {b:02X?}");
-        assert!(b.contains(&0xFA) && b.contains(&0x90), "then the start and the first note: {b:02X?}");
-        assert!(!b.contains(&0xFC) && !b.contains(&0x80), "neither stopped nor let go: {b:02X?}");
+    fn playback_started_with_a_new_port_picked_goes_to_that_port_after_its_patch() {
+        // Picking B with or without a patch for it, and callbacks short or past the quarter second
+        // a patch alone holds playback for.
+        for (patch, frames) in [(true, 512), (false, 512), (true, 7_000), (false, 7_000)] {
+            let ports = Ports::new();
+            let sent = ports.sent.clone();
+            let mut rig = crate::rig::Rig::hosted(Session::default(), 1.0 / 60.0, move |mut app| {
+                app.attach_midi_output(Box::new(ports));
+                app
+            });
+            rig.run("note.add", json!({"channel": 0, "start": 0, "key": 60, "len": 96, "vel": 1.0}));
+            rig.run("options.set", json!({"midi_output_port": "A"}));
+            rig.run("options.midiOutput", json!({"on": true}));
+            rig.run("options.midiSync", json!({"on": true}));
+            let audio = rig.h.state_mut().session.renderer.clone();
+            let callback = |port: &str| {
+                let mut r = audio.lock().unwrap();
+                r.render(&mut vec![0.0; 2 * frames]);
+                r.drain_midi(|o| sent.borrow_mut().push((port.into(), o.message().to_vec())));
+            };
+            sent.borrow_mut().clear();
+            // One script picks B (and patches it) and plays; callbacks render before the frontend opens B.
+            let patch = if patch { "midi.programChange {\"program\":19}\n" } else { "" };
+            let script = format!("options.set {{\"midi_output_port\":\"B\"}}\n{patch}transport.play {{}}");
+            rig.h.state_mut().session.execute("script.run", &json!({"text": script})).unwrap();
+            callback("A");
+            callback("A");
+            rig.frames(1);
+            callback("B");
+            let to = |port: &str| sent.borrow().iter().filter(|(p, _)| p == port).map(|(_, m)| m[0]).collect::<Vec<_>>();
+            let (a, b) = (to("A"), to("B"));
+            assert!(a.is_empty(), "nothing of the new playback on the old port ({patch:?}, {frames}): {a:02X?}");
+            let first = b.iter().position(|&m| m == 0xFA || m == 0x90);
+            assert!(b.contains(&0xFA) && b.contains(&0x90), "the start and the first note on the new port ({patch:?}, {frames}): {b:02X?}");
+            if !patch.is_empty() {
+                let patched = b.iter().position(|&m| m == 0xC0);
+                assert!(patched.is_some() && patched < first, "the patch first ({frames}): {b:02X?}");
+            }
+            assert!(!b.contains(&0xFC) && !b.contains(&0x80), "neither stopped nor let go ({patch:?}, {frames}): {b:02X?}");
+        }
     }
 
     #[test]

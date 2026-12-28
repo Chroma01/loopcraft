@@ -1365,20 +1365,21 @@ impl Renderer {
         self.midi_out.drain(late, send);
     }
 
-    /// A patch waits to be sent to the MIDI output port, by someone else than who drains this.
-    /// Unless the song plays already, what it plays is handed over once the patch has gone
-    /// ([`Renderer::midi_patched`]), or after a quarter of a second without it.
-    pub fn hold_midi(&mut self) {
+    /// Someone else than who drains this has to act on the MIDI output first: send a patch to its
+    /// port, or (`port`) open the port just picked. Unless the song plays already, what it plays
+    /// is for that port, and handed over once that is done ([`Renderer::midi_patched`]). A patch
+    /// alone is waited for a quarter of a second at most; a port, until it is in place.
+    pub fn hold_midi(&mut self, port: bool) {
         if !self.playing {
             let out = &mut self.midi_out;
             if out.hold == 0 {
                 out.held_from = out.out.len();
             }
-            out.hold = out.hold.max((self.sample_rate / 4.0) as usize);
+            out.hold = if port { usize::MAX } else { out.hold.max((self.sample_rate / 4.0) as usize) };
         }
     }
 
-    /// The patches the MIDI output waited for ([`Renderer::hold_midi`]) have gone.
+    /// What the MIDI output waited for ([`Renderer::hold_midi`]) is done.
     pub fn midi_patched(&mut self) {
         self.midi_out.hold = 0;
     }

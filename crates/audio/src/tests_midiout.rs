@@ -433,7 +433,7 @@ fn what_waits_for_a_patch_stays_for_the_port_it_goes_to_and_what_came_before_goe
     turn(&mut r, 7000);
     // Stopped between two callbacks, a patch is queued for the next port and the song plays again.
     r.stop();
-    r.hold_midi();
+    r.hold_midi(false);
     r.play();
     assert!(turn(&mut r, 512).is_empty(), "held for the patch");
     let mut old = Vec::new();

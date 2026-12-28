@@ -592,7 +592,7 @@ fn program_change(s: &mut Session, p: &Value) -> Result<Value> {
     c.program = change;
     // Played from here, the song's first notes wait for the sound they are to play.
     if queued {
-        s.with_renderer(|r| r.hold_midi());
+        s.with_renderer(|r| r.hold_midi(false));
     }
     Ok(out)
 }
