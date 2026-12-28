@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use loopcraft_audio::{Stretched, ticks_to_secs};
+use loopcraft_audio::{Stretched, channel_at, tempo_after, ticks_to_secs};
 use loopcraft_dsp::{AudioBuffer, MAX_RATIO};
 use loopcraft_project::{
     AudioProps, AutoPoint, AutomationClip, CLIP_STRETCH, Channel, Clip, ClipSource, FadeCurve, MAX_POINTS, MAX_TICK, PluginKind, STEP, Target, Tick, sampler,
@@ -210,36 +210,37 @@ impl Session {
             return Sound::whole(clip);
         }
         if clip.audio.untrimmed.is_some() {
-            return Sound { heard: self.trimmed_heard(clip), untrimmed: Some(self.whole_from_start(clip)), ..Sound::whole(clip) };
+            // Its parts play on in its whole play, but each starts its sampler's pitch moving anew.
+            let heard = self.trimmed_heard(clip);
+            let moves = heard > 0 && self.pitch_moves(clip, f64::from(clip.start) - clip.untrimmed().lead);
+            return Sound { heard, bound: moves.then_some(Bound::Pitch), untrimmed: Some(self.whole_from_start(clip)), ..Sound::whole(clip) };
         }
         let Some(audio) = self.clip_audio(clip) else { return Sound::whole(clip) };
-        let (rate, time) = self.sampler_pace(clip);
+        let ClipSource::Audio { channel: id } = clip.source else { return Sound::whole(clip) };
+        // As the voice plays it: its sampler, and the song's tempo, as automation has them where it starts.
+        let Some(channel) = channel_at(&self.project, id, f64::from(clip.start)) else { return Sound::whole(clip) };
+        let (rate, time) = (channel_rate(&channel), self.sampler_pace(clip).1);
+        let tempo = f64::from(tempo_after(&self.project, f64::from(clip.start))) / f64::from(self.project.tempo.max(1.0));
         let (offset, len) = (f64::from(clip.offset), f64::from(clip.len));
         // (A random start moves all of it on by as much, the end of the region apart.)
-        let region = audio.ticks() * time;
-        let ahead = self.start_drawn(clip) * region;
+        let ((lo, hi), _) = sampler::regions(&channel.plugin);
+        let region = f64::from(hi - lo) * audio.buf.frames() as f64 / audio.per_tick * time * tempo;
+        let ahead = start_drawn(&channel.plugin) * region;
         let top = offset + (region - ahead - offset).min(len * rate);
         // One that starts past the end of the region plays nothing, whatever its sampler does.
         let bound = if self.loops_reversed(clip, &audio, region, offset + ahead, top + ahead, rate) {
             Some(Bound::Loop)
         } else {
-            (top > offset && self.pitch_moves(clip, clip.start)).then_some(Bound::Pitch)
+            (top > offset && self.pitch_moves(clip, f64::from(clip.start))).then_some(Bound::Pitch)
         };
         Sound { heard: ((top - offset) / rate).round().clamp(0.0, len) as Tick, top, rate, bound, untrimmed: None }
     }
 
-    /// How far into its region (as a part of it) the sampler of an audio clip's channel starts it.
-    fn start_drawn(&self, clip: &Clip) -> f64 {
-        let ClipSource::Audio { channel } = clip.source else { return 0.0 };
-        let plugin = self.project.channels.iter().map(|c| (c.id, &c.plugin)).find(|(id, p)| *id == channel && p.kind == PluginKind::Sampler);
-        plugin.map_or(0.0, |(_, p)| start_drawn(p))
-    }
-
     /// Whether the sampler of an audio clip's channel moves its pitch as a voice of it started at
     /// song tick `at` plays: as set, with the automation playing there written over it.
-    pub(crate) fn pitch_moves(&self, clip: &Clip, at: Tick) -> bool {
+    pub(crate) fn pitch_moves(&self, clip: &Clip, at: f64) -> bool {
         let ClipSource::Audio { channel } = clip.source else { return false };
-        loopcraft_audio::plugin_at(&self.project, channel, f64::from(at)).is_some_and(|p| loopcraft_audio::pitch_moves(&p))
+        loopcraft_audio::plugin_at(&self.project, channel, at).is_some_and(|p| loopcraft_audio::pitch_moves(&p))
     }
 
     /// Whether a reversed clip goes round its sampler's loop: played back from `top` (offset
@@ -297,7 +298,8 @@ pub fn sampler_loop(project: &loopcraft_project::Project, clip: &Clip, buf: &Aud
     // As the voice is given it: a frame more or less can make a loop long enough to play.
     let (frames, rate) = Stretched::copy_size(p, &clip.audio, project.tempo, buf);
     let frames = frames as f64;
-    let playing = loopcraft_audio::plugin_at(project, channel, f64::from(clip.start))?;
+    // (A trimmed clip has the settings its whole play starts with.)
+    let playing = loopcraft_audio::plugin_at(project, channel, f64::from(clip.start) - clip.untrimmed().lead)?;
     let (a, b, bounce) = loopcraft_audio::loop_of(&playing, frames)?;
     let cross = if bounce { 0.0 } else { loopcraft_audio::crossfade(&playing, (a, b), f64::from(rate)) };
     Some(Round { from: a / frames, to: b / frames, cross: cross / frames, bounce })
@@ -960,6 +962,109 @@ mod tests {
         s.edit().clips[1].muted = true;
         run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": 96}));
         assert!(s.project.clips.len() > before.len());
+    }
+
+    /// Checks that slicing clip 0 of `s` at `tick` is refused, saying `why`, and leaves the clips as they were.
+    fn refused(s: &mut Session, tick: Tick, why: &str) {
+        let before = s.project.clips.clone();
+        let err = s.execute("playlist.sliceClip", &json!({"clip": 0, "tick": tick})).expect_err("refused");
+        assert!(format!("{err:?}").contains(why), "it says why: {err:?}");
+        assert_eq!(s.project.clips, before);
+    }
+
+    #[test]
+    fn a_trimmed_reversed_clip_whose_sampler_moves_its_pitch_is_left_whole() {
+        for depth in [12.0, 0.0] {
+            let (mut s, i) = session((0..2 * RATE as usize).map(|i| (i as f32 * 0.02).sin() * 0.5).collect());
+            assert!(s.edit().channels[i].plugin.set(sampler::PITCH_ENV, depth) && s.edit().channels[i].plugin.set(sampler::PITCH_DECAY, 1.0));
+            run(&mut s, "playlist.addClip", json!({"audio": i, "track": 0, "start": 0, "len": 576}));
+            run(&mut s, "playlist.clipProps", json!({"clip": 0, "reversed": true}));
+            let trimmed = s.trim_start(&s.project.clips[0], 24, 1);
+            assert!(trimmed.audio.untrimmed.is_some());
+            s.edit().clips[0] = trimmed;
+            if depth > 0.0 {
+                refused(&mut s, 72, "pitch");
+            } else {
+                run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": 72}));
+                assert!(s.project.clips.len() > 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_reversed_clip_is_checked_with_the_automation_its_playback_starts_with() {
+        use loopcraft_project::{AutoPoint, AutomationClip, CurveMode, Target};
+        let (mut s, i) = session((0..2 * RATE as usize).map(|i| (i as f32 * 0.02).sin() * 0.5).collect());
+        assert!(s.edit().channels[i].plugin.set(sampler::PITCH_DECAY, 1.0));
+        run(&mut s, "playlist.addClip", json!({"audio": i, "track": 0, "start": 96, "len": 192}));
+        run(&mut s, "playlist.clipProps", json!({"clip": 0, "reversed": true}));
+        // The depth holds at +12 up to the clip's start and steps to none there: its voice starts with the bend.
+        let target = Target::ChannelParam { channel: s.project.channels[i].id, param: sampler::PITCH_ENV };
+        let scale = s.project.automation_scale(&target).unwrap();
+        let points = vec![
+            AutoPoint { mode: CurveMode::Hold, ..AutoPoint::at(0, scale.level(12.0)) },
+            AutoPoint::at(96, scale.level(0.0)),
+            AutoPoint::at(384, scale.level(0.0)),
+        ];
+        let project = s.edit();
+        project.automation.push(AutomationClip { target, points, ..AutomationClip::default() });
+        let source = ClipSource::Automation { index: 0 };
+        project.clips.push(Clip { track: 1, start: 0, len: 384, offset: 0, source, muted: false, group: 0, audio: Default::default() });
+        refused(&mut s, 144, "pitch");
+    }
+
+    #[test]
+    fn a_reversed_clip_is_not_cut_where_automation_has_its_new_part_go_round_a_loop() {
+        // The loop's end is automated to under two frames for the clip's first 24 ticks: it plays once.
+        let (mut s, i) = session((0..2 * RATE as usize).map(|i| (i as f32 * 0.02).sin() * 0.5).collect());
+        let plugin = &mut s.edit().channels[i].plugin;
+        assert!(plugin.set(sampler::LOOP, 1.0) && plugin.set(sampler::LOOP_START, 0.25) && plugin.set(sampler::LOOP_END, 0.75));
+        run(&mut s, "playlist.addClip", json!({"audio": i, "track": 0, "start": 0, "len": 192}));
+        run(&mut s, "playlist.clipProps", json!({"clip": 0, "reversed": true}));
+        automate(&mut s, i, sampler::LOOP_END, 0.25003, 24);
+        // A part from tick 48 would start with the stored loop, and go round it.
+        refused(&mut s, 48, "loop");
+    }
+
+    #[test]
+    fn a_reversed_clip_is_not_cut_round_a_loop_its_automated_region_or_tempo_reaches() {
+        use loopcraft_project::{AutoPoint, AutomationClip, Target};
+        // Stored, the region ends before the clip's offset; automation has it reach the whole sample.
+        let (mut s, i) = session((0..2 * RATE as usize).map(|i| (i as f32 * 0.02).sin() * 0.5).collect());
+        let plugin = &mut s.edit().channels[i].plugin;
+        assert!(
+            plugin.set(sampler::END, 0.25) && plugin.set(sampler::LOOP, 1.0) && plugin.set(sampler::LOOP_START, 0.5) && plugin.set(sampler::LOOP_END, 0.75)
+        );
+        run(&mut s, "playlist.addClip", json!({"audio": i, "track": 0, "start": 0, "len": 960}));
+        run(&mut s, "playlist.clipProps", json!({"clip": 0, "reversed": true}));
+        s.edit().clips[0].offset = 60;
+        automate(&mut s, i, sampler::END, 1.0, 960);
+        refused(&mut s, 480, "loop");
+        // Stored at 60 BPM and played at 120, the loop starts past the clip's offset.
+        let (mut s, i) = session((0..2 * RATE as usize).map(|i| (i as f32 * 0.02).sin() * 0.5).collect());
+        let plugin = &mut s.edit().channels[i].plugin;
+        assert!(plugin.set(sampler::LOOP, 1.0) && plugin.set(sampler::LOOP_START, 0.25) && plugin.set(sampler::LOOP_END, 0.75));
+        run(&mut s, "playlist.addClip", json!({"audio": i, "track": 0, "start": 0, "len": 576}));
+        run(&mut s, "playlist.clipProps", json!({"clip": 0, "reversed": true}));
+        s.edit().clips[0].offset = 72;
+        let level = s.project.automation_scale(&Target::Tempo).unwrap().level(120.0);
+        let project = s.edit();
+        project.automation.push(AutomationClip {
+            target: Target::Tempo,
+            points: vec![AutoPoint::at(0, level), AutoPoint::at(1152, level)],
+            ..AutomationClip::default()
+        });
+        project.clips.push(Clip {
+            track: 1,
+            start: 0,
+            len: 1152,
+            offset: 0,
+            source: ClipSource::Automation { index: 0 },
+            muted: false,
+            group: 0,
+            audio: Default::default(),
+        });
+        refused(&mut s, 288, "loop");
     }
 
     #[test]

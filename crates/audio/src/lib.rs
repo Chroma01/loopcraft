@@ -3716,12 +3716,12 @@ pub fn automation_clip_at<'a>(project: &'a Project, pos: f64, target: &Target) -
     automation_of(project, pos, |of| of == target).filter_map(|(clip, auto, local)| Some((clip, auto.value_at(local, project.tempo)?))).last()
 }
 
-/// The instrument of the channel with id `channel` as the song plays it from tick `pos`: what is
-/// stored, with the automation playing there written over it, as the render writes it before it
-/// starts the voices there.
+/// The instrument of the channel with id `channel` as a reversed clip whose whole play starts at
+/// song position `pos` plays it: what is stored, with the automation it starts with written over
+/// it ([`automation_before`]), as the render reads it for that play.
 pub fn plugin_at(project: &Project, channel: u32, pos: f64) -> Option<loopcraft_project::Plugin> {
     let mut plugin = project.channels.iter().find(|c| c.id == channel)?.plugin.clone();
-    for (target, value) in automation_at(project, pos) {
+    for (target, value) in automation_before(project, pos) {
         if let Target::ChannelParam { channel: id, param } = *target
             && id == channel
             && let Some(scale) = project.automation_scale(target)
