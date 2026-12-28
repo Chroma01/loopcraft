@@ -321,10 +321,12 @@ pub(crate) fn keep_removed_in(bases: &mut [Arc<Project>], was: &Project, now: &P
 
 /// Brings into `to`, the project a failed script goes back to, the settings `kept` (the script's
 /// start, with those of the plugins it let go of as they ran then) has for the installed plugins
-/// the open project has no longer: their running copies went, and they load again. The others
-/// play on, and keep the settings the project had.
+/// that play no longer: those the open project has no longer, and those it brought back (by an
+/// undo) that are not loaded again yet. They load again with those. The others play on, and keep
+/// the settings the project had.
 pub(crate) fn carry_removed(s: &Session, kept: &Project, to: &mut Arc<Project>) {
-    carry_gone(kept, |h| !s.project.hosted().any(|l| l.uid == h.uid), to);
+    let hosts = s.with_renderer(|r| r.hosts());
+    carry_gone(kept, |h| !s.project.hosted().any(|l| l.uid == h.uid) || !hosts.plays(h), to);
 }
 
 /// Gives the plugins of `to` the state they have in `from`.

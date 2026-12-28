@@ -4,6 +4,10 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use loopcraft_audio::Renderer;
 
 use loopcraft_audio::hosted::{self, Change, Loader, Note, Transport};
 use loopcraft_engine::hosting::{self, Found};
@@ -11,12 +15,42 @@ use loopcraft_engine::{Session, autosave};
 use loopcraft_project::{EffectSlot, Hosted, Plugin, Project};
 use serde_json::{Value, json};
 
-/// A plugin whose whole state is the bytes it was loaded with, or the one [`turn`] gave it.
-struct Knob(Vec<u8>);
+/// A plugin whose whole state is the bytes it was loaded with, or the one [`turn`] gave it; and
+/// the id of the plugin it is a copy of.
+struct Knob(Vec<u8>, String);
+
+/// The plugins of [`a_script_that_fails_while_a_plugin_it_brought_back_waits_to_load_keeps_its_settings`],
+/// and whether they are `HOLDING`: the effect holds back what asks it for its state until the
+/// renderer `WATCHED` lets go of the instrument `UNLOADED` (by its uid), and the instrument does
+/// not load again.
+static RELOAD_SYNTH: &str = "reload-synth";
+static RELOAD_VERB: &str = "reload-verb";
+static HOLDING: AtomicBool = AtomicBool::new(false);
+static WATCHED: Mutex<Option<Arc<Mutex<Renderer>>>> = Mutex::new(None);
+static UNLOADED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the renderer watched plays the instrument no longer.
+fn unloaded() -> bool {
+    let renderer = WATCHED.lock().unwrap().clone();
+    renderer.is_none_or(|r| r.lock().unwrap().hosts().get(UNLOADED.load(Ordering::SeqCst)).is_none())
+}
+
+/// Waits until `done`, for a few seconds at most.
+fn wait_for(done: impl Fn() -> bool) {
+    for _ in 0..1000 {
+        if done() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
 
 impl hosted::Plugin for Knob {
     fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {}
     fn save(&mut self) -> Option<Vec<u8>> {
+        if self.1 == RELOAD_VERB && HOLDING.load(Ordering::SeqCst) {
+            wait_for(unloaded);
+        }
         Some(self.0.clone())
     }
     fn automate(&mut self, changes: &[Change]) {
@@ -27,8 +61,11 @@ impl hosted::Plugin for Knob {
 struct Loads;
 
 impl Loader for Loads {
-    fn load(&self, _: &Hosted, state: &[u8], _: f32, _: usize) -> Result<Box<dyn hosted::Plugin>, String> {
-        Ok(Box::new(Knob(state.to_vec())))
+    fn load(&self, hosted: &Hosted, state: &[u8], _: f32, _: usize) -> Result<Box<dyn hosted::Plugin>, String> {
+        if hosted.id == RELOAD_SYNTH {
+            wait_for(|| !HOLDING.load(Ordering::SeqCst));
+        }
+        Ok(Box::new(Knob(state.to_vec(), hosted.id.clone())))
     }
 }
 
@@ -313,6 +350,30 @@ fn a_script_that_fails_after_a_delete_leaves_the_plugin_settings_as_they_were_tu
 }
 
 #[test]
+fn a_script_that_fails_while_a_plugin_it_brought_back_waits_to_load_keeps_its_settings() {
+    folder("reload");
+    let mut s = Session::new(project("reload", b"kept"));
+    running(&s);
+    turn(&s, b"turned");
+    // The script deletes the instrument, and goes on once its copy is let go of (the effect's copy
+    // asks for that). The instrument the undo brings back is still waiting to load again when the
+    // script fails.
+    let instrument = s.project.channels[0].plugin.hosted.as_deref().map_or(0, |h| h.uid);
+    UNLOADED.store(instrument, Ordering::SeqCst);
+    *WATCHED.lock().unwrap() = Some(s.renderer.clone());
+    HOLDING.store(true, Ordering::SeqCst);
+    let text = "channel.remove {\"channel\": 0}\nmixer.copyEffect {\"insert\": 0, \"slot\": 0}\nedit.undo\nchannel.select {\"channel\": 99}";
+    let failed = s.execute("script.run", &json!({"text": text}));
+    let not_loaded = s.with_renderer(|r| r.hosts().get(instrument).is_none());
+    HOLDING.store(false, Ordering::SeqCst);
+    *WATCHED.lock().unwrap() = None;
+    assert!(failed.is_err());
+    assert!(not_loaded, "the instrument is not loaded again yet when the script fails");
+    assert_eq!(s.project.channels[0].plugin.hosted.as_deref().map(Hosted::state_bytes), Some(b"turned".to_vec()), "what it loads again with");
+    assert_eq!(heard(&s), both(b"turned"));
+}
+
+#[test]
 fn a_script_that_fails_without_removing_a_plugin_leaves_the_project_as_it_was() {
     folder("refused");
     let mut s = Session::new(project("refused", b"kept"));
@@ -328,21 +389,28 @@ fn a_script_that_fails_without_removing_a_plugin_leaves_the_project_as_it_was() 
 
 #[test]
 fn a_gesture_command_that_fails_after_the_settings_are_stored_keeps_them() {
-    folder("drag");
-    let mut s = Session::new(project("drag", b"kept"));
-    running(&s);
-    run(&mut s, "playlist.trackHeight", json!({"notches": 1, "drag": "height"}));
-    turn(&s, b"turned");
-    // The recovery copy takes the settings into the project, in the middle of the drag.
-    assert!(s.autosave().unwrap());
-    let stored = s.project.clone();
-    assert_eq!(stored.hosted().map(Hosted::state_bytes).collect::<Vec<_>>(), both(b"turned"));
-    assert!(s.execute("playlist.trackHeight", &json!({"notches": "many", "drag": "height"})).is_err());
-    assert!(Arc::ptr_eq(&s.project, &stored), "the project holds the settings stored, not the drag's first ones");
-    assert_eq!(heard(&s), both(b"turned"));
-    // The drag goes on from where it began.
-    run(&mut s, "playlist.trackHeight", json!({"notches": 2, "drag": "height"}));
-    assert_eq!(s.history().0, ["Track height"]);
+    let dir = folder("drag");
+    let path = dir.join("song.loopproj").to_str().unwrap().to_string();
+    for save in ["file.save", "autosave"] {
+        let mut s = Session::new(project("drag", b"kept"));
+        running(&s);
+        run(&mut s, "playlist.trackHeight", json!({"notches": 1, "drag": "height"}));
+        turn(&s, save.as_bytes());
+        // The save takes the settings into the project, in the middle of the drag.
+        match save {
+            "autosave" => assert!(s.autosave().unwrap()),
+            _ => _ = run(&mut s, "file.save", json!({"path": path})),
+        }
+        let stored = s.project.clone();
+        assert_eq!(stored.hosted().map(Hosted::state_bytes).collect::<Vec<_>>(), both(save.as_bytes()), "{save}");
+        assert!(s.execute("playlist.trackHeight", &json!({"notches": "many", "drag": "height"})).is_err());
+        assert!(Arc::ptr_eq(&s.project, &stored), "{save}: the project holds the settings stored, not the drag's first ones");
+        assert_eq!(heard(&s), both(save.as_bytes()), "{save}");
+        // The drag goes on from where it began, in the one step.
+        run(&mut s, "playlist.trackHeight", json!({"notches": 2, "drag": "height"}));
+        assert_eq!(s.history().0, ["Track height"], "{save}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
