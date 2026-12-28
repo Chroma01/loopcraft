@@ -412,27 +412,29 @@ fn open_lock(at: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// The folder of the save locks: on Unix one of the user's own in the temporary folder, which others
-/// share, so that no one else can make, take or hold a lock of the user's saves.
-#[cfg(unix)]
-fn saving_folder() -> PathBuf {
-    std::env::temp_dir().join(format!("loopcraft-{}", rustix::process::getuid().as_raw()))
-}
-
-#[cfg(not(unix))]
-fn saving_folder() -> PathBuf {
-    std::env::temp_dir()
+/// share, so that no one else can make, take or hold a lock of the user's saves; on Windows the
+/// temporary folder, already the user's own. A test keeps its locks in its own folder, never with the
+/// user's. Elsewhere (the web) there is no temporary folder: the error is the save's.
+fn saving_folder() -> std::io::Result<PathBuf> {
+    if let Some(dir) = crate::scope::folder() {
+        return Ok(dir.join("saving"));
+    }
+    #[cfg(unix)]
+    let dir = Ok(std::env::temp_dir().join(format!("loopcraft-{}", rustix::process::getuid().as_raw())));
+    #[cfg(windows)]
+    let dir = Ok(std::env::temp_dir());
+    #[cfg(not(any(unix, windows)))]
+    let dir = Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no file system to save to"));
+    dir
 }
 
 /// [`saving_folder`], made when not there, or why it is not the user's own.
 fn own_saving_folder() -> std::io::Result<PathBuf> {
-    let dir = saving_folder();
+    let dir = saving_folder()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
-            _ => {}
-        }
+        std::fs::DirBuilder::new().mode(0o700).recursive(true).create(&dir)?;
         let meta = std::fs::symlink_metadata(&dir)?;
         if !meta.is_dir() || meta.uid() != rustix::process::getuid().as_raw() {
             return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{} is not a folder of this user's", dir.display())));
@@ -451,22 +453,20 @@ fn own_saving_folder() -> std::io::Result<PathBuf> {
 const SAVING: &str = "loopcraft-saving-";
 const LOCK: &str = ".lock";
 
-/// The lock file of saves to `file`, in the temporary folder: every LoopCraft of the user shares it,
+/// The name of the lock file of saves to `file` in [`saving_folder`]: every LoopCraft of the user shares it,
 /// whatever data or backup folder each was set to. Keyed by the path as the file system names it,
 /// case folded (FNV-1a, the same in every build).
-fn saving_lock(file: &Path) -> PathBuf {
+fn saving_lock(file: &Path) -> String {
     let key = real(file).to_string_lossy().to_lowercase();
     let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-    saving_folder().join(format!("{SAVING}{hash:016x}{LOCK}"))
+    format!("{SAVING}{hash:016x}{LOCK}")
 }
 
 /// The turn to save a project over `file`, backups kept or not, or why there is none; waited for a few
 /// seconds. When another LoopCraft holds it all that time, the error is
 /// [`std::io::ErrorKind::TimedOut`].
 fn take_save_turn(file: &Path) -> std::io::Result<std::fs::File> {
-    let lock = saving_lock(file);
-    let Some(name) = lock.file_name() else { return Err(std::io::Error::other("no temporary folder")) };
-    lock_in(&own_saving_folder()?, &name.to_string_lossy(), 150, "another LoopCraft is saving this project")
+    lock_in(&own_saving_folder()?, &saving_lock(file), 150, "another LoopCraft is saving this project")
 }
 
 /// Backups whose save is over though the list could not be changed to say so: the next change to the
@@ -1609,7 +1609,11 @@ pub(crate) mod tests {
 
         // While another LoopCraft saves this project, whatever its backup or data folder and whether it
         // keeps backups or not, a save waits for it, and is refused rather than write in between.
-        let held = std::fs::File::options().create(true).truncate(false).write(true).open(saving_lock(&file)).unwrap();
+        // The save locks of a test are in its own folder, never with those of the user's LoopCrafts.
+        let saving = saving_folder().unwrap();
+        assert!(saving.starts_with(crate::scope::folder().unwrap()), "{}", saving.display());
+        let lock = saving.join(saving_lock(&file));
+        let held = std::fs::File::options().create(true).truncate(false).write(true).open(&lock).unwrap();
         held.lock().unwrap();
         let (ours, elsewhere) = (data_folder().unwrap(), data_folder().unwrap().join("other-data"));
         for (keep, backups, data) in [(1, "", &ours), (1, elsewhere.to_str().unwrap(), &ours), (0, "", &ours), (1, "", &elsewhere)] {
@@ -1632,15 +1636,15 @@ pub(crate) mod tests {
         std::fs::write(listed.join(MADE), "[]").unwrap();
         let in_listed = listed.join("listed-test.loopproj");
         std::fs::write(&in_listed, "before").unwrap();
-        let _ = std::fs::remove_file(saving_lock(&file));
-        std::fs::create_dir_all(saving_lock(&file)).unwrap();
+        let _ = std::fs::remove_file(&lock);
+        std::fs::create_dir_all(&lock).unwrap();
         for (at, was) in [(&file, "second"), (&in_listed, "before")] {
             assert!(write_project(at.to_str().unwrap(), b"refused").is_err(), "{}", at.display());
             assert_eq!(std::fs::read_to_string(at).unwrap(), was);
             assert_eq!(mine(), kept);
             assert!(!backups().iter().any(|b| b.project == "listed-test"));
         }
-        std::fs::remove_dir(saving_lock(&file)).unwrap();
+        std::fs::remove_dir(&lock).unwrap();
         std::fs::remove_dir_all(&listed).unwrap();
         // A lock that is no file is refused, not waited for: a FIFO's opening waits for a reader.
         #[cfg(unix)]
@@ -1649,17 +1653,17 @@ pub(crate) mod tests {
                 let _ = std::fs::remove_file(at);
                 assert!(std::process::Command::new("mkfifo").arg(at).status().unwrap().success());
             };
-            fifo(&saving_lock(&file));
+            fifo(&lock);
             assert!(write_project(path, b"refused").is_err());
             assert_eq!((std::fs::read_to_string(&file).unwrap().as_str(), mine()), ("second", kept.clone()));
-            std::fs::remove_file(saving_lock(&file)).unwrap();
+            std::fs::remove_file(&lock).unwrap();
             fifo(&folder.join(TURN));
             assert!(keep_backup(path, |part| std::fs::write(part, "refused")).is_err());
             assert_eq!(mine(), kept);
             std::fs::remove_file(folder.join(TURN)).unwrap();
             // Nor is a lock a dangling link: what it names, maybe outside the folder, is not made.
             let outside = data_folder().unwrap().join("outside.lock");
-            for (lock, saving) in [(saving_lock(&file), true), (folder.join(TURN), false)] {
+            for (lock, saving) in [(lock.clone(), true), (folder.join(TURN), false)] {
                 std::os::unix::fs::symlink(&outside, &lock).unwrap();
                 let refused =
                     if saving { write_project(path, b"refused").is_err() } else { keep_backup(path, |part| std::fs::write(part, "refused")).is_err() };
@@ -1669,7 +1673,6 @@ pub(crate) mod tests {
             }
             // The save locks are in a folder of the user's own, made so again when others may use it.
             use std::os::unix::fs::PermissionsExt;
-            let saving = saving_lock(&file).parent().unwrap().to_path_buf();
             std::fs::set_permissions(&saving, std::fs::Permissions::from_mode(0o777)).unwrap();
             write_project(path, b"second").unwrap();
             assert_eq!(std::fs::metadata(&saving).unwrap().permissions().mode() & 0o777, 0o700);
@@ -1750,14 +1753,14 @@ pub(crate) mod tests {
         assert!(matches!(s.execute("file.save", &json!({"path": list.to_str().unwrap()})), Err(Error::Io(_))));
         assert_eq!(std::fs::read(&list).unwrap(), listed);
         // Nor through a link to it, and nor is the file next to it.
-        for next in [folder.join(TURN), saving_lock(&file)] {
+        for next in [folder.join(TURN), lock.clone()] {
             assert!(matches!(s.execute("file.save", &json!({"path": next.to_str().unwrap()})), Err(Error::Io(_))), "{}", next.display());
         }
         // Nor in a backup folder not made yet (the save would make it), nor in one another LoopCraft
         // keeps its backups in.
         let unmade = data_folder().unwrap().join("unmade-backups");
         run(s, "options.set", json!({"backup_folder": unmade.to_str().unwrap()}));
-        let locked = saving_lock(&file).file_name().unwrap().to_string_lossy().into_owned();
+        let locked = saving_lock(&file);
         for dir in [&unmade, &folder] {
             for name in [MADE, TURN, &locked] {
                 let refused = s.execute("file.save", &json!({"path": dir.join(name).to_str().unwrap()}));
