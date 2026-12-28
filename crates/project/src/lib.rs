@@ -778,6 +778,12 @@ impl Project {
     /// channel to where it is now, and is 0 (none) once the channel is gone. A number that named
     /// no channel stays.
     pub fn follow_channels(&mut self, was: &[u32]) {
+        self.follow_channel_edit(was, &[]);
+    }
+
+    /// As with follow_channels, but for a rack command deleting several rows, removed
+    /// gives their original zero-based indexes in ascending order. Other edits pass no rows.
+    pub fn follow_channel_edit(&mut self, was: &[u32], removed: &[usize]) {
         use plugins::envelope_controller as ev;
         let now: Vec<u32> = self.channels.iter().map(|ch| ch.id).collect();
         if was == now {
@@ -808,23 +814,46 @@ impl Project {
             let Some(clip) = self.automation.get(i) else { continue };
             let Some(scale) = self.automation_scale(&clip.target) else { continue };
             let Some(clip) = self.automation.get_mut(i) else { continue };
-            let range = clip.output_range();
-            let moved_level = |level| follow(scale.units(level)).map_or(level, |row| scale.level(row));
-            if range.min == range.max {
-                clip.min = moved_level(range.min);
-                clip.max = clip.min;
-                continue;
-            }
-            // A channel can move outside the clip's range. Widen it just enough for the
-            // new point levels, keeping the direction of an inverted clip.
-            let levels = clip.points.iter().map(|point| moved_level(range.units(point.value))).collect::<Vec<_>>();
-            let (lo, hi) = levels.iter().fold((range.min.min(range.max), range.min.max(range.max)), |(lo, hi), &v| (lo.min(v), hi.max(v)));
-            (clip.min, clip.max) = if range.min < range.max { (lo, hi) } else { (hi, lo) };
-            let updated = clip.output_range();
-            for (point, moved) in clip.points.iter_mut().zip(levels) {
-                if updated.units(point.value) != moved {
-                    point.value = updated.level(moved);
+            // A move can widen the range, which changes later moves and the reach of the LFO.
+            // Replay descending deletes only on these curves, without visiting the song again.
+            if removed.len() > 1 {
+                for (step, &index) in removed.iter().rev().enumerate() {
+                    let row = (index + 1) as f32;
+                    let last = (was.len() - step) as f32;
+                    Self::follow_curve(clip, scale, |number| {
+                        let n = number.round();
+                        if n < 1.0 || n > last {
+                            None
+                        } else if n == row {
+                            Some(0.0)
+                        } else {
+                            Some(if n > row { n - 1.0 } else { n })
+                        }
+                    });
                 }
+            } else {
+                Self::follow_curve(clip, scale, follow);
+            }
+        }
+    }
+
+    fn follow_curve(clip: &mut AutomationClip, scale: Scale, follow: impl Fn(f32) -> Option<f32>) {
+        let range = clip.output_range();
+        let moved_level = |level| follow(scale.units(level)).map_or(level, |row| scale.level(row));
+        if range.min == range.max {
+            clip.min = moved_level(range.min);
+            clip.max = clip.min;
+            return;
+        }
+        // A channel can move outside the clip's range. Widen it just enough for the
+        // new point levels, keeping the direction of an inverted clip.
+        let levels = clip.points.iter().map(|point| moved_level(range.units(point.value))).collect::<Vec<_>>();
+        let (lo, hi) = levels.iter().fold((range.min.min(range.max), range.min.max(range.max)), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        (clip.min, clip.max) = if range.min < range.max { (lo, hi) } else { (hi, lo) };
+        let updated = clip.output_range();
+        for (point, moved) in clip.points.iter_mut().zip(levels) {
+            if updated.units(point.value) != moved {
+                point.value = updated.level(moved);
             }
         }
     }

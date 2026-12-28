@@ -700,11 +700,11 @@ fn channel_remove(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"channels": 0}));
     }
     // Resolve the rows before any of them move. The whole selection leaves the rack at once,
-    // so each arrangement and its automation need following only once.
+    // so each arrangement needs cleaning only once.
     let channels = &s.project.channels;
     let focus = channels.get(s.channel).map(|c| c.id);
     let ids = rows.iter().rev().map(|&i| channels.get(i).map(|c| c.id).ok_or_else(|| missing("channel", i))).collect::<Result<Vec<_>>>()?;
-    remove_channels(s, &ids);
+    remove_channel_rows(s, &ids, &rows);
     if let Some(at) = s.project.channels.iter().position(|c| Some(c.id) == focus) {
         s.channel = at;
     }
@@ -715,11 +715,15 @@ fn channel_remove(s: &mut Session, p: &Value) -> Result<Value> {
 /// their notes, their places in layers, their audio clips, and what drove them (automation clips
 /// and controller links).
 pub(crate) fn remove_channels(s: &mut Session, gone: &[u32]) {
+    remove_channel_rows(s, gone, &[]);
+}
+
+fn remove_channel_rows(s: &mut Session, gone: &[u32], rows: &[usize]) {
     let gone = gone.iter().copied().collect::<std::collections::HashSet<_>>();
     let was = channel_ids(s);
     let project = s.edit();
     project.channels.retain(|c| !gone.contains(&c.id));
-    project.follow_channels(&was);
+    project.follow_channel_edit(&was, rows);
     for pat in &mut project.patterns {
         pat.notes.retain(|id, _| !gone.contains(id));
     }
@@ -1887,6 +1891,43 @@ mod tests {
         s.execute("playlist.setClip", &json!({"clips": [0, 1], "dlen": -960, "least": 96})).unwrap();
         let shorter = lens(&s);
         assert!(shorter[0] == 96 && shorter[1] == 48, "a shortening stops at a cell, or at a clip already shorter: {shorter:?}");
+    }
+
+    #[test]
+    fn a_batch_delete_keeps_the_channel_picked_by_the_envelope_controller_lfo() {
+        use loopcraft_project::{LfoShape, envelope_controller as ev};
+
+        let mut s = Session::default();
+        s.execute("channel.add", &json!({"kind": "triple-osc"})).unwrap();
+        let watched = s.project.channels[4].id;
+        s.execute("mixer.addEffect", &json!({"insert": 2, "kind": "envelope-controller"})).unwrap();
+        let target = json!({"type": "effect-param", "insert": 2, "slot": 0, "param": ev::CHANNEL});
+        s.execute("automation.add", &json!({"target": target, "points": [[0, 1.0], [384, 1.0]]})).unwrap();
+        let clip = &mut s.edit().automation[0];
+        clip.min = 1.0 / ev::MAX_CHANNEL;
+        clip.max = 2.75 / ev::MAX_CHANNEL;
+        clip.lfo.on = true;
+        clip.lfo.shape = LfoShape::Square;
+        clip.lfo.depth = 0.56;
+        let selected = |s: &Session| {
+            let clip = &s.project.automation[0];
+            let scale = s.project.automation_scale(&clip.target).unwrap();
+            let row = scale.units(clip.value_at(0.0, 120.0).unwrap()).round() as usize;
+            s.project.channels[row - 1].id
+        };
+        let before = s.project.clone();
+        for row in [3, 0] {
+            s.execute("channel.remove", &json!({"channel": row})).unwrap();
+        }
+        let expected = selected(&s);
+        assert_eq!(expected, watched);
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project, before);
+        s.execute("channel.remove", &json!({"channels": [0, 3]})).unwrap();
+        assert_eq!(selected(&s), expected);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project, before);
     }
 
     #[test]
