@@ -61,7 +61,7 @@ pub const COMMANDS: &[Command] = &[
         "Place an audio file as a take",
         "",
         "",
-        "path, tick? (0), track? (the first unlocked track that plays (neither it nor its track group muted; a soloed track plays even when its group is muted) with no clips, else the first unlocked one that plays, else the first unlocked one with no clips, else the first unlocked one), muted?, group? (the clip's group), insert? (the mixer track its channel plays into; the one the track is linked to when omitted, its own when null), start?, end? (the part of the file its sampler plays, as fractions of it; 0 and 1), channel?, channels? (1 or 2: the channels of the file it plays, from the first; given, no frame outside start..end is read; its first two when omitted), len? (ticks; as long as the file)",
+        "path, tick? (0), track? (the first unlocked track that plays (neither it nor its track group muted; a soloed track plays even when its group is muted) with no clips, else the first unlocked one that plays, else the first unlocked one with no clips, else the first unlocked one), muted?, group? (the clip's group), insert? (the mixer track its channel plays into; the one the track is linked to when omitted, its own when null), start?, end? (the part of the file its sampler plays, as fractions of it; 0 and 1), channel?, channels? (1 or 2: the channels of the file it plays, from the first; given, no frame outside start..end is read, and they must be the file's; its first two when omitted), len? (ticks; as long as the file)",
         record_import,
     ),
     no_history(cmd("options.monitorInput", "Monitor input", "Options/Monitor input", "", "on? (toggles when omitted)", |s, p| {
@@ -624,10 +624,10 @@ fn record_import(s: &mut Session, p: &Value) -> Result<Value> {
     let muted = flag(p, "muted")?.unwrap_or(false);
     let name = Path::new(path).file_stem().and_then(|n| n.to_str()).unwrap_or("Take");
     let added = core(s, "channel.add", &json!({"kind": "sampler", "sample": path, "name": name}))?;
-    if s.sample(path).is_none() {
+    let Some(has) = s.sample(path).map(|audio| audio.channels.len()) else {
         let why = added["warnings"].as_array().and_then(|w| w.iter().filter_map(Value::as_str).find(|w| w.starts_with(path)));
         return Err(Error::Io(why.map_or_else(|| format!("{path}: not a readable audio file"), str::to_string)));
-    }
+    };
     let channel = s.channel;
     // With every track in use the take shares the first one that is not locked.
     let track = index(p, "track", free_track(&s.project))?;
@@ -647,6 +647,10 @@ fn record_import(s: &mut Session, p: &Value) -> Result<Value> {
             let count = index(p, "channels", 2)?;
             if !(1..=2).contains(&count) {
                 return Err(Error::BadParam("channels: 1 or 2".into()));
+            }
+            // (A channel the file does not have would play silence.)
+            if usize::from(first).saturating_add(count) > has {
+                return Err(Error::BadParam(format!("channel {first} and {count} from it: {path} has {has} channel(s)")));
             }
             Some((first, count as u16))
         }
@@ -1189,10 +1193,17 @@ mod tests {
         assert!(s.project.channels.len() == channels && s.project.clips.is_empty() && !s.project.tracks[0].locked);
 
         std::fs::write(dir.join("noise.wav"), b"not audio").unwrap();
-        for bad in [json!({}), json!({"path": dir.join("missing.wav")}), json!({"path": dir.join("noise.wav")}), json!({"path": path, "track": 9999})] {
+        // (Channels the stereo file does not have would play silence.)
+        let unheard = [json!({"path": path, "channel": 2, "channels": 1}), json!({"path": path, "channel": 1}), json!({"path": path, "channels": 3})];
+        for bad in [json!({}), json!({"path": dir.join("missing.wav")}), json!({"path": dir.join("noise.wav")}), json!({"path": path, "track": 9999})]
+            .into_iter()
+            .chain(unheard)
+        {
             assert!(s.execute("record.import", &bad).is_err(), "{bad}");
             assert_eq!(s.project.channels.len(), channels, "a failed import leaves the project alone");
         }
+        s.execute("record.import", &json!({"path": path, "channel": 1, "channels": 1})).unwrap();
+        assert_eq!(s.project.channels.last().unwrap().plugin.part, Some((1, 1)), "a channel it has plays");
 
         assert!(!s.record_audio);
         assert_eq!(s.execute("options.recordAudio", &json!({})).unwrap()["on"], true);
@@ -1702,9 +1713,13 @@ mod tests {
             refuse_new_files(&recordings, false);
             if refused {
                 committed.unwrap_or_else(|e| panic!("the take is not placed: {e}"));
-                let opened: loopcraft_project::Project = serde_json::from_str(&serde_json::to_string(&*s.project).unwrap()).unwrap();
-                for project in [s.project.clone(), std::sync::Arc::new(opened)] {
-                    let song = loopcraft_audio::render_span(project, s.bank(), 48000, loopcraft_audio::PlayMode::Song, None, 1.0).0;
+                // Saved and opened again in a session of its own: the capture is read from the disk as the project names it.
+                let saved = dir.join("reopened.loopproj");
+                s.execute("file.save", &json!({"path": saved.to_str().unwrap()})).unwrap();
+                let mut opened = Session::default();
+                assert_eq!(opened.execute("file.open", &json!({"path": saved.to_str().unwrap()})).unwrap()["warnings"], json!([]));
+                for s in [&s, &opened] {
+                    let song = loopcraft_audio::render_span(s.project.clone(), s.bank(), 48000, loopcraft_audio::PlayMode::Song, None, 1.0).0;
                     for (heard, sign) in song.channels.iter().zip(sides) {
                         let (up, down) = signs(heard);
                         let (wanted, other) = if sign > 0 { (up, down) } else { (down, up) };
