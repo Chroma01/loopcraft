@@ -78,6 +78,8 @@ impl hosted::Plugin for Knobs {
 /// A plugin with one knob, in an editor of its own, whose whole state is where that is turned to.
 struct Kept {
     path: String,
+    /// How often it gave its state.
+    given: u32,
 }
 
 /// The id of the plugin that is a [`Kept`].
@@ -88,6 +90,9 @@ static KNOBS: Mutex<BTreeMap<String, u8>> = Mutex::new(BTreeMap::new());
 
 /// Where the knob of a [`Kept`] is stuck: it fails to give its state.
 pub(crate) const STUCK: u8 = u8::MAX;
+
+/// Where the state of a [`Kept`] is another one each time it is asked for.
+pub(crate) const RESTLESS: u8 = u8::MAX - 1;
 
 /// Turns the knob in the own editor of the [`Kept`] at `path`.
 pub(crate) fn turn_knob(path: &str, to: u8) {
@@ -103,7 +108,12 @@ impl Kept {
 impl hosted::Plugin for Kept {
     fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {}
     fn save(&mut self) -> Option<Vec<u8>> {
-        self.knob().filter(|knob| *knob != STUCK).map(|knob| vec![knob])
+        self.given += 1;
+        match self.knob()? {
+            STUCK => None,
+            RESTLESS => Some(self.given.to_le_bytes().to_vec()),
+            knob => Some(vec![knob]),
+        }
     }
     fn failed(&self) -> bool {
         self.knob() == Some(STUCK)
@@ -117,7 +127,7 @@ struct Stand;
 
 impl Loader for Stand {
     fn load(&self, plugin: &loopcraft_project::Hosted, _: &[u8], _: f32, _: usize) -> Result<Box<dyn hosted::Plugin>, String> {
-        if plugin.id == KEPT { Ok(Box::new(Kept { path: plugin.path.clone() })) } else { Ok(Box::new(Knobs)) }
+        if plugin.id == KEPT { Ok(Box::new(Kept { path: plugin.path.clone(), given: 0 })) } else { Ok(Box::new(Knobs)) }
     }
 }
 

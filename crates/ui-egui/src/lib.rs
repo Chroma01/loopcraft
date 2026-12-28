@@ -1209,11 +1209,7 @@ impl LoopcraftApp {
         let pick = dialog.filter(|_| params.get("path").is_none());
         // The answer to the unsaved question, also to one before the pick, is for this call only.
         let confirmed = self.pending.take_confirmed();
-        // (Whoever confirms has taken in the work done meanwhile. Automation can have moved a plugin since.)
-        let let_go = confirmed.then(|| {
-            self.session.take_in_plugin_edits();
-            self.session.revision
-        });
+        let let_go = confirmed.then_some(self.session.revision);
         // Anything that throws the open project away asks first when there is unsaved work.
         // (Every demo song and starter template has a command of its own under these two ids.)
         let discards = matches!(id, "file.new" | "file.open" | "file.openZip" | "file.revert" | "file.exit" | "file.recent" | "file.restoreBackup")
@@ -1229,6 +1225,7 @@ impl LoopcraftApp {
             self.take_in_work();
         }
         if discards && self.session.dirty && !confirmed {
+            self.pending.plugins_asked_at = None;
             dialogs::ask_unsaved(self, id, params);
             return;
         }
@@ -1502,9 +1499,13 @@ impl LoopcraftApp {
         self.session.take_in_plugin_edits();
     }
 
-    /// Ends the takes with work the project does not have yet: audio, and notes still to finish.
+    /// Ends the takes with work the project does not have yet: audio, a performance, and notes
+    /// still to finish.
     fn end_unwritten_takes(&mut self) {
         self.end_take();
+        if self.session.perform.take.is_some() {
+            self.exec("perform.record", json!({"on": false}));
+        }
         if self.notes_to_finish() {
             self.end_note_take();
         }
@@ -4527,7 +4528,7 @@ mod tests {
         rig::turn_knob(&rig.app().session.project.hosted().next().unwrap().path, to);
     }
 
-    /// A project saved in `dir`, with an installed plugin whose own editor is shown.
+    /// A project saved in `dir`, with a clip and an installed plugin whose own editor is shown.
     fn with_plugin_editor(dir: &std::path::Path) -> rig::Rig {
         use loopcraft_project::{Hosted, Plugin, Project};
         std::fs::create_dir_all(dir).unwrap();
@@ -4551,26 +4552,36 @@ mod tests {
         rig.h.state_mut().open_plugin(PluginTarget::Channel(id));
         rig.frames(3);
         rig.click("plugin.Channel(0).editor");
+        rig.run("playlist.addClip", json!({"start": 0}));
         rig.run("file.save", json!({"path": dir.join("song.loopproj").to_string_lossy()}));
         assert!(!rig.app().session.dirty, "{}", rig.app().status);
         rig
+    }
+
+    /// A kind of unsaved work: its name, how it is done, and whether a project has it.
+    type Work = (&'static str, fn(&mut rig::Rig), fn(&loopcraft_project::Project) -> bool);
+
+    /// Every kind there is, on the project of [`with_plugin_editor`]. A new one belongs here.
+    const WORK: [Work; 5] = [
+        ("an edit", |rig| _ = rig.run("transport.tempo", json!({"bpm": 135})), |project| project.tempo == 135.0),
+        ("a plugin's own editor", |rig| turn_knob(rig, 2), |project| project.hosted().any(|plugin| plugin.state_bytes() == [2])),
+        ("an audio take", begin_take, |project| project.clips.iter().any(|clip| matches!(clip.source, loopcraft_project::ClipSource::Audio { .. }))),
+        ("a note still held", hold_note, |project| project.patterns[0].notes.values().flatten().any(|note| note.key == 60)),
+        ("a performance", perform, |project| project.clips.len() == 2),
+    ];
+
+    /// Those of them that a take still running has.
+    fn is_take(kind: &str) -> bool {
+        ["an audio take", "a note still held", "a performance"].contains(&kind)
     }
 
     /// Every kind of unsaved work, in every order with the question about it. Work that came after
     /// Don't Save, or that no one was asked about, is there at the next start.
     #[test]
     fn every_kind_of_work_is_kept_unless_it_was_saved_or_let_go() {
-        use loopcraft_project::Project;
-        type Change = (&'static str, fn(&mut rig::Rig), fn(&Project) -> bool);
-        let changes: [Change; 4] = [
-            ("an edit", |rig| _ = rig.run("transport.tempo", json!({"bpm": 135})), |project| project.tempo == 135.0),
-            ("an audio take", begin_take, |project| project.clips.iter().any(|clip| matches!(clip.source, loopcraft_project::ClipSource::Audio { .. }))),
-            ("a note still held", hold_note, |project| project.patterns[0].notes.values().flatten().any(|note| note.key == 60)),
-            ("a plugin's own editor", |rig| turn_knob(rig, 2), |project| project.hosted().any(|plugin| plugin.state_bytes() == [2])),
-        ];
         let dir = rig::sandbox("every-kind");
         let other_work = |rig: &mut rig::Rig| _ = rig.run("transport.tempo", json!({"bpm": 133}));
-        for (kind, change, has) in changes {
+        for (kind, change, has) in WORK {
             type Order<'a> = (&'a str, &'a dyn Fn(&mut rig::Rig), bool);
             let orders: [Order; 7] = [
                 ("the only change, never asked", &|rig| change(rig), true),
@@ -4657,6 +4668,17 @@ mod tests {
         assert!(!written && rig.app().notes_to_finish(), "it is written when it ends");
     }
 
+    /// Performs the project's clip, and records that.
+    fn perform(rig: &mut rig::Rig) {
+        rig.run("transport.mode", json!({"mode": "song"}));
+        rig.run("perform.toggle", json!({"on": true}));
+        rig.run("perform.record", json!({"on": true}));
+        rig.run("perform.launch", json!({"clip": 0}));
+        rig.run("transport.play", json!({}));
+        play_on(rig);
+        assert!(rig.app().session.perform.take.is_some() && rig.app().session.project.clips.len() == 1);
+    }
+
     /// Begins an audio take, and lets it run.
     fn begin_take(rig: &mut rig::Rig) {
         let app = rig.h.state_mut();
@@ -4677,24 +4699,19 @@ mod tests {
         let mut other = Session::new(loopcraft_project::Project { tempo: 77.0, ..Default::default() });
         other.execute("file.save", &json!({"path": path("other.loopproj")})).unwrap();
         other.execute("file.exportZip", &json!({"path": path("other.zip")})).unwrap();
-        type Change = fn(&mut rig::Rig);
-        let changes: [(&str, Option<Change>); 6] = [
-            ("nothing", None),
-            ("an edit", Some(|rig| _ = rig.run("transport.tempo", json!({"bpm": 135})))),
-            ("a plugin's own editor", Some(|rig| turn_knob(rig, 2))),
-            (
-                "a plugin's own editor, and the timed copy",
-                Some(|rig| {
-                    turn_knob(rig, 2);
-                    rig.h.state_mut().session.autosave().unwrap();
-                }),
-            ),
-            ("an audio take", Some(begin_take)),
-            ("a note still held", Some(hold_note)),
-        ];
+        let timed_copy: fn(&mut rig::Rig) = |rig| {
+            turn_knob(rig, 2);
+            rig.h.state_mut().session.autosave().unwrap();
+        };
+        let changes: Vec<_> = [("nothing", None), ("a plugin's own editor, and the timed copy", Some(timed_copy))]
+            .into_iter()
+            .chain(WORK.map(|(kind, work, _)| (kind, Some(work))))
+            .collect();
         for (command, file) in [("file.open", "other.loopproj"), ("file.openZip", "other.zip")] {
+            // Both go the same way: one kind of work will do for the second.
+            let changes = if command == "file.open" { &changes[..] } else { &changes[..3] };
             for asked in [None, Some("confirm.save"), Some("confirm.dontSave")] {
-                for (what, change) in changes {
+                for &(what, change) in changes {
                     let case = format!("{command}, asked before: {asked:?}, then {what}");
                     let mut rig = with_plugin_editor(&dir);
                     let files = Arc::new(ScriptedFiles::held());
@@ -4720,6 +4737,25 @@ mod tests {
                         rig.frames(3);
                     }
                     assert_eq!((rig.app().session.project.tempo, files.requests().len()), (77.0, 1), "{case}: {}", rig.app().status);
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Else it could not be left without saving.
+    #[test]
+    fn a_plugin_whose_settings_never_read_the_same_is_asked_about_only_once_more() {
+        let dir = rig::sandbox("restless");
+        for command in ["file.exit", "file.new"] {
+            let mut rig = with_plugin_editor(&dir);
+            turn_knob(&mut rig, rig::RESTLESS);
+            rig.h.state_mut().invoke(command);
+            for asked in [true, true, false] {
+                rig.frames(3);
+                assert_eq!(rig.has("confirm.dontSave"), asked, "{command}");
+                if asked {
+                    rig.click("confirm.dontSave");
                 }
             }
         }
@@ -4841,15 +4877,8 @@ mod tests {
                 rig.h.state_mut().invoke_with("file.open", json!({"path": path}));
             }),
         ];
-        type Kind = (&'static str, fn(&mut rig::Rig));
-        let kinds: [Kind; 4] = [
-            ("an edit", |rig| _ = rig.run("transport.tempo", json!({"bpm": 135}))),
-            ("an audio take", begin_take),
-            ("a note still held", hold_note),
-            ("a plugin's own editor", |rig| turn_knob(rig, 2)),
-        ];
         for (way, leave) in ways {
-            for (kind, change) in kinds {
+            for (kind, change, _) in WORK {
                 let mut rig = with_plugin_editor(&dir);
                 change(&mut rig);
                 leave(&mut rig);
@@ -4863,29 +4892,21 @@ mod tests {
     /// Save keeps what was changed meanwhile, but not a take that is still being recorded.
     #[test]
     fn work_done_while_the_question_is_up_is_asked_about_unless_it_was_saved() {
-        type Case = (&'static str, fn(&mut rig::Rig), &'static str, bool);
-        let cases: [Case; 8] = [
-            ("an edit", |rig| _ = rig.run("transport.tempo", json!({"bpm": 135})), "confirm.save", false),
-            ("an edit", |rig| _ = rig.run("transport.tempo", json!({"bpm": 135})), "confirm.dontSave", true),
-            ("an audio take", begin_take, "confirm.save", true),
-            ("an audio take", begin_take, "confirm.dontSave", true),
-            ("a note still held", hold_note, "confirm.save", true),
-            ("a note still held", hold_note, "confirm.dontSave", true),
-            ("a plugin's own editor", |rig| turn_knob(rig, 2), "confirm.save", false),
-            ("a plugin's own editor", |rig| turn_knob(rig, 2), "confirm.dontSave", true),
-        ];
         let dir = rig::sandbox("work-in-question");
         for command in ["file.exit", "file.new"] {
-            for (what, change, answer, asked) in cases {
-                let mut rig = with_plugin_editor(&dir);
-                rig.run("transport.tempo", json!({"bpm": 133}));
-                rig.h.state_mut().invoke(command);
-                rig.frames(3);
-                change(&mut rig);
-                rig.click(answer);
-                rig.frames(3);
-                assert_eq!(rig.has("confirm.save"), asked, "{command}, {what}, {answer}: {}", rig.app().status);
-                assert!(!asked || rig.app().session.dirty && rig.app().take.is_none(), "{command}, {what}, {answer}: nothing is lost");
+            for (kind, change, _) in WORK {
+                for answer in ["confirm.save", "confirm.dontSave"] {
+                    let (case, asked) = (format!("{command}, {kind}, {answer}"), answer == "confirm.dontSave" || is_take(kind));
+                    let mut rig = with_plugin_editor(&dir);
+                    rig.run("transport.tempo", json!({"bpm": 133}));
+                    rig.h.state_mut().invoke(command);
+                    rig.frames(3);
+                    change(&mut rig);
+                    rig.click(answer);
+                    rig.frames(3);
+                    assert_eq!(rig.has("confirm.save"), asked, "{case}: {}", rig.app().status);
+                    assert!(!asked || rig.app().session.dirty && rig.app().take.is_none(), "{case}: nothing is lost");
+                }
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();

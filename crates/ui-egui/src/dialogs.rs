@@ -137,8 +137,8 @@ pub(crate) struct Pending {
     unsaved: Option<(String, Value)>,
     /// The revision that question is about.
     asked_at: u64,
-    /// The same, where it came up again for what plugins changed meanwhile.
-    plugins_asked_at: Option<u64>,
+    /// The last one plugins alone changed since the user let the rest go.
+    pub(crate) plugins_asked_at: Option<u64>,
     /// The command that waits for Save to leave the project clean: a save that asks for its path
     /// finishes in a later pass.
     after_save: Option<(String, Value)>,
@@ -269,7 +269,8 @@ pub(crate) fn settle_recovery(app: &mut LoopcraftApp) {
     // revision. After an answer, what goes on by itself is no work to keep: the end of a take with
     // nothing played that waits for it, and the automation of a plugin while the song plays.
     let (asked, playing) = (work_let_go(app), app.transport.playing);
-    if !asked || app.notes_to_finish() {
+    app.end_unwritten_takes();
+    if !asked {
         app.end_note_take();
     }
     let unkept = if asked && playing { Vec::new() } else { app.session.take_in_plugin_edits() };
@@ -439,11 +440,7 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
     }
     if let Some(result) = app.dialogs.take::<HostedUnsavedChangesDialog>() {
         let then = app.pending.unsaved.take();
-        let answer = result.ok().map(|answer| answer.answer);
-        if answer != Some(CloseAnswer::DontSave) {
-            app.pending.plugins_asked_at = None;
-        }
-        match (answer, then) {
+        match (result.ok().map(|answer| answer.answer), then) {
             (Some(CloseAnswer::Save), Some((id, params))) => {
                 // What the save says, and only that, is in the hint bar once it has run.
                 app.status.clear();
@@ -455,11 +452,7 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
                     after_saved(app, &id, params);
                 }
             }
-            (Some(CloseAnswer::DontSave), Some((id, params))) => {
-                // Work done while the question was up is asked about in its turn.
-                app.pending.confirmed = is_still_let_go(app, app.pending.asked_at);
-                app.invoke_with(&id, params);
-            }
+            (Some(CloseAnswer::DontSave), Some((id, params))) => go_on(app, &id, params, app.pending.asked_at),
             _ => {}
         }
     }
@@ -618,17 +611,31 @@ fn after_saved(app: &mut LoopcraftApp, id: &str, params: Value) {
     }
 }
 
-/// Whether the project is still at `revision`, the one the user let go, with the work done since
-/// taken in. What plugins changed is asked about only once more: one that automation moves, or
-/// whose settings never read the same, would bring the question up for ever.
-fn is_still_let_go(app: &mut LoopcraftApp, revision: u64) -> bool {
+/// Runs `id`, for which the user let the work up to `let_go` go: work done since is asked about in
+/// its turn.
+fn go_on(app: &mut LoopcraftApp, id: &str, params: Value, let_go: u64) {
+    let still = is_still_let_go(app, let_go);
+    if !still && app.session.dirty {
+        ask_unsaved(app, id, params);
+    } else {
+        // `invoke_with` takes this word once, for this call only.
+        app.pending.confirmed = still;
+        app.invoke_with(id, params);
+    }
+}
+
+/// Whether the project is still at `let_go`, with the work done since taken in. What plugins
+/// changed is asked about only once more: one that automation moves, or whose settings never read
+/// the same, would bring the question up for ever.
+fn is_still_let_go(app: &mut LoopcraftApp, let_go: u64) -> bool {
     app.end_unwritten_takes();
     let without_plugins = app.session.revision;
     app.session.take_in_plugin_edits();
-    let plugins_changed = app.session.revision != without_plugins;
-    let let_go = without_plugins == revision && (!plugins_changed || app.pending.plugins_asked_at == Some(revision));
-    app.pending.plugins_asked_at = Some(app.session.revision).filter(|_| plugins_changed && !let_go);
-    let_go
+    if app.session.revision == without_plugins {
+        return without_plugins == let_go;
+    }
+    let asked_at = app.pending.plugins_asked_at.replace(app.session.revision);
+    without_plugins == let_go && asked_at == Some(let_go)
 }
 
 /// Runs what waited for `path`.
@@ -637,9 +644,10 @@ fn run_then(app: &mut LoopcraftApp, then: Then, path: PathBuf) {
     match then {
         Then::Run(id, mut params, let_go) => {
             set_param(&mut params, "path", json!(text));
-            // `invoke_with` takes this word once, for this call only.
-            app.pending.confirmed = let_go.is_some_and(|revision| is_still_let_go(app, revision));
-            app.invoke_with(id, params);
+            match let_go {
+                Some(revision) => go_on(app, id, params, revision),
+                None => app.invoke_with(id, params),
+            }
         }
         Then::Set(id, mut params, field) => {
             set_param(&mut params, field, json!(text));
