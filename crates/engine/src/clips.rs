@@ -1064,8 +1064,9 @@ mod tests {
         assert!(s.project.clips.len() > 2);
     }
 
-    #[test]
-    fn a_reversed_clip_cut_with_its_automation_is_checked_with_the_automation_the_cut_leaves() {
+    /// A 192-tick reversed clip at tick 0 on track 0, and on track 1 a curve that holds its
+    /// sampler's pitch-envelope depth (one-second decay) at none up to tick 96 and steps to +12 there.
+    fn pitch_stepped_at_96() -> Session {
         use loopcraft_project::{AutoPoint, AutomationClip, CurveMode, Target};
         let (mut s, i) = session((0..2 * RATE as usize).map(|i| (i as f32 * 0.02).sin() * 0.5).collect());
         assert!(s.edit().channels[i].plugin.set(sampler::PITCH_DECAY, 1.0));
@@ -1083,6 +1084,12 @@ mod tests {
         project.automation.push(AutomationClip { target, points, ..AutomationClip::default() });
         let source = ClipSource::Automation { index: 0 };
         project.clips.push(Clip { track: 1, start: 0, len: 192, offset: 0, source, muted: false, group: 0, audio: Default::default() });
+        s
+    }
+
+    #[test]
+    fn a_reversed_clip_cut_with_its_automation_is_checked_with_the_automation_the_cut_leaves() {
+        let mut s = pitch_stepped_at_96();
         // The audio alone is cut: its part from 96 reads the curve just before the step, and starts no bend.
         run(&mut s, "playlist.split", json!({"clips": [0], "tick": 96}));
         assert!(s.project.clips.len() > 2);
@@ -1101,6 +1108,45 @@ mod tests {
         // Time taken out from 120 to its end leaves no part to start the bend: only the part the clip starts with.
         run(&mut s, "playlist.deleteTime", json!({"start": 120, "end": 192}));
         assert!(s.project.clips.iter().any(|c| c.audio.reversed && c.start == 0 && c.end() == 120), "{:?}", s.project.clips);
+    }
+
+    #[test]
+    fn a_time_command_checks_a_reversed_clip_only_once_it_is_done_and_only_the_parts_it_leaves() {
+        let mut s = pitch_stepped_at_96();
+        let before = s.project.clone();
+        // Copying up to 96 copies only the part the clip starts with: the rest is no part of anything.
+        run(&mut s, "playlist.copyTime", json!({"start": 0, "end": 96}));
+        // Cutting 48–96 has the parts from 96 start at 48, with the step: refused, it keeps what was copied.
+        let err = s.execute("playlist.cutTime", &json!({"start": 48, "end": 96})).expect_err("refused");
+        assert!(format!("{err:?}").contains("pitch"), "it says why: {err:?}");
+        assert_eq!((&s.project.clips, &s.project.automation), (&before.clips, &before.automation));
+        let pasted = run(&mut s, "playlist.pasteTime", json!({"at": 192}));
+        assert_eq!((pasted["start"].as_u64(), pasted["end"].as_u64()), (Some(192), Some(288)), "the copy from 0 to 96 is still there");
+    }
+
+    #[test]
+    fn paste_time_checks_a_reversed_clip_with_the_automation_it_pastes() {
+        use loopcraft_project::{AutoPoint, AutomationClip, Target};
+        let (mut s, i) = session((0..2 * RATE as usize).map(|i| (i as f32 * 0.02).sin() * 0.5).collect());
+        assert!(s.edit().channels[i].plugin.set(sampler::PITCH_DECAY, 1.0));
+        run(&mut s, "playlist.addClip", json!({"audio": i, "track": 0, "start": 0, "len": 576}));
+        run(&mut s, "playlist.clipProps", json!({"clip": 0, "reversed": true}));
+        let trimmed = s.trim_start(&s.project.clips[0], 24, 1);
+        s.edit().clips[0] = trimmed;
+        // A curve after the clip holds the pitch-envelope depth at +12.
+        let target = Target::ChannelParam { channel: s.project.channels[i].id, param: sampler::PITCH_ENV };
+        let scale = s.project.automation_scale(&target).unwrap();
+        let points = vec![AutoPoint::at(0, scale.level(12.0)), AutoPoint::at(192, scale.level(12.0))];
+        let project = s.edit();
+        project.automation.push(AutomationClip { target, points, ..AutomationClip::default() });
+        let source = ClipSource::Automation { index: 0 };
+        project.clips.push(Clip { track: 1, start: 600, len: 192, offset: 0, source, muted: false, group: 0, audio: Default::default() });
+        let before = s.project.clone();
+        run(&mut s, "playlist.copyTime", json!({"start": 600, "end": 792}));
+        // Pasted at 96, the clip's part from 96 goes to 288, and its whole play starts at 192, in the pasted +12.
+        let err = s.execute("playlist.pasteTime", &json!({"at": 96})).expect_err("refused");
+        assert!(format!("{err:?}").contains("pitch"), "it says why: {err:?}");
+        assert_eq!((&s.project.clips, &s.project.automation), (&before.clips, &before.automation));
     }
 
     #[test]
