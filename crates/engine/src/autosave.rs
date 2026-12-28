@@ -548,17 +548,16 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    fn make_pipe(path: &Path) -> std::io::Result<()> {
+        std::fs::remove_file(path)?;
+        std::process::Command::new("mkfifo").arg(path).status().map(|made| assert!(made.success()))
+    }
+
     #[test]
     fn a_copy_that_does_not_hold_the_work_is_written_again() {
         type Damage = fn(&Path) -> std::io::Result<()>;
-        #[cfg(unix)]
-        let pipe: Damage = |path| {
-            std::fs::remove_file(path)?;
-            std::process::Command::new("mkfifo").arg(path).status().map(|made| assert!(made.success()))
-        };
-        let damages = [
-            #[cfg(unix)]
-            ("a pipe", pipe),
+        let damages: [(&str, Damage); 6] = [
             ("gone", |path| std::fs::remove_file(path)),
             ("too large", |path| File::create(path)?.set_len(crate::MAX_FILE_BYTES + 1)),
             ("a folder", |path| std::fs::remove_file(path).and_then(|()| std::fs::create_dir(path))),
@@ -566,6 +565,8 @@ mod tests {
             ("cut off", |path| std::fs::read(path).and_then(|bytes| std::fs::write(path, &bytes[..bytes.len() / 2]))),
             ("other work", |path| std::fs::write(path, file_at(95.0))),
         ];
+        #[cfg(unix)]
+        let damages = damages.into_iter().chain([("a pipe", make_pipe as Damage)]);
         for (what, damage) in damages {
             let mut s = working(91.0);
             let path = s.copy.clone().unwrap().path;
