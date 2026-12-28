@@ -1207,8 +1207,7 @@ impl LoopcraftApp {
             _ => None,
         };
         let pick = dialog.filter(|_| params.get("path").is_none());
-        // The answer to the unsaved question, or a pick's word that the guard passed before it, is
-        // for this call only.
+        // The answer to the unsaved question, also to one before the pick, is for this call only.
         let confirmed = self.pending.take_confirmed();
         // Read before a take ends below: what it recorded was not asked about. What a plugin's own
         // editor changed while the question was up was.
@@ -1289,10 +1288,10 @@ impl LoopcraftApp {
         if matches!(id, "pattern.quickRender" | "playlist.consolidate" | "mixer.renderTracks") {
             params["background"] = json!(true);
         }
-        // The answer runs this again with the path; the questions above were asked before the pick,
-        // so it carries that their guard passed and is not asked twice.
+        // The answer runs this again with the path. Work let go before the pick is not asked about
+        // twice; what was done since, while there was nothing to ask about, is.
         if let Some((dialog, command)) = pick {
-            self.pick(dialog, dialogs::Then::Run(command, params, discards));
+            self.pick(dialog, dialogs::Then::Run(command, params, discards && confirmed));
             return;
         }
         // A MIDI file is imported in more than one way: its dialog asks how, and runs this again with the answer.
@@ -4661,6 +4660,40 @@ mod tests {
                 assert!(left.is_none_or(|project| has(&project)), "{kind}, {order}: it lacks the change");
                 rig.run("file.discardRecovery", json!({}));
             }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn work_done_while_a_file_is_chosen_is_asked_about() {
+        use craft::host::{Files, Picked, ScriptedFiles};
+        let dir = rig::sandbox("work-while-choosing");
+        type Change = fn(&mut rig::Rig);
+        let changes: [(&str, Option<Change>); 3] = [
+            ("nothing", None),
+            ("an edit", Some(|rig| _ = rig.run("transport.tempo", json!({"bpm": 135})))),
+            ("a plugin's own editor", Some(|rig| turn_knob(rig, 2))),
+        ];
+        for (what, change) in changes {
+            let mut rig = with_plugin_editor(&dir);
+            let other = dir.join("other.loopproj");
+            std::fs::write(&other, serde_json::to_vec(&loopcraft_project::Project { tempo: 77.0, ..Default::default() }).unwrap()).unwrap();
+            let files = Arc::new(ScriptedFiles::held());
+            rig.h.state_mut().attach_files(files.clone());
+            rig.h.state_mut().invoke("file.open");
+            rig.frames(3);
+            assert!(files.pending_pick().is_some(), "{what}: the chooser is up");
+            if let Some(change) = change {
+                change(&mut rig);
+            }
+            files.answer_next(Picked::Paths(vec![other])).unwrap();
+            rig.frames(3);
+            assert_eq!(rig.has("confirm.save"), change.is_some(), "{what}");
+            if change.is_some() {
+                rig.click("confirm.dontSave");
+                rig.frames(3);
+            }
+            assert_eq!((rig.app().session.project.tempo, files.requests().len()), (77.0, 1), "{what}: {}", rig.app().status);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

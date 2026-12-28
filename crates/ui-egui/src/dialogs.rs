@@ -114,8 +114,8 @@ impl FileDialog {
 pub(crate) enum Then {
     /// Sets `params["path"]` and runs the command again through `invoke_with`, so the dirty guard
     /// and the commands that ask more (`file.importMidi`) run as for a path given at once. The
-    /// `bool` is `confirmed`: the guard (jobs, unsaved work) was passed before the pick, so the
-    /// run is not asked twice.
+    /// `bool` is `confirmed`: the user let unsaved work go before the pick, so the run is not asked
+    /// about twice.
     Run(&'static str, Value, bool),
     /// Sets the named field of the parameters (a command that names its file otherwise than
     /// `path`: `mixer.effect`'s `sample`) to the picked file and runs the command.
