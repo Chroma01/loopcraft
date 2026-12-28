@@ -85,6 +85,87 @@ fn a_launched_clip_loops_in_time() {
 }
 
 #[test]
+fn a_delayed_hit_follows_each_launched_pass_unless_the_lane_is_cut() {
+    let mut p = Project { tempo: 140.0, clips: vec![clip(0, 0, 0)], ..Project::default() };
+    assert!(p.channels[2].settings.set("offset", 60.0));
+    p.patterns[0].notes.insert(p.channels[2].id, vec![Note { start: 372, len: 12, ..Note::default() }]);
+    // A silent pad on the same lane to switch to.
+    p.patterns.push(Default::default());
+    p.clips.push(clip(0, BAR, 1));
+    let bar = (f64::from(SR) * 240.0 / 140.0).ceil() as usize;
+    let launch = |mode| {
+        let mut r = performing(p.clone());
+        r.launch(0, Some(0), mode, Quantize::None);
+        r.play();
+        r
+    };
+    for mode in [LaunchMode::Trigger, LaunchMode::Loop] {
+        let mut r = launch(mode);
+        let played = render(&mut r, 2 * bar + 3000);
+        assert!(played[..2 * bar].iter().all(|s| *s == 0.0));
+        assert!(played[2 * bar..4 * bar].iter().any(|s| s.abs() > 1e-4));
+        assert_eq!(played[4 * bar..].iter().any(|s| s.abs() > 1e-4), mode.loops());
+
+        let mut placed = p.clone();
+        if mode.loops() {
+            placed.clips.push(clip(0, BAR, 0));
+        }
+        let mut reference = Renderer::new(Arc::new(placed), Arc::new(SampleBank::new()), SR);
+        (reference.mode, reference.looping) = (PlayMode::Song, false);
+        reference.play();
+        same(&played, &render(&mut reference, played.len() / 2));
+    }
+
+    for (mode, next) in [(LaunchMode::Loop, None), (LaunchMode::Trigger, None), (LaunchMode::Trigger, Some(1))] {
+        let mut r = launch(mode);
+        let _ = render(&mut r, bar / 2);
+        assert_eq!(r.launch(0, next, mode, Quantize::Bar), Some(f64::from(BAR)));
+        assert!(render(&mut r, bar).iter().all(|s| *s == 0.0), "a stop or switch at the line cancels the pending hit: {mode:?}, {next:?}");
+    }
+
+    // The pass ends at 380, the switch is at 384, and the hit is due at 394.4.
+    p.clips[0].len = 380;
+    assert!(p.channels[2].settings.set("offset", 100.0));
+    for switch in [false, true] {
+        let mut r = performing(p.clone());
+        r.launch(0, Some(0), LaunchMode::Trigger, Quantize::None);
+        r.play();
+        let _ = render(&mut r, bar / 2);
+        if switch {
+            assert_eq!(r.launch(0, Some(1), LaunchMode::Trigger, Quantize::Bar), Some(f64::from(BAR)));
+        }
+        let heard = render(&mut r, bar).iter().any(|s| s.abs() > 1e-4);
+        assert_eq!(heard, !switch);
+    }
+}
+
+#[test]
+fn a_trimmed_pad_plays_only_delayed_hits_that_reach_its_pass() {
+    let mut p = Project { tempo: 140.0, clips: vec![Clip { offset: BAR, ..clip(0, 0, 0) }], ..Project::default() };
+    assert!(p.channels[2].settings.set("offset", 60.0));
+    p.patterns[0].notes.insert(p.channels[2].id, vec![Note { start: 372, len: 12, ..Note::default() }]);
+    for mode in [LaunchMode::Trigger, LaunchMode::Loop] {
+        for resume in [false, true] {
+            p.play_cut_notes = resume;
+            let launch = |len| {
+                let mut pad = p.clone();
+                pad.clips[0].len = len;
+                let mut r = performing(pad);
+                r.launch(0, Some(0), mode, Quantize::None);
+                r.play();
+                render(&mut r, 18000)
+            };
+            // Tick 385.44 is 1.44 ticks into the pass, about 154 frames.
+            let heard = launch(96);
+            let first = heard.iter().step_by(2).position(|s| s.abs() > 1e-4).unwrap();
+            assert!(first.abs_diff(154) < 4, "first hit at {first}");
+            assert_eq!(heard[2 * 10400..].iter().any(|s| s.abs() > 1e-4), mode.loops());
+            assert!(launch(1).iter().all(|s| *s == 0.0), "neither start belongs to a one-tick pass");
+        }
+    }
+}
+
+#[test]
 fn a_queued_switch_happens_exactly_at_the_bar_line() {
     let mut r = performing(song());
     let _ = r.take(true, Vec::with_capacity(MAX_PASSES));
@@ -116,8 +197,13 @@ fn waits(r: &Renderer, track: usize) -> Vec<Option<usize>> {
 #[test]
 fn launches_on_one_lane_queue_in_their_order_bar_after_bar() {
     let mut r = performing(three_on_one_track());
-    // A, B and D, launched before the first line: none takes another's place.
-    let lines: Vec<_> = [0, 1, 3].into_iter().map(|clip| r.launch(0, Some(clip), LaunchMode::Loop, Quantize::Bar)).collect();
+    // Not queued, a launch takes the place of what waited.
+    r.launch(0, Some(0), LaunchMode::Loop, Quantize::Bar);
+    assert_eq!(r.launch(0, Some(1), LaunchMode::Loop, Quantize::Bar), Some(0.0));
+    assert_eq!(waits(&r, 0), [Some(1)]);
+    r.launch(0, None, LaunchMode::Loop, Quantize::Bar);
+    // A, B and D, queued before the first line: none takes another's place.
+    let lines: Vec<_> = [0, 1, 3].into_iter().map(|clip| r.enqueue(0, clip, LaunchMode::Loop, Quantize::Bar)).collect();
     assert_eq!(lines, [0, 1, 2].map(|bar| Some(f64::from(bar * BAR))));
     assert_eq!(waits(&r, 0), [Some(0), Some(1), Some(3)]);
     r.play();
@@ -125,8 +211,8 @@ fn launches_on_one_lane_queue_in_their_order_bar_after_bar() {
     same(&played, &arranged(vec![clip(0, 0, 0), clip(0, BAR, 1), clip(0, 2 * BAR, 2), clip(0, 3 * BAR, 2)], frames(4)));
     assert!(waits(&r, 0).is_empty() && r.lanes()[0].playing.is_some_and(|p| p.clip == 3 && p.origin == f64::from(2 * BAR)));
     // Unquantised, a launch has no line to queue behind: it takes the place of what waited.
-    r.launch(0, Some(0), LaunchMode::Loop, Quantize::Bar);
-    r.launch(0, Some(1), LaunchMode::Loop, Quantize::None);
+    r.enqueue(0, 0, LaunchMode::Loop, Quantize::Bar);
+    r.enqueue(0, 1, LaunchMode::Loop, Quantize::None);
     assert_eq!(waits(&r, 0), [Some(1)]);
 }
 
@@ -134,20 +220,20 @@ fn launches_on_one_lane_queue_in_their_order_bar_after_bar() {
 fn a_stop_calls_off_its_lanes_queue_and_no_other() {
     let mut r = performing(three_on_one_track());
     for (track, clip) in [(0, 0), (1, 2), (0, 1), (0, 3)] {
-        r.launch(track, Some(clip), LaunchMode::Loop, Quantize::Bar);
+        r.enqueue(track, clip, LaunchMode::Loop, Quantize::Bar);
     }
     r.play();
     let _ = render(&mut r, BAR_FRAMES / 2 / BLOCK * BLOCK);
     assert_eq!(waits(&r, 0), [Some(1), Some(3)]);
     // A lane waits for so many launches and no more; a pad let go leaves the queue, the rest waits on.
     for _ in 0..perform::MAX_QUEUED - 2 {
-        assert!(r.launch(0, Some(1), LaunchMode::Loop, Quantize::Bar).is_some());
+        assert!(r.enqueue(0, 1, LaunchMode::Loop, Quantize::Bar).is_some());
     }
-    assert_eq!(r.launch(0, Some(3), LaunchMode::Loop, Quantize::Bar), None);
+    assert_eq!(r.enqueue(0, 3, LaunchMode::Loop, Quantize::Bar), None);
     r.release(0, 1);
     assert_eq!(waits(&r, 0), [Some(3)]);
     assert!(r.lanes()[0].playing.is_some_and(|p| p.clip == 0));
-    r.launch(0, Some(1), LaunchMode::Loop, Quantize::Bar);
+    r.enqueue(0, 1, LaunchMode::Loop, Quantize::Bar);
     // Track 0 stops at the next bar line, D and B called off; track 1 plays on.
     assert_eq!(r.launch(0, None, LaunchMode::Loop, Quantize::Bar), Some(f64::from(BAR)));
     assert_eq!(waits(&r, 0), [None]);
@@ -184,6 +270,39 @@ fn a_clip_launched_to_play_once_plays_once() {
     assert_eq!(r.lanes()[1], perform::Lane::default(), "it has played out");
     // What is not on the track it is launched on is not launched.
     assert_eq!(r.launch(1, Some(0), LaunchMode::Loop, Quantize::Bar), None);
+}
+
+#[test]
+fn a_gate_clip_let_go_keeps_the_clip_its_track_waits_for() {
+    let mut r = performing(song());
+    r.launch(0, Some(0), LaunchMode::Gate, Quantize::Bar);
+    r.play();
+    render(&mut r, BAR_FRAMES * 4 / 3 / BLOCK * BLOCK);
+    // B is launched on the gate clip's track while its pad is held, then the gate pad is let go.
+    assert_eq!(r.launch(0, Some(1), LaunchMode::Loop, Quantize::Bar), Some(f64::from(2 * BAR)));
+    r.release(0, 0);
+    render(&mut r, BLOCK);
+    let lane = r.lanes()[0];
+    assert!(lane.playing.is_none() && lane.queued.is_some_and(|q| q.clip == Some(1)), "the gate clip stops at once, B still waits: {lane:?}");
+    render(&mut r, BAR_FRAMES);
+    assert_eq!(r.lanes()[0].playing.map(|p| (p.clip, p.origin)), Some((1, f64::from(2 * BAR))));
+}
+
+#[test]
+fn a_gate_clip_let_go_keeps_its_tracks_queue() {
+    let mut r = performing(three_on_one_track());
+    r.launch(0, Some(0), LaunchMode::Gate, Quantize::Bar);
+    r.play();
+    render(&mut r, BAR_FRAMES * 4 / 3 / BLOCK * BLOCK);
+    // B and D are queued behind the gate clip while its pad is held, then it is let go.
+    for clip in [1, 3] {
+        r.enqueue(0, clip, LaunchMode::Loop, Quantize::Bar);
+    }
+    r.release(0, 0);
+    render(&mut r, BLOCK);
+    assert!(r.lanes()[0].playing.is_none() && waits(&r, 0) == [Some(1), Some(3)], "{:?}", r.lanes()[0]);
+    render(&mut r, BAR_FRAMES * 2);
+    assert_eq!(r.lanes()[0].playing.map(|p| (p.clip, p.origin)), Some((3, f64::from(3 * BAR))));
 }
 
 #[test]

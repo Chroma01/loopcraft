@@ -2,12 +2,12 @@
 //! clips at a time, as it is launched. A launched clip goes round from its own start, its passes
 //! laid end to end from the line of the song it was launched at, so whatever plays keeps time with
 //! everything else: the transport is the clock, and while performing it runs on past the song's
-//! end instead of going round ([`Renderer::wrap`]).
+//! end instead of going round (`Renderer::wrap`).
 //!
 //! A launch, a stop or a scene waits for the line its quantisation names ([`Quantize::next`]).
 //! The lanes are plain values sized with the project when it is staged and written in place by
 //! [`Renderer::launch`], so a block reads them and allocates nothing. A lane switches at its line
-//! to the frame: the block is cut there ([`Renderer::advance`]), what the clip before had started
+//! to the frame: the block is cut there (`Renderer::advance`), what the clip before had started
 //! is let go there, and the next clip's first notes start there.
 
 use loopcraft_project::perform::{LaunchMode, Quantize};
@@ -36,7 +36,7 @@ pub struct Queued {
     pub at: f64,
 }
 
-/// The most launches a lane waits for at once ([`Renderer::launch`]); those past them are not taken.
+/// The most launches a lane waits for at once ([`Renderer::enqueue`]); those past them are not taken.
 /// shortcut: a fixed list, so that a lane stays a plain value; make it longer if a performer ever queues more.
 pub const MAX_QUEUED: usize = 8;
 
@@ -112,43 +112,49 @@ impl Renderer {
 
     /// Queues `clip` (one of the project's clips, on track `track`), or with `None` a stop, on
     /// lane `track` for the first line `quantize` names from where the song is now, and answers
-    /// that line. A clip launched while the lane already waits for clips, quantised, queues
-    /// behind them for the line after the last one's: launches play in the order they were
-    /// made, line after line. Otherwise it takes the place of what the lane waited for, and a
-    /// stop calls off everything the lane waited for. A clip launched while it plays and no clip
-    /// waits, in a mode that does not start it over, plays on, and a stop the lane waited for is
-    /// called off. `None` when there is no such lane, the clip is not on its track, or the lane
-    /// already waits for [`MAX_QUEUED`] launches.
+    /// that line. It takes the place of everything the lane waited for, and a stop calls it all
+    /// off. A clip launched while it plays and no clip waits, in a mode that does not start it
+    /// over, plays on, and a stop the lane waited for is called off. `None` when there is no such
+    /// lane, or the clip is not on its track.
     pub fn launch(&mut self, track: usize, clip: Option<usize>, mode: LaunchMode, quantize: Quantize) -> Option<f64> {
         if clip.is_some_and(|clip| self.project.clips.get(clip).is_none_or(|c| c.track != track)) {
             return None;
         }
-        let lane = self.perform.lanes.get_mut(track)?;
-        let old = *lane;
-        let behind = old.waits().last().filter(|last| clip.is_some() && last.clip.is_some() && quantize != Quantize::None);
-        if let Some(last) = behind {
-            if old.waits().count() >= MAX_QUEUED {
-                return None;
-            }
-            let at = quantize.next(&self.bars, last.at + 1.0);
-            lane.wait_for(old.waits().chain([Queued { clip, mode, at }]));
-            return Some(at);
-        }
         let at = quantize.next(&self.bars, self.pos);
+        let lane = self.perform.lanes.get_mut(track)?;
         let plays_on = lane.playing.is_some_and(|play| Some(play.clip) == clip && !mode.restarts());
         // A lane with nothing playing has nothing to stop: a stop only calls off what it waited for.
         lane.wait_for((!plays_on && (clip.is_some() || lane.playing.is_some())).then_some(Queued { clip, mode, at }).into_iter());
         Some(at)
     }
 
-    /// The pad of a gate clip is let go: the clip stops at once, if lane `track` plays it or waits for it.
+    /// Launches `clip` as [`Renderer::launch`] does, but in queue mode: when lane `track` already
+    /// waits for clips, quantised, it queues behind them for the line after the last one's, so
+    /// launches play in the order they were made, line after line. `None` as for `launch`, and
+    /// when the lane already waits for [`MAX_QUEUED`] launches.
+    pub fn enqueue(&mut self, track: usize, clip: usize, mode: LaunchMode, quantize: Quantize) -> Option<f64> {
+        let old = *self.perform.lanes.get(track)?;
+        let Some(last) = old.waits().last().filter(|last| last.clip.is_some() && quantize != Quantize::None) else {
+            return self.launch(track, Some(clip), mode, quantize);
+        };
+        if old.waits().count() >= MAX_QUEUED || self.project.clips.get(clip).is_none_or(|c| c.track != track) {
+            return None;
+        }
+        let at = quantize.next(&self.bars, last.at + 1.0);
+        self.perform.lanes.get_mut(track)?.wait_for(old.waits().chain([Queued { clip: Some(clip), mode, at }]));
+        Some(at)
+    }
+
+    /// The pad of a gate clip is let go: the clip stops at once, if lane `track` plays it or waits
+    /// for it. The other clips the lane waits for still start at their lines.
     pub fn release(&mut self, track: usize, clip: usize) {
-        let at = self.pos;
         let Some(lane) = self.perform.lanes.get_mut(track) else { return };
         let old = *lane;
         lane.wait_for(old.waits().filter(|queued| queued.clip != Some(clip)));
         if lane.playing.is_some_and(|play| play.clip == clip) {
-            lane.wait_for([Queued { clip: None, mode: LaunchMode::Gate, at }].into_iter());
+            // Ended here rather than queued as a stop, which would take the waiting clip's place:
+            // cut at the next block's first frame, as a stop on the line would be.
+            self.end_lane(track, self.pos, Some(0));
         }
     }
 
@@ -167,23 +173,32 @@ impl Renderer {
                 lane.wait_for(std::iter::empty());
             }
         }
+        // A slide from a pad must not bend a song voice after leaving performance mode.
+        self.handoffs.retain(|h| h.slide_lane == 0);
     }
 
     /// Ends what lane `track` plays at song tick `to`: the pass is written down while a take is
     /// recorded, and with `cut`, the block frame of `to`, what it started is let go there (a clip
     /// that played out by itself leaves its last notes to ring as long as they are).
     fn end_lane(&mut self, track: usize, to: f64, cut: Option<usize>) {
-        let Some(play) = self.perform.lanes.get_mut(track).and_then(|lane| lane.playing.take()) else { return };
+        let play = self.perform.lanes.get_mut(track).and_then(|lane| lane.playing.take());
         let passes = &mut self.perform.passes;
-        if self.perform.recording && passes.len() < passes.capacity() {
+        if let Some(play) = play
+            && self.perform.recording
+            && passes.len() < passes.capacity()
+        {
             passes.push(Pass { track, clip: play.clip, origin: play.origin, to });
         }
         let Some(frame) = cut else { return };
         let lane = track + 1;
-        // What it had still to start never does; what sounds is let go.
-        self.retain_voices(|v| v.lane != lane || v.delay < frame);
+        // A one-shot may have finished before the queued switch. Cancel its
+        // pending starts too, but let notes already ringing play out as before.
+        let active = play.is_some();
+        self.retain_voices(|v| v.lane != lane || v.delay < frame || (!active && v.started_before()));
         for v in self.voices.iter_mut().filter(|v| v.lane == lane) {
-            v.gate = v.gate.min(frame.saturating_sub(v.delay) as f64);
+            if active {
+                v.gate = v.gate.min(frame.saturating_sub(v.delay) as f64);
+            }
             v.lane = 0;
         }
         // And so for the hosted instruments that play its notes, and the Envelope Controllers that hear them.
@@ -192,20 +207,28 @@ impl Renderer {
             if p.lane != lane {
                 return true;
             }
-            (p.gate, p.lane) = (p.gate.min((cut - p.on).max(0.0)), 0);
+            if active {
+                p.gate = p.gate.min((cut - p.on).max(0.0));
+            }
+            p.lane = 0;
             p.started || p.on < cut
         });
         self.gates.retain_mut(|g| {
             if g.lane != lane {
                 return true;
             }
-            (g.off, g.lane) = (g.off.min(cut), 0);
+            if active {
+                g.off = g.off.min(cut);
+            }
+            g.lane = 0;
             g.on < cut
         });
         // What its notes became that waits for its frame ([`crate::Waiting`]: echoes, arpeggio
         // steps) and comes at or after the cut never starts either.
         let at = self.elapsed + frame as u64;
         self.waiting.retain(|w| w.lane != lane || w.frame < at);
+        // The voice a slide bends may be another lane's. Cancel by the slide's own lane.
+        self.handoffs.retain(|h| h.slide_lane != lane || h.at < at);
     }
 
     /// Brings the lanes to song tick `at`, block frame `frame`: a clip that plays once and has
@@ -218,7 +241,9 @@ impl Renderer {
             let Some(lane) = self.perform.lanes.get(track).copied() else { continue };
             if let Some(play) = lane.playing.filter(|play| !play.mode.loops()) {
                 let end = play.origin + project.clips.get(play.clip).map_or(0.0, |clip| f64::from(clip.len.max(1)));
-                if end <= at {
+                // A stop or switch right on the line still has to cut this pass's pending
+                // starts. Only an unopposed natural end lets them ring out.
+                if end <= at && lane.queued.is_none_or(|q| q.at > end) {
                     self.end_lane(track, end, None);
                 }
             }

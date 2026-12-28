@@ -13,9 +13,9 @@
 use std::collections::BTreeMap;
 
 use loopcraft_audio::PlayMode;
-use loopcraft_audio::perform::{Lane, MAX_PASSES, Pass};
+use loopcraft_audio::perform::{Lane, MAX_PASSES, MAX_QUEUED, Pass, Queued};
 pub use loopcraft_project::perform::{LaunchMode, Quantize};
-use loopcraft_project::{Clip, ClipSource, MAX_TICK, Project, Tick};
+use loopcraft_project::{AudioProps, Clip, ClipSource, MAX_TICK, Project, Tick};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -26,13 +26,17 @@ const ON: &str = "on? (toggles when omitted)";
 
 pub const COMMANDS: &[Command] = &[
     cmd("perform.toggle", "Performance mode", "Tools/Performance mode", "", ON, |s, p| {
-        let on = flag(p, "on").unwrap_or(!s.perform.on);
+        let on = flag(p, "on")?.unwrap_or(!s.perform.on);
         toggle(s, on)
     }),
     cmd("perform.launch", "Launch clip", "", "", "clip | track, slot (a column of the grid), release? (its pad was let go: a gate clip stops)", launch),
     cmd("perform.stop", "Stop track", "", "", "track? (every track when omitted)", stop),
     cmd("perform.scene", "Launch scene", "", "", "slot (a column of the grid)", scene),
     cmd("perform.quantize", "Launch quantisation", "", "", "value (none|beat|bar|2bars|4bars)", quantize),
+    cmd("perform.queue", "Queue launches", "", "", ON, |s, p| {
+        s.perform.queue = flag(p, "on")?.unwrap_or(!s.perform.queue);
+        Ok(json!({"on": s.perform.queue}))
+    }),
     cmd("perform.mode", "Clip launch mode", "", "", "clip, mode (trigger|gate|retrigger|loop)", mode),
     cmd("perform.record", "Record the performance", "", "", ON, record),
     cmd("perform.midi", "MIDI channel of the pads", "", "", "channel (1–16; 0 for none)", midi),
@@ -51,6 +55,9 @@ const MAX_TAKE: usize = 4096;
 pub struct State {
     pub on: bool,
     pub quantize: Quantize,
+    /// Whether a clip launched on a track that waits for clips queues behind them, to start at
+    /// the line after theirs, instead of taking their place. Scenes and stops never queue.
+    pub queue: bool,
     /// Each clip's launch mode, by its place in the project's clips: loop for one not listed.
     pub modes: BTreeMap<usize, LaunchMode>,
     /// The song tick the take being recorded began at.
@@ -171,18 +178,22 @@ fn clip_of(s: &Session, p: &Value) -> Result<(usize, usize)> {
     Ok((clip, track))
 }
 
-/// Launches the clips (track, clip) together, and starts the transport when it stands. Answers
-/// the line they start at.
-fn go(s: &mut Session, clips: &[(usize, usize)]) -> Option<f64> {
+/// Launches the clips (track, clip) together, or with `queue` each behind what its track waits
+/// for, and starts the transport when it stands. Answers the line they start at.
+fn go(s: &mut Session, clips: &[(usize, usize)], queue: bool) -> Option<f64> {
     s.song_mode = true;
     let launches: Vec<(usize, usize, LaunchMode)> = clips.iter().map(|&(track, clip)| (track, clip, s.perform.mode(clip))).collect();
     let quantize = s.perform.quantize;
     s.with_renderer(|r| {
         r.mode = PlayMode::Song;
-        let at = launches.iter().fold(None, |at, &(track, clip, mode)| r.launch(track, Some(clip), mode, quantize).or(at));
+        let at = launches.iter().fold(None, |at, &(track, clip, mode)| {
+            if queue { r.enqueue(track, clip, mode, quantize) } else { r.launch(track, Some(clip), mode, quantize) }.or(at)
+        });
         if !r.playing {
             r.play();
         }
+        // The launch is the input a song that waits for input waits for.
+        r.go();
         at
     })
 }
@@ -190,14 +201,18 @@ fn go(s: &mut Session, clips: &[(usize, usize)]) -> Option<f64> {
 fn launch(s: &mut Session, p: &Value) -> Result<Value> {
     performing(s)?;
     let (clip, track) = clip_of(s, p)?;
-    if flag(p, "release") == Some(true) {
+    if flag(p, "release")? == Some(true) {
         let gate = s.perform.mode(clip) == LaunchMode::Gate;
         if gate {
             s.with_renderer(|r| r.release(track, clip));
         }
         return Ok(json!({"clip": clip, "stopped": gate}));
     }
-    let at = go(s, &[(track, clip)]).ok_or_else(|| missing("track", track))?;
+    let queue = s.perform.queue;
+    let Some(at) = go(s, &[(track, clip)], queue) else {
+        let full = s.with_renderer(|r| r.lanes().get(track).is_some_and(|lane| lane.waits().count() >= MAX_QUEUED));
+        return Err(if full { Error::BadParam(format!("track {track} already waits for {MAX_QUEUED} launches")) } else { missing("track", track) });
+    };
     Ok(json!({"clip": clip, "track": track, "at": at}))
 }
 
@@ -219,7 +234,7 @@ fn scene(s: &mut Session, p: &Value) -> Result<Value> {
     if clips.is_empty() {
         return Err(missing("slot", slot));
     }
-    let at = go(s, &clips);
+    let at = go(s, &clips, false);
     Ok(json!({"clips": clips.iter().map(|c| c.1).collect::<Vec<_>>(), "at": at}))
 }
 
@@ -236,7 +251,7 @@ fn mode(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn record(s: &mut Session, p: &Value) -> Result<Value> {
-    if !flag(p, "on").unwrap_or(s.perform.take.is_none()) {
+    if !flag(p, "on")?.unwrap_or(s.perform.take.is_none()) {
         return Ok(json!({"on": false, "written": end_take(s)}));
     }
     if s.perform.take.is_none() {
@@ -306,8 +321,9 @@ fn written(project: &Project, passes: impl Iterator<Item = Pass>, from: f64) -> 
         while start < pass.to && out.len() < MAX_TAKE {
             let (a, b) = (tick(start.max(from)), tick((start + len).min(pass.to)));
             if b > a {
-                let offset = clip.offset.saturating_add(a.saturating_sub(tick(start)));
-                out.push(Clip { track: pass.track, start: a, len: b - a, offset, muted: false, group: 0, ..clip.clone() });
+                let (offset, untrimmed) = clip.source_after(a.saturating_sub(tick(start)));
+                let audio = AudioProps { untrimmed, ..clip.audio };
+                out.push(Clip { track: pass.track, start: a, len: b - a, offset, muted: false, group: 0, audio, ..clip.clone() });
             }
             start += len;
         }
@@ -316,13 +332,15 @@ fn written(project: &Project, passes: impl Iterator<Item = Pass>, from: f64) -> 
 }
 
 /// `perform` in `engine.inspect`: the state, and the lanes that play or wait (`lanes`, one per
-/// playlist track, as the renderer has them).
+/// playlist track, as the renderer has them: `queued` the launch a lane waits for next, `later`
+/// those queued after it, in their order).
 pub(crate) fn inspect(s: &Session, lanes: &[Lane]) -> Value {
     let busy = lanes.iter().enumerate().filter(|(_, lane)| **lane != Lane::default());
     let lanes: Vec<Value> = busy
         .map(|(track, lane)| {
             let playing = lane.playing.map(|play| json!({"clip": play.clip, "from": play.origin, "mode": play.mode}));
-            json!({"track": track, "playing": playing, "queued": lane.queued.map(|queued| json!({"clip": queued.clip, "at": queued.at}))})
+            let wait = |queued: Queued| json!({"clip": queued.clip, "at": queued.at});
+            json!({"track": track, "playing": playing, "queued": lane.queued.map(wait), "later": lane.waits().skip(1).map(wait).collect::<Vec<_>>()})
         })
         .collect();
     let mut out = json!(s.perform);
@@ -332,6 +350,7 @@ pub(crate) fn inspect(s: &Session, lanes: &[Lane]) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use loopcraft_audio::LeadIn;
     use loopcraft_project::{Note, PPQ};
 
     use super::*;
@@ -408,6 +427,10 @@ mod tests {
         let mut s = session();
         assert!(s.execute("perform.launch", &json!({"clip": 0})).is_err(), "not while performance mode is off");
         run(&mut s, "tools.performanceMode", json!({}));
+        // A launch does not wait for input: it is the input, also to a Play that already waits.
+        run(&mut s, "options.startOnInput", json!({}));
+        run(&mut s, "transport.play", json!({}));
+        assert_eq!(s.with_renderer(|r| r.leading()), LeadIn::Input);
         let home = f64::from(2 * BAR);
         // The grid: tracks 0 and 1, columns at bars 1 and 2.
         let grid = Grid::of(&s.project);
@@ -441,6 +464,42 @@ mod tests {
     }
 
     #[test]
+    fn queued_launches_start_in_order_and_scenes_still_start_together() {
+        let mut s = session();
+        run(&mut s, "tools.performanceMode", json!({}));
+        let home = f64::from(2 * BAR);
+        let line = |bars: u32| json!(home + f64::from(bars * BAR));
+        // Not queued, a second launch before the line takes the first one's place.
+        run(&mut s, "perform.launch", json!({"clip": 0}));
+        run(&mut s, "perform.launch", json!({"clip": 1}));
+        assert_eq!(lanes(&s)[0].waits().map(|q| q.clip).collect::<Vec<_>>(), [Some(1)]);
+        // Queued, launches wait one after another, and `inspect` lists them in their order.
+        assert_eq!(run(&mut s, "perform.queue", json!({}))["on"], json!(true));
+        for (clip, bars) in [(0, 1), (1, 2)] {
+            assert_eq!(run(&mut s, "perform.launch", json!({"clip": clip}))["at"], line(bars));
+        }
+        let lane = &s.inspect()["perform"]["lanes"][0];
+        assert_eq!(
+            (lane["queued"].clone(), lane["later"].clone()),
+            (json!({"clip": 1, "at": home}), json!([{"clip": 0, "at": line(1)}, {"clip": 1, "at": line(2)}]))
+        );
+        assert_eq!(s.inspect()["perform"]["queue"], json!(true));
+        // A scene starts on every track at one line, the queue of track 0 called off.
+        let out = run(&mut s, "perform.scene", json!({"slot": 0}));
+        assert_eq!(out["at"], json!(home));
+        assert!(lanes(&s)[..2].iter().zip([0, 2]).all(|(l, clip)| l.waits().map(|q| (q.clip, q.at)).eq([(Some(clip), home)])));
+        // A full queue says so.
+        for _ in 1..MAX_QUEUED {
+            run(&mut s, "perform.launch", json!({"clip": 1}));
+        }
+        let full = s.execute("perform.launch", &json!({"clip": 1})).unwrap_err().to_string();
+        assert!(full.contains(&format!("track 0 already waits for {MAX_QUEUED} launches")), "{full}");
+        // A stop calls off a track's queue and leaves the other track's.
+        run(&mut s, "perform.stop", json!({"track": 0}));
+        assert!(lanes(&s)[0].waits().count() == 0 && lanes(&s)[1].queued.is_some_and(|q| q.clip == Some(2)));
+    }
+
+    #[test]
     fn a_gate_clip_stops_as_its_pad_is_let_go() {
         let mut s = session();
         run(&mut s, "perform.toggle", json!({"on": true}));
@@ -456,6 +515,23 @@ mod tests {
         play(&s, 1);
         assert!(lanes(&s)[1].playing.is_none() && lanes(&s)[0].playing.is_some());
         assert!(s.execute("perform.mode", &json!({"clip": 0, "mode": "hold"})).is_err());
+    }
+
+    #[test]
+    fn letting_go_of_a_gate_pad_keeps_the_clip_launched_after_it() {
+        let mut s = session();
+        run(&mut s, "perform.toggle", json!({"on": true}));
+        run(&mut s, "perform.mode", json!({"clip": 0, "mode": "gate"}));
+        run(&mut s, "perform.launch", json!({"clip": 0}));
+        play(&s, BAR + 10);
+        assert!(lanes(&s)[0].playing.is_some_and(|p| p.clip == 0));
+        let at = run(&mut s, "perform.launch", json!({"clip": 1}))["at"].as_f64();
+        run(&mut s, "perform.launch", json!({"clip": 0, "release": true}));
+        // The gate clip stops at once; the clip that waits still starts at its line.
+        assert_eq!(lanes(&s)[0].playing, None);
+        assert!(lanes(&s)[0].queued.is_some_and(|q| q.clip == Some(1) && Some(q.at) == at));
+        play(&s, 2 * BAR);
+        assert!(lanes(&s)[0].playing.is_some_and(|p| p.clip == 1 && Some(p.origin) == at));
     }
 
     #[test]
