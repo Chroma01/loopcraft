@@ -964,9 +964,7 @@ impl Session {
         // command is compared with: what is saved is no edit, but later undo steps, copies and
         // saves start from it.
         let unstored = self.project.clone();
-        if commands::saves(self, id, params) {
-            hosting::store_states(self);
-        }
+        let too_large = if commands::saves(self, id, params) { hosting::store_states(self) } else { Vec::new() };
         let (before, selected, armed) = (self.project.clone(), (self.pattern, self.channel, self.insert), self.view.arrange.armed);
         patterns::identify_appended(self);
         let pattern_ids = self.pattern_ids.clone();
@@ -1054,6 +1052,8 @@ impl Session {
             }
         }
         self.sync();
+        // A plugin whose state is too large to keep is named: the file has the one it was last saved with.
+        let failed = failed.into_iter().chain(hosting::too_large_warnings(&self.project, &too_large, "file")).collect();
         result.map(|value| with_warnings(value, failed))
     }
 
