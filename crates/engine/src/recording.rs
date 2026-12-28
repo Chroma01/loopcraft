@@ -61,7 +61,7 @@ pub const COMMANDS: &[Command] = &[
         "Place an audio file as a take",
         "",
         "",
-        "path, tick? (0), track? (the first unlocked track that plays (neither it nor its track group muted; a soloed track plays even when its group is muted) with no clips, else the first unlocked one that plays, else the first unlocked one with no clips, else the first unlocked one), muted?, group? (the clip's group), insert? (the mixer track its channel plays into; the one the track is linked to when omitted, its own when null), start?, end? (the part of the file its sampler plays, as fractions of it; 0 and 1), len? (ticks; as long as the file)",
+        "path, tick? (0), track? (the first unlocked track that plays (neither it nor its track group muted; a soloed track plays even when its group is muted) with no clips, else the first unlocked one that plays, else the first unlocked one with no clips, else the first unlocked one), muted?, group? (the clip's group), insert? (the mixer track its channel plays into; the one the track is linked to when omitted, its own when null), start?, end? (the part of the file its sampler plays, as fractions of it; 0 and 1), channel?, channels? (1 or 2: the channels of the file it plays, from the first; given, no frame outside start..end is read; its first two when omitted), len? (ticks; as long as the file)",
         record_import,
     ),
     no_history(cmd("options.monitorInput", "Monitor input", "Options/Monitor input", "", "on? (toggles when omitted)", |s, p| {
@@ -494,9 +494,9 @@ struct Kept {
     /// What its file holds, for the sample bank (none for one played from the take's capture).
     audio: Option<AudioBuffer>,
     path: Option<String>,
-    /// The part of the file its sampler plays, as fractions of it, and the ticks its clip lasts,
-    /// when it is played from the take's capture.
-    part: Option<((f32, f32), Tick)>,
+    /// The part of the file its sampler plays, as fractions of it, its channels (the first, and how
+    /// many) and the ticks its clip lasts, when it is played from the take's capture.
+    part: Option<((f32, f32), (usize, usize), Tick)>,
 }
 
 /// The passes `frames` of audio at `rate`, captured from `start` on, are kept as.
@@ -640,7 +640,19 @@ fn record_import(s: &mut Session, p: &Value) -> Result<Value> {
     let insert = insert.filter(|insert| *insert < s.project.mixer.len());
     let part = |key: &str| num(p, key).filter(|x| x.is_finite()).map(|x| x.clamp(0.0, 1.0) as f32);
     let (from, to) = (part("start"), part("end"));
+    let inputs = match (p.get("channel"), p.get("channels")) {
+        (None, None) => None,
+        _ => {
+            let first = u16::try_from(index(p, "channel", 0)?).map_err(|_| Error::BadParam("channel: too high".into()))?;
+            let count = index(p, "channels", 2)?;
+            if !(1..=2).contains(&count) {
+                return Err(Error::BadParam("channels: 1 or 2".into()));
+            }
+            Some((first, count as u16))
+        }
+    };
     if let Some(ch) = s.edit().channels.get_mut(channel) {
+        ch.plugin.part = inputs;
         ch.plugin.set(sampler::ONE_SHOT, 0.0);
         ch.insert = insert.unwrap_or(ch.insert);
         // (The region bounds what plays by where it is in the file: whatever the tempo, and through the release.)
@@ -797,8 +809,9 @@ impl Session {
             }
             // The passes of one take share its undo step.
             let mut placed = json!({"path": path, "tick": kept.start, "track": track, "muted": n != last, "group": group, "insert": insert, "drag": step});
-            if let Some(((from, to), len)) = kept.part {
+            if let Some(((from, to), (first, count), len)) = kept.part {
                 (placed["start"], placed["end"], placed["len"]) = (json!(from), json!(to), json!(len));
+                (placed["channel"], placed["channels"]) = (json!(first), json!(count));
             }
             out = self.execute("record.import", &placed)?;
             clips.push(out["clip"].clone());
@@ -825,10 +838,20 @@ impl Session {
         name: impl Fn(u32) -> String,
     ) -> std::result::Result<(Vec<Kept>, String), String> {
         let channels = usize::from(capture.channels.max(1));
-        let (first, count) = input;
-        // A clip plays the first two channels of its file: an input past them would not be heard.
-        if count > 0 && first.saturating_add(count) > 2 {
-            return Err(format!("the take was recorded from input {} of {channels}, and a clip plays only the first two of a file", first + 1));
+        // Its sampler plays the inputs the take was made of, and those alone (all of them as they
+        // are: the first two, as any file's).
+        let inputs = match input {
+            (_, 0) => (0, channels.min(2)),
+            (first, count) => (first, count.min(2)),
+        };
+        if inputs.0.saturating_add(inputs.1) > channels {
+            return Err(format!("the take was recorded from input {} of {channels}", inputs.0 + 1));
+        }
+        // A file the project would not load again when it is opened is not placed, to go silent then.
+        let size = std::fs::metadata(capture.path()).map_err(|e| format!("{}: {e}", capture.path().display()))?.len();
+        if size > crate::MAX_FILE_BYTES {
+            let mb = |bytes: u64| bytes >> 20;
+            return Err(format!("at {} MB it is more than the {} MB a file can be to load again with the project", mb(size), mb(crate::MAX_FILE_BYTES)));
         }
         let (whole, rate) = (capture.frames(), f64::from(capture.rate.max(1)));
         // (What came off the head of the take as read back before it was given: a wait for the first sound.)
@@ -848,7 +871,7 @@ impl Session {
             let start = if heard.start == pass.frames.start { pass.start } else { self.tick_at(at, false) };
             early |= song_secs(&self.project, f64::from(start)) < at - 0.5 / rate;
             let end = self.tick_at(at + (to - from) as f64 / rate, true).max(start.saturating_add(1));
-            parts.push((start, (fraction(from, whole, true), fraction(to, whole, false)), end - start));
+            parts.push((start, (fraction(from, whole, true), fraction(to, whole, false)), inputs, end - start));
         }
         if parts.is_empty() {
             return Err("nothing of the take is in it".into());
@@ -857,13 +880,14 @@ impl Session {
         let at = capture.play_as_recorded(&to).map_err(|e| format!("{}: {e}", capture.path().display()))?;
         let path = at.to_str().map(str::to_string).ok_or_else(|| format!("{}: the path is not valid Unicode", at.display()))?;
         let unread = |e: String| format!("{path}: {e}");
-        let bytes = std::fs::read(&at).map_err(|e| unread(e.to_string()))?;
+        // (Read as the project reads it when it is opened again.)
+        let bytes = crate::read_file(&at).map_err(|e| unread(e.to_string()))?;
         let mut audio = Some(loopcraft_audiofile::decode(bytes, Some("wav")).map_err(|e| unread(e.to_string()))?);
-        let kept = parts.into_iter().map(|(start, part, len)| Kept { start, audio: audio.take(), path: Some(path.clone()), part: Some((part, len)) }).collect();
+        let kept = parts
+            .into_iter()
+            .map(|(start, part, inputs, len)| Kept { start, audio: audio.take(), path: Some(path.clone()), part: Some((part, inputs, len)) })
+            .collect();
         let mut notice = format!("The take plays from the file it was captured into, as it was recorded: {path}");
-        if count > 0 && count != channels {
-            notice += &format!(". It plays the first {} of the {channels} inputs it was captured from", channels.min(2));
-        }
         if early {
             notice += ". It starts up to a tick before where it was played";
         }
@@ -1590,12 +1614,14 @@ mod tests {
     }
 
     /// What the song plays, rendered: its first channel.
+    #[cfg(unix)]
     fn rendered(s: &Session) -> Vec<f32> {
         let song = loopcraft_audio::render_span(s.project.clone(), s.bank(), 48000, loopcraft_audio::PlayMode::Song, None, 1.0);
         song.0.channels[0].clone()
     }
 
     /// The frames of `heard` above and below silence.
+    #[cfg(unix)]
     fn signs(heard: &[f32]) -> (usize, usize) {
         (heard.iter().filter(|x| **x > 1e-4).count(), heard.iter().filter(|x| **x < -1e-4).count())
     }
@@ -1603,14 +1629,15 @@ mod tests {
     /// Two passes of a loop that a full disk cut short, with no room for a file of either: the
     /// project plays the file it was captured into, each pass a clip of its own part of it, the
     /// last one playing, so either can be chosen. Each plays all of its pass and nothing of the
-    /// other, through its release, at the tempo it was recorded at and at another.
+    /// other, through its release, at the tempo it was recorded at and at another. Captured at
+    /// half the rate it is played at, so the last frame of the first pass is read between two.
     #[cfg(unix)]
     #[test]
     fn loop_passes_with_no_room_for_their_files_play_their_own_parts_of_their_capture() {
         let (mut s, dir) = timed("noroom-passes");
-        let lap = (song_secs(&s.project, 384.0) * 48000.0).round() as usize;
+        let lap = (song_secs(&s.project, 384.0) * 24000.0).round() as usize;
         let mut capture = s.take_file().unwrap();
-        capture.begin(1, 48000);
+        capture.begin(1, 24000);
         let played: Vec<f32> = (0..2 * lap).map(|i| if i < lap { 0.25 } else { -0.5 }).collect();
         capture.write(&played);
         capture.out.as_mut().unwrap().flush().unwrap();
@@ -1636,7 +1663,11 @@ mod tests {
                 assert_eq!(s.project.channels.iter().find(|c| c.id == channel).unwrap().plugin.sample, at, "played from the capture");
             }
             let all = lap * 9 / 10;
-            for bpm in [120, 60] {
+            // Read between two frames through two points and through four.
+            for (cubic, bpm) in [(0.0, 120), (0.0, 60), (1.0, 120)] {
+                for ch in s.edit().channels.iter_mut().filter(|ch| ch.plugin.sample == at) {
+                    ch.plugin.set(sampler::INTERPOLATION, cubic);
+                }
                 s.execute("transport.tempo", &json!({"bpm": bpm})).unwrap();
                 let (up, down) = signs(&rendered(&s));
                 assert!(down > all && up == 0, "at {bpm} BPM the second pass plays itself alone: {up} {down}");
@@ -1645,6 +1676,68 @@ mod tests {
                 assert!(up > all && down == 0, "at {bpm} BPM the first pass plays itself alone, its release too: {up} {down}");
                 s.execute("playlist.useTake", &json!({"clip": 0})).unwrap();
             }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A take with no room for a file of its own plays from its capture the inputs it was recorded
+    /// from and no other: any of them, alone (on both sides) or as a pair, and so again once the
+    /// project is opened again.
+    #[cfg(unix)]
+    #[test]
+    fn a_take_played_from_its_capture_plays_the_inputs_it_was_recorded_from() {
+        // (Each input has a level of its own: the sign each side plays says which input it is.)
+        let levels = [0.1f32, -0.2, 0.4];
+        for (n, input, sides) in [(0, (1, 1), [-1, -1]), (1, (2, 1), [1, 1]), (2, (1, 2), [-1, 1])] {
+            let (mut s, dir) = timed(&format!("noroom-inputs{n}"));
+            let mut capture = s.take_file().unwrap();
+            capture.begin(3, 48000);
+            capture.write(&(0..9600 * 3).map(|i| levels[i % 3]).collect::<Vec<_>>());
+            let read = capture.read().unwrap();
+            let audio = AudioBuffer { sample_rate: 48000, channels: (0..2).map(|side| read.channels[input.0 + side.min(input.1 - 1)].clone()).collect() };
+            let recordings = capture.path().parent().unwrap().to_path_buf();
+            let refused = refuse_new_files(&recordings, true);
+            let committed = s.commit_captured_take(audio, 0, &Take { input, ..Take::default() }, &mut capture);
+            drop(capture);
+            refuse_new_files(&recordings, false);
+            if refused {
+                committed.unwrap_or_else(|e| panic!("the take is not placed: {e}"));
+                let opened: loopcraft_project::Project = serde_json::from_str(&serde_json::to_string(&*s.project).unwrap()).unwrap();
+                for project in [s.project.clone(), std::sync::Arc::new(opened)] {
+                    let song = loopcraft_audio::render_span(project, s.bank(), 48000, loopcraft_audio::PlayMode::Song, None, 1.0).0;
+                    for (heard, sign) in song.channels.iter().zip(sides) {
+                        let (up, down) = signs(heard);
+                        let (wanted, other) = if sign > 0 { (up, down) } else { (down, up) };
+                        assert!(wanted > 9000 && other == 0, "inputs {input:?}: the other inputs are heard ({up} {down})");
+                    }
+                }
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// A take with no room for a file of its own whose capture is too large for the project to load
+    /// again when it is opened is not placed, to go silent then: the capture is left, and why is said.
+    #[cfg(unix)]
+    #[test]
+    fn a_capture_too_large_to_load_again_is_not_placed() {
+        let (mut s, dir) = session("noroom-vast");
+        let mut capture = s.take_file().unwrap();
+        capture.begin(1, 48000);
+        capture.write(&[0.5; 4800]);
+        let audio = capture.read().unwrap();
+        // (Sparse: a byte past the limit, for no disk.)
+        std::fs::OpenOptions::new().write(true).open(capture.path()).unwrap().set_len(crate::MAX_FILE_BYTES + 1).unwrap();
+        let recordings = capture.path().parent().unwrap().to_path_buf();
+        let refused = refuse_new_files(&recordings, true);
+        let committed = s.commit_captured_take(audio, 0, &Take::default(), &mut capture);
+        let handed = capture.handed_over();
+        drop(capture);
+        refuse_new_files(&recordings, false);
+        if refused {
+            let Err(Error::Io(e)) = committed else { panic!("placed, or not for want of disk: {committed:?}") };
+            assert!(e.contains("load again"), "{e}");
+            assert!(!handed && s.project.clips.is_empty(), "nothing is placed");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1689,6 +1782,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     fn ticks_secs(s: &Session, ticks: Tick) -> f64 {
         loopcraft_audio::ticks_to_secs(&s.project, ticks)
     }

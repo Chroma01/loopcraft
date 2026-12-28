@@ -227,10 +227,10 @@ be too long at it is kept at half that rate (or half again). If the disk fills w
 the hint bar says why. If there is no room to keep it as its own file, the project plays the
 unfinished one as it was recorded (each pass of a loop recording a clip of its own part of it); none
 of its audio is written again, and the hint bar says so, and where it is. Played that way, a take
-starts on a tick (up to a tick early with a negative recording offset), plays the first two input
-channels it was captured from, and is not corrected for an output outage. Where even that cannot be
-done (an input past the first two channels), the unfinished one stays where it is and the hint bar
-says where.
+starts on a tick (up to a tick early with a negative recording offset), plays only the inputs you
+chose, and is not corrected for an output outage. Where even that cannot be done (a file too large
+for the project to load again when it is opened, over 2 GB), the unfinished one stays where it is
+and the hint bar says where.
 
 ## The score log
 
