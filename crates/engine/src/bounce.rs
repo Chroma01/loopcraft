@@ -634,10 +634,14 @@ pub fn own_template(stem: &str) -> Option<Project> {
     Project::from_json(&crate::read_file(templates_dir()?.join(format!("{listed}.{PROJECT_EXTENSION}"))).ok()?).ok()
 }
 
-/// A user template by name, if there is one: the file [`template_taken`] finds.
+/// A user template by name, if there is one: the file the file system opens for the name
+/// ([`opened_in`]). A listed one that is only alike in case or accent form is not opened, so a
+/// name a starter has (`Mixing`) opens the starter beside a template of the user's `mixing` on a
+/// folder that tells them apart; saving under it still asks ([`template_taken`]).
 pub fn template(name: &str) -> Option<Project> {
-    let file = template_file_taken(name)?;
-    Project::from_json(&crate::read_file(templates_dir()?.join(file)).ok()?).ok()
+    let dir = templates_dir()?;
+    let file = opened_in(&Disk(dir.clone()), name)?;
+    Project::from_json(&crate::read_file(dir.join(file)).ok()?).ok()
 }
 
 /// The file name (without extension) a template saved as `name` gets: [`safe_name`] of its
@@ -647,7 +651,7 @@ fn template_name(name: &str) -> String {
     safe_name(&name.nfc().collect::<String>())
 }
 
-/// The user's template that saving under `name` would replace (and opening it opens), as its file
+/// The user's template that saving under `name` would replace, as its file
 /// is spelled: the entry the file system opens for the name, listed or not (`Mixing.LOOPPROJ`,
 /// say), and only where there is none a listed one that differs in case or accent form.
 pub fn template_taken(name: &str) -> Option<String> {
@@ -674,10 +678,16 @@ fn taken_among(own: &[String], typed: &str) -> Option<String> {
 /// are composed (in the case typed first) or case is folded taken.
 fn taken_in(folder: &impl Folder, own: &[String], typed: &str) -> Option<String> {
     let name = template_name(typed);
-    let as_typed = (composed(typed) == name).then(|| typed.to_string());
-    let opened = as_typed.into_iter().chain([name.clone(), safe_name(typed)]).find_map(|stem| folder.opens(&format!("{stem}.{PROJECT_EXTENSION}")));
     let listed = || own.iter().find(|own| composed(own) == name).or_else(|| own.iter().find(|own| folded(own) == folded(&name)));
-    opened.or_else(|| listed().map(|own| format!("{own}.{PROJECT_EXTENSION}")))
+    opened_in(folder, typed).or_else(|| listed().map(|own| format!("{own}.{PROJECT_EXTENSION}")))
+}
+
+/// The template file the file system itself opens in `folder` for the name `typed`, as the folder
+/// spells it: [`taken_in`] without the listed ones that are only alike.
+fn opened_in(folder: &impl Folder, typed: &str) -> Option<String> {
+    let name = template_name(typed);
+    let as_typed = (composed(typed) == name).then(|| typed.to_string());
+    as_typed.into_iter().chain([name, safe_name(typed)]).find_map(|stem| folder.opens(&format!("{stem}.{PROJECT_EXTENSION}")))
 }
 
 /// What the template lookup asks of a folder, so a test can stand in for a file system this
@@ -702,19 +712,34 @@ impl Folder for Disk {
     }
 }
 
-/// Whether `entry` is the file `path` opens.
+/// Whether `entry` is the directory entry `path` names: the same entry, not one a link leads to
+/// (a link `Mixing` to a `Backup` is not `Backup`).
 #[cfg(unix)]
 fn is_entry(path: &Path, entry: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let id = |p: &Path| std::fs::metadata(p).map(|m| (m.dev(), m.ino())).ok();
-    id(path).is_some_and(|opened| id(entry) == Some(opened))
+    let id = |p: &Path| std::fs::symlink_metadata(p).map(|m| (m.dev(), m.ino())).ok();
+    id(path).is_some_and(|named| id(entry) == Some(named))
 }
 
-/// Whether `entry` is the file `path` opens, as the file system names it (Windows gives the
-/// spelling it keeps).
+/// Whether `entry` is the directory entry `path` names, compared by name as NTFS does (ignoring
+/// case only), never through a link to where it leads.
 #[cfg(not(unix))]
 fn is_entry(path: &Path, entry: &Path) -> bool {
-    std::fs::canonicalize(path).ok().is_some_and(|opened| opened.file_name() == entry.file_name())
+    path.file_name().and_then(|n| n.to_str()).zip(entry.file_name().and_then(|n| n.to_str())).is_some_and(|(a, b)| same_ignoring_case(a, b))
+}
+
+/// Whether `a` and `b` are one name to a folder that ignores case as NTFS does: letter for letter
+/// in capitals, accent forms kept apart.
+#[cfg(any(not(unix), test))]
+fn same_ignoring_case(a: &str, b: &str) -> bool {
+    let upper = |c: char| {
+        let mut up = c.to_uppercase();
+        match (up.next(), up.next()) {
+            (Some(one), None) => one,
+            _ => c,
+        }
+    };
+    a.chars().map(upper).eq(b.chars().map(upper))
 }
 
 /// `name` with its accents composed (NFC).
@@ -1324,6 +1349,26 @@ mod tests {
         assert_eq!(other, [alike[0].then_some(mixing), alike[1].then_some(cafe)]);
     }
 
+    /// A template that is a link (`Mixing` to a `Backup` in the same folder) is its own entry, not
+    /// the one it leads to, so replacing it never writes over `Backup`; NTFS compares names by case
+    /// only.
+    #[test]
+    fn a_template_that_is_a_link_is_its_own_entry_not_the_one_it_leads_to() {
+        assert!(same_ignoring_case(&format!("Mixing.{PROJECT_EXTENSION}"), &format!("mixing.{}", PROJECT_EXTENSION.to_uppercase())));
+        assert!(!same_ignoring_case("Backup", "mixing") && !same_ignoring_case("Caf\u{e9}", "Cafe\u{301}"));
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!("loopcraft-linked-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (mixing, backup) = (dir.join(format!("Mixing.{PROJECT_EXTENSION}")), dir.join(format!("Backup.{PROJECT_EXTENSION}")));
+            std::fs::write(&backup, b"backup").unwrap();
+            std::os::unix::fs::symlink(&backup, &mixing).unwrap();
+            let found = (is_entry(&mixing, &backup), is_entry(&mixing, &mixing));
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(found, (false, true));
+        }
+    }
+
     /// Where a folder tells them apart, `Å` (U+212B) and `Å` (U+00C5) are two templates, and so are
     /// a decomposed `Café` and a composed one: each name opens and replaces its own, and leaves the
     /// other alone.
@@ -1554,6 +1599,18 @@ mod tests {
             );
             std::fs::remove_file(templates_dir().unwrap().join(format!("{own}.{PROJECT_EXTENSION}"))).unwrap();
         }
+        // A template of the user's spelled `mixing`: `mixing` opens it, `Mixing` the starter as
+        // before where the folder tells the two apart, and saving `Mixing` still asks.
+        s.execute("file.saveAsTemplate", &json!({"name": "mixing"})).unwrap();
+        let apart = !templates_dir().unwrap().join(format!("Mixing.{PROJECT_EXTENSION}")).exists();
+        let opened = ["mixing", "Mixing"].map(|name| {
+            let mut fresh = Session::default();
+            fresh.execute("file.newFromTemplate", &json!({"template": name})).unwrap();
+            fresh.project.tempo == 87.0
+        });
+        let refused = s.execute("file.saveAsTemplate", &json!({"name": "Mixing"})).is_err();
+        std::fs::remove_file(templates_dir().unwrap().join(format!("mixing.{PROJECT_EXTENSION}"))).unwrap();
+        assert_eq!((opened, refused), ([true, !apart], true), "the user's mixing, then the starter where the folder tells them apart");
         let mut fresh = Session::default();
         assert!(fresh.execute("file.newFromTemplate", &json!({"template": "Mixing", "own": true})).is_err(), "a starter is not one of yours");
         assert!(fresh.execute("file.newFromTemplate", &json!({"template": "no such template", "own": true})).is_err());
