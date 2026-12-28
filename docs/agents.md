@@ -20,6 +20,8 @@ serves the Model Context Protocol on stdio with a headless session. Tools: `exec
 Both root options are required. Give the server the smallest input and output folders it needs.
 Use an explicit path to save. Run scripts in the headless session so that each command can be
 checked against the same grants. The bridge cannot enforce those checks inside an app script.
+A preset named over the bridge is looked up by the app, which holds the files it reads to the read
+roots; an app too old to do so refuses the command.
 
 To drive the real window, start the app with a control port and bridge to it:
 
@@ -96,18 +98,24 @@ anything else (`.ogg` and `.mid` too) a WAV file; stems are WAV files. An Ogg Vo
 comes from its export command (`file.exportOgg`, `file.exportMidi`), from a script or an agent.
 The export commands (`file.export`, `file.exportFlac`, `file.exportMp3`, `file.exportOgg`,
 `file.exportStems`) share one set of parameters (`render`'s flags set some of them): `format` (wav, flac, mp3,
-ogg, midi), `mode` (song, pattern, or loop for the loop region), `sample_rate`, `bits`, `bitrate` (of an
+ogg, midi; without it `file.export` goes by the extension of `path`, `.mid` and `.midi` included, and writes a WAV
+file for any other and for a split export), `mode` (song, pattern, or loop for the loop region), `sample_rate`, `bits`, `bitrate` (of an
 MP3 file, in kbit/s: 128, 160, 192, 256, 320; at 32000, 44100 or 48000 Hz; of an Ogg Vorbis file, about 64 to 500, desktop only), `dither`, `tail_mode` (cut, leave,
 wrap) and `tail` seconds, `normalize` (peak in dBFS), `channels` (of a WAV file: stereo, mono for both sides mixed, left or right for one side), `split` (single, tracks, channels, or lanes for a file per playlist track;
 `path` is a folder for split exports), `master_fx` and `insert_fx` (false
 leaves out the master's or every other insert's effects). Mixer tracks contain each audible insert's own output, including
 returns fed by sends. Set `include_master` to false to omit the full mix. A MIDI file takes `expand` (true writes
-what is heard) and `one_track` (true writes one track for all channels). In the app, File ▸ Export opens a dialog over the same options
+what is heard) and `one_track` (true writes one track for all channels). A WAV file of the song or loop region takes `markers`
+(true writes the playlist markers in the range as cue points). In the app, File ▸ Export opens a dialog over the same options
 (`view.export` in `inspect`; its controls are `export.*`).
 
 ### Templates
 
-`file.saveAsTemplate {"name"}` keeps the project as a template of the user's. `file.templates`
+`file.saveAsTemplate {"name", "replace"?}` keeps the project as a template of the user's. A name
+whose file one of the user's templates already has (names are cleaned to a file name, and compared
+whatever their case) is refused unless `"replace": true` is given; the result says whether it
+`replaced` one. File ▸ Save as template… asks before it replaces one. A template file that is a
+link is never saved through: that save is refused. `file.templates`
 lists the built-in names, then the user's templates by file name.
 
 `file.newFromTemplate {"template"}` looks for the name in this order: `basic` and `empty` are
@@ -184,13 +192,14 @@ An audio clip's own fields are part of the clip in `engine.inspect` (`project.cl
 
 | Command | Parameters |
 |---|---|
-| `playlist.clipProps` | `clip`, and any of `gain` (dB), `fade_in`, `fade_out` (ticks), `curve_in`, `curve_out`, `reversed`, `transpose` (semitones, ±24), `fine` (cents, ±100), `keep_length` (repitch at the clip's length even at a stretch of 1), `resample` (link pitch and speed when stretched), `anchor_end` (stretch from the left edge, keeping `start + len` fixed and clamping at tick 0), and one of `stretch` (0.25 to 4), `len` (ticks to stretch the clip to) or `bars`. A new stretch scales the clip's `len`, `offset` and fades; the answer has the `audio` fields, `len`, and `start` |
+| `playlist.clipProps` | `clip`, and any of `gain` (dB), `fade_in`, `fade_out` (ticks), `fade_out_past` (ticks past the clip's end the fade out reaches silence; a new `fade_out` alone sets it to 0; given, `fade_out` may begin before the clip), `curve_in`, `curve_out`, `reversed`, `transpose` (semitones, ±24), `fine` (cents, ±100), `keep_length` (repitch at the clip's length even at a stretch of 1), `resample` (link pitch and speed when stretched), `anchor_end` (stretch from the left edge, keeping `start + len` fixed and clamping at tick 0), and one of `stretch` (0.25 to 4), `len` (ticks to stretch the clip to) or `bars`. A new stretch scales the clip's `len`, `offset` and fades; the answer has the `audio` fields, `len`, and `start` |
 | `playlist.crossfade` | `clips` (those of them that overlap or meet) or `clip` (with its neighbours), `curve?` (`equalPower`), `len?` (ticks two clips that only meet are made to overlap by; 24). Answers `crossfades`: `[{from, to, len}]`. An error when nothing can be crossed |
 | `playlist.split` | `clips`, `tick?` (the playhead). Cuts those the tick lies inside; answers `clips`, the new parts last |
 | `playlist.quantizeClips` | `clips`, `zoom?`. Moves each listed clip's start to the nearest line of the playlist's snap (`playlist.snap`, else the toolbar's); Line's grid follows `zoom` (the playlist's points a tick), else it is beats. Omitted group members stay in place. Preserves lengths, offsets and tracks. Returns the number moved in `quantized` |
 | `playlist.chop` | `clip`, `sensitivity?` (0 to 1; 0.5). Answers `clips`: the clip and the parts after it |
+| `playlist.chopMarkers` | `clip`. Cuts a forward audio clip where the markers of its sample (a WAV file's cue points) play, as playback reaches them (the clip's offset, stretch and pitch, the sampler's pitch, tempo and loop, the song's tempo); each part's offset has it play on from its marker, and what plays before the first marker stays the first part. Refused when the sampler plays backwards or no marker plays inside the clip. Answers `clips` as `playlist.chop` does |
 | `playlist.stripSilence` | `clip`, `threshold?` (dB; -48), `min?` (milliseconds; 100). Answers `clips` and `removed` (0 when nothing was silent: no undo step) |
-| `playlist.setClip` | `offset` slides what a clip plays under it (slip editing) |
+| `playlist.setClip` | `start` moves the clip, then `len` moves its end: a reversed clip still plays what it did from its start, and grows no further than its sample. With `offset` or `untrimmed` too, a reversed clip takes any `len` as it is. `offset` slides what a clip plays under it (slip editing). `untrimmed` (`{lead, len}` in ticks, or null) is the whole backwards play that a trimmed reversed clip is a part of, begun `lead` ticks before it |
 | `playlist.stretchMode` | `open?` (toggles when omitted): dragging either edge of an audio clip stretches it instead of trimming (`view.arrange.stretch_mode`) |
 
 A stretched clip plays a copy made on a worker (an offline render — an export, a bounce — always has
@@ -472,7 +481,9 @@ its tests hand the app scripted devices. What an agent can drive anywhere:
   velocity curve (`linear`, `soft`, `hard`, `fixed` or `custom`; kept as `midi_velocity` in `options.get`).
   `points` (`[[struck, played], …]`, MIDI velocities 0–127) are what `custom` runs through, and
   given alone they make the curve custom: `{"port": "Keys", "points": [[32, 48], [96, 88]]}`;
-  `channel.bend {channel?, amount}` moves the pitch wheel (-1 to 1 of the channel's `bend_range`);
+  `channel.bend {channel?, amount}` moves the pitch wheel (-1 to 1 of the channel's `bend_range`;
+  while automation is recorded it writes the channel's pitch curve, as a linked `controller.input` writes its target's,
+  except on a hosted instrument, which is handed the wheel itself and gets no curve);
   `channel.pressure {channel?, key?, amount}` presses a held key, or every one (for a plugin instrument).
 - `record.import {path, tick?, track?, muted?, group?, insert?}` places a file as a take, as a host
   does once a take is written. Left out, `insert` is the one the track is linked to

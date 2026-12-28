@@ -209,6 +209,17 @@ impl State {
         }
     }
 
+    /// Whether the MIDI output still holds messages for their time.
+    pub fn midi_waiting(&self) -> bool {
+        self.midi_out.as_ref().is_some_and(|host| host.waiting())
+    }
+
+    /// Whether the MIDI output port the preferences pick is the one in place ([`apply_midi_output`]),
+    /// or there is no output host.
+    pub fn midi_output_in_place(&self) -> bool {
+        self.midi_out.is_none() || self.midi_out_applied.as_deref().is_some_and(prefs::midi_output_port_is)
+    }
+
     /// Sends messages to another MIDI output port, leaving the open one as it is.
     pub fn midi_send_to(&mut self, port: &str, messages: &[Vec<u8>]) -> Result<(), String> {
         self.midi_out.as_mut().map_or(Ok(()), |host| host.send_to(port, messages))
@@ -232,16 +243,19 @@ pub(crate) fn apply_midi_output(app: &mut LoopcraftApp, port: &str) {
     if app.settings.midi_out_applied.as_deref() == Some(port) {
         return;
     }
-    let Some(midi) = app.settings.midi_out.as_mut() else { return };
-    app.controllers.release_output_notes(midi.as_mut());
-    app.session.controllers.available_output = match midi.open(port) {
-        Ok(()) => midi.ports().into_iter().find(|name| !port.is_empty() && name == port),
-        Err(e) => {
-            app.status = format!("MIDI output: {e}");
-            None
-        }
-    };
-    app.settings.midi_out_applied = Some(port.to_owned());
+    // No audio callback starts the sync or sends its clock until the new port is in place and listed.
+    app.release_midi_notes();
+    if let Some(midi) = app.settings.midi_out.as_mut() {
+        app.session.controllers.available_output = match midi.open(port) {
+            Ok(()) => midi.ports().into_iter().find(|name| !port.is_empty() && name == port),
+            Err(e) => {
+                app.status = format!("MIDI output: {e}");
+                None
+            }
+        };
+        app.settings.midi_out_applied = Some(port.to_owned());
+    }
+    app.session.with_renderer(|r| r.pause_midi_sync(false));
 }
 
 /// Tone expiry, then once per prefs revision the autosave interval, the MIDI in and out opening
@@ -3306,6 +3320,69 @@ mod tests {
         app.exec("options.midiRemote", json!({"on": false}));
         play(&mut app, [0xE0, 0x7F, 0x7F]);
         assert_eq!(app.bent, Some((ch, 0)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_wheel_and_a_linked_mod_wheel_played_into_a_recording_song_write_their_curves() {
+        use loopcraft_project::Target;
+        let dir = sandbox("midi-wheels");
+        let ports = Ports::default();
+        let mut app = LoopcraftApp::new(loopcraft_engine::Session::default());
+        app.attach_midi_input(Box::new(ports.clone()));
+        let play = |app: &mut LoopcraftApp, message| {
+            ports.sent.borrow_mut().push(("Keys", message));
+            app.midi_input();
+        };
+        let hz = |app: &LoopcraftApp| {
+            app.session.with_renderer(|r| {
+                let mut out = vec![0.0; 44032];
+                out.chunks_mut(512).for_each(|block| r.render(block));
+                let left: Vec<f32> = out.iter().step_by(2).skip(2205).copied().collect();
+                left.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count() as f32 * r.sample_rate() / left.len() as f32
+            })
+        };
+        let near = |hz: f32, want: f32| (hz / want - 1.0).abs() < 0.03;
+        // The level of `target`'s curve where the song is now.
+        let curve = |app: &LoopcraftApp, target: &Target| {
+            let at = app.session.with_renderer(|r| r.pos_ticks()).floor();
+            app.session.project.automation.iter().find(|a| a.target == *target).and_then(|a| a.curve_at(at))
+        };
+        app.exec("options.set", json!({"midi_inputs": ["Keys"]}));
+        follow(&mut app);
+        app.exec("channel.add", json!({"kind": "fm"}));
+        let ch = app.session.channel;
+        let id = app.session.project.channels[ch].id;
+        app.exec("channel.param", json!({"param": "amount", "value": 0.0}));
+        app.exec("channel.settings", json!({"bend_range": 12}));
+        // An empty pattern over the song, which plays with Record armed and automation recorded.
+        app.exec("pattern.add", json!({}));
+        app.exec("playlist.addClip", json!({"pattern": app.session.pattern, "track": 0, "start": 0}));
+        app.exec("playlist.setClip", json!({"clip": 0, "len": 16 * 384}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("options.recordAutomation", json!({"on": true}));
+        app.exec("options.midiRemote", json!({"on": true}));
+        app.exec("controller.link", json!({"target": {"type": "channel-volume", "channel": id}, "cc": 1}));
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("transport.play", json!({}));
+
+        play(&mut app, [0x90, 69, 127]);
+        assert!(near(hz(&app), 440.0), "{}", hz(&app));
+        // All the way up: the 12 semitones are written into the channel's pitch curve (48 either
+        // way), and heard once, through it, not twice.
+        play(&mut app, [0xE0, 0x7F, 0x7F]);
+        let pitch = Target::ChannelPitch { channel: id };
+        assert!(curve(&app, &pitch).is_some_and(|level| (level - 0.625).abs() < 1e-3), "{:?}", curve(&app, &pitch));
+        assert!(near(hz(&app), 880.0), "{}", hz(&app));
+        play(&mut app, [0xE0, 0, 0x40]);
+        assert!(curve(&app, &pitch).is_some_and(|level| (level - 0.5).abs() < 1e-3), "back to the middle");
+        assert!(near(hz(&app), 440.0), "{}", hz(&app));
+        // The mod wheel, linked to the channel's volume, writes that curve.
+        play(&mut app, [0xB0, 1, 0]);
+        let volume = Target::ChannelVolume { channel: id };
+        assert_eq!((curve(&app, &volume), app.session.project.channels[ch].volume), (Some(0.0), 0.0));
+        play(&mut app, [0xB0, 1, 127]);
+        assert_eq!(curve(&app, &volume), Some(1.0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

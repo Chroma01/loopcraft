@@ -41,7 +41,11 @@ recording was checked against a scripted clock; what needs a device was not.
     and the Touch controller too) until it lifts. A recorded note lasts until then.
   - **Pitch wheel**: bends the selected channel by up to its **Bend range** (a channel setting, two
     semitones unless set) either way; it goes back to the middle when you select another channel.
-    A plugin instrument is handed the wheel and bends by its own range.
+    A plugin instrument is handed the wheel and bends by its own range. With **Options ▸ Record
+    automation** on, Record armed and the song playing in **song mode** (automation is not
+    recorded in pattern mode, though notes are), the wheel of a built-in instrument is
+    written into the channel's pitch curve ([Recording automation](automation.md#recording-automation));
+    a linked mod wheel writes the curve of what it is linked to.
   - The pedal and the wheel can be [linked to a parameter](automation.md#midi-controller-links)
     instead: while **Remote control** is on, a linked one moves its parameter and no longer holds or
     bends the notes. Taking over, it lets go of the keys the pedal held and of the bend.
@@ -232,10 +236,19 @@ forgets them.
 ## MIDI out and sync
 
 **Options ▸ MIDI settings** also picks an output port. **Options ▸ Enable MIDI output** sends the
-notes there once per UI frame, and **Options ▸ Enable MIDI master sync** sends clock, start, continue, stop and the
-song position whenever you move the playhead. **Options ▸ Send MIDI time code** sends MIDI time
-code (25 frames a second unless `options.midiTimecode` is given 24 or 30), with a full frame on
-every locate. Both are timed on a thread of their own, so the clock leaves evenly spaced.
+notes there, and **Options ▸ Enable MIDI master sync** sends clock, start, continue, stop and the
+song position: on Play, and when you move the playhead while it plays (or a jump or skip marker
+moves it, after a stop at the marker's sample), a song position and a continue (a start, from
+the top) go out at the next sixteenth note, then the clock, 24 to the quarter note, through loops
+without a gap. Moving the playhead while stopped sends the song position alone. A note ends where its sound does, also when a cut group or the polyphony limit
+cuts it short; a note that ends where the next one on its key starts is let go first. The notes and the clock are placed by the audio
+engine at the exact sample they fall on, not at the start of the audio buffer they are in, and
+leave as that sample is heard: the app holds each one until its moment (the MIDI library it uses
+takes no timestamps, so the system's timer decides how close: well under a millisecond on Linux
+and macOS, about one on Windows). With no sound card open (a headless run) they go out once a
+screen frame instead. **Options ▸ Send MIDI time code** sends MIDI time code (25 frames a second
+unless `options.midiTimecode` is given 24 or 30), with a full frame on every locate, timed on a
+thread of its own.
 
 **Program change**, in the same settings, switches the sound of the instrument on the output port:
 set its MIDI channel, the bank (**Bank MSB** and **Bank LSB**, controllers 0 and 32, each off
@@ -271,4 +284,5 @@ It listens on the MIDI inputs switched on in the settings.
   to a frame late. Controller knobs, and a linked pedal or wheel, are handled by
   [controller links](automation.md#midi-controller-links).
 - A VST3 instrument is not handed channel pressure or the pitch wheel.
-- MIDI output is timed by the screen frame, not the sample.
+- MIDI output notes are the song's: notes you play live are not sent on. When the output queue
+  is full, note starts and clock ticks are dropped first; a note's end and stop are kept.
