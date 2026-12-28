@@ -1492,22 +1492,26 @@ impl LoopcraftApp {
         self.session.live.recording_pass() && (!self.next_lap.is_empty() || self.held.iter().any(|HeldKey(_, _, start, ..)| start.is_some()))
     }
 
-    /// Takes into the project all work that is not in it yet: that of a take under way, and what
-    /// plugins' own editors changed. Whatever asks about unsaved work does so first.
+    /// Takes into the project all work that is not in it yet. Whatever asks about unsaved work does
+    /// so first.
     fn take_in_work(&mut self) {
-        self.end_unwritten_takes();
+        self.finish_work_under_way();
         self.session.take_in_plugin_edits();
     }
 
-    /// Ends the takes with work the project does not have yet: audio, a performance, and notes
-    /// still to finish.
-    fn end_unwritten_takes(&mut self) {
+    /// Finishes what the project has only once it ends: takes of audio, of a performance and of
+    /// notes, and the edits of the audio editor.
+    fn finish_work_under_way(&mut self) {
         self.end_take();
         if self.session.perform.take.is_some() {
             self.exec("perform.record", json!({"on": false}));
         }
         if self.notes_to_finish() {
             self.end_note_take();
+        }
+        // Edits that could not be written stay in the editor, and are unsaved work there.
+        if self.session.editor_pending() && self.exec("audio.commit", json!({})).is_none() {
+            self.session.dirty = true;
         }
     }
 
@@ -4537,7 +4541,11 @@ mod tests {
         rig::turn_knob(&path, 1);
         let mut project = Project::default();
         project.channels[0].plugin = Plugin::of_hosted(Hosted { id: rig::KEPT.into(), path, name: "Kept".into(), ..Hosted::default() }, true);
-        let mut rig = rig::Rig::hosted(Session::new(project), 1.0 / 60.0, |mut app| {
+        let sampler = Plugin { sample: "pad.wav".into(), ..Plugin::new(loopcraft_project::PluginKind::Sampler) };
+        project.channels.push(loopcraft_project::Channel { plugin: sampler, ..Default::default() });
+        let mut session = Session::new(project);
+        session.add_sample("pad.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![vec![0.5; 800]] });
+        let mut rig = rig::Rig::hosted(session, 1.0 / 60.0, |mut app| {
             app.attach_audio_recorder(Box::new(Input(true, Default::default(), None)));
             app.attach_plugin_host(Box::new(Idles(Default::default())));
             app.with_recovery()
@@ -4562,17 +4570,18 @@ mod tests {
     type Work = (&'static str, fn(&mut rig::Rig), fn(&loopcraft_project::Project) -> bool);
 
     /// Every kind there is, on the project of [`with_plugin_editor`]. A new one belongs here.
-    const WORK: [Work; 5] = [
+    const WORK: [Work; 6] = [
         ("an edit", |rig| _ = rig.run("transport.tempo", json!({"bpm": 135})), |project| project.tempo == 135.0),
         ("a plugin's own editor", |rig| turn_knob(rig, 2), |project| project.hosted().any(|plugin| plugin.state_bytes() == [2])),
         ("an audio take", begin_take, |project| project.clips.iter().any(|clip| matches!(clip.source, loopcraft_project::ClipSource::Audio { .. }))),
         ("a note still held", hold_note, |project| project.patterns[0].notes.values().flatten().any(|note| note.key == 60)),
         ("a performance", perform, |project| project.clips.len() == 2),
+        ("an edit of a sample, not applied", edit_sample, |project| project.channels.last().unwrap().plugin.sample.contains("pad edit ")),
     ];
 
-    /// Those of them that a take still running has.
-    fn is_take(kind: &str) -> bool {
-        ["an audio take", "a note still held", "a performance"].contains(&kind)
+    /// Whether the project has it only once it ends, so that a save alone does not keep it.
+    fn is_under_way(kind: &str) -> bool {
+        !["an edit", "a plugin's own editor"].contains(&kind)
     }
 
     /// Every kind of unsaved work, in every order with the question about it. Work that came after
@@ -4668,6 +4677,14 @@ mod tests {
         assert!(!written && rig.app().notes_to_finish(), "it is written when it ends");
     }
 
+    /// Reverses a sample in the audio editor, and leaves that there.
+    fn edit_sample(rig: &mut rig::Rig) {
+        let channel = rig.app().session.project.channels.len() - 1;
+        rig.run("audio.edit", json!({"channel": channel}));
+        rig.run("audio.op", json!({"op": "reverse"}));
+        assert!(rig.app().session.editor_pending());
+    }
+
     /// Performs the project's clip, and records that.
     fn perform(rig: &mut rig::Rig) {
         rig.run("transport.mode", json!({"mode": "song"}));
@@ -4758,7 +4775,52 @@ mod tests {
                     rig.click("confirm.dontSave");
                 }
             }
+            eframe::App::on_exit(rig.h.state_mut());
+            assert!(loopcraft_engine::autosave::recovery().is_none(), "{command}: it was let go");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Edits that can't be written are asked about, and stay in the editor when that is cancelled.
+    #[test]
+    fn an_edit_of_a_sample_that_cannot_be_applied_is_asked_about() {
+        let dir = rig::sandbox("unapplied");
+        let mut rig = with_plugin_editor(&dir);
+        std::fs::write(dir.join("recordings"), "no folder").unwrap();
+        edit_sample(&mut rig);
+        for answer in ["confirm.cancel", "confirm.dontSave"] {
+            assert!(rig.app().session.editor_pending());
+            rig.h.state_mut().invoke("file.new");
+            rig.frames(3);
+            rig.click(answer);
+            rig.frames(3);
+        }
+        assert!(!rig.has("confirm.save") && !rig.app().session.editor_pending() && rig.app().session.path.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What was asked about plugins before a save says nothing about what they change after it.
+    #[test]
+    fn a_plugin_turned_in_the_chooser_after_a_save_is_asked_about() {
+        use craft::host::{Files, Picked, ScriptedFiles};
+        let dir = rig::sandbox("turned-twice");
+        let mut rig = with_plugin_editor(&dir);
+        let other = dir.join("other.loopproj");
+        Session::default().execute("file.save", &json!({"path": other.to_string_lossy()})).unwrap();
+        let files = Arc::new(ScriptedFiles::held());
+        rig.h.state_mut().attach_files(files.clone());
+        rig.run("transport.tempo", json!({"bpm": 133}));
+        rig.h.state_mut().invoke("file.open");
+        rig.frames(3);
+        turn_knob(&mut rig, 2);
+        for answer in ["confirm.dontSave", "confirm.save"] {
+            rig.click(answer);
+            rig.frames(3);
+        }
+        turn_knob(&mut rig, 3);
+        files.answer_next(Picked::Paths(vec![other])).unwrap();
+        rig.frames(3);
+        assert!(rig.has("confirm.save"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -4889,14 +4951,14 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Save keeps what was changed meanwhile, but not a take that is still being recorded.
+    /// Save keeps what was changed meanwhile, but not what is still under way.
     #[test]
     fn work_done_while_the_question_is_up_is_asked_about_unless_it_was_saved() {
         let dir = rig::sandbox("work-in-question");
         for command in ["file.exit", "file.new"] {
             for (kind, change, _) in WORK {
                 for answer in ["confirm.save", "confirm.dontSave"] {
-                    let (case, asked) = (format!("{command}, {kind}, {answer}"), answer == "confirm.dontSave" || is_take(kind));
+                    let (case, asked) = (format!("{command}, {kind}, {answer}"), answer == "confirm.dontSave" || is_under_way(kind));
                     let mut rig = with_plugin_editor(&dir);
                     rig.run("transport.tempo", json!({"bpm": 133}));
                     rig.h.state_mut().invoke(command);

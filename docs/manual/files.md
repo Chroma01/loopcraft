@@ -30,7 +30,8 @@ unless the save was cancelled or failed), **Don't save** or **Cancel**. A save t
 plugin whose current settings it could not keep) stops there instead: the project stays open, saved,
 with the warning in the hint bar, and choosing the command again goes ahead. This is so whether
 Save writes in place or first asks where. A take still being recorded ends before the question and
-counts as a change, also a note whose key is still down.
+counts as a change, also a note whose key is still down. Edits in the
+[audio editor](audio-editor.md) are applied before it, as when you close the editor.
 
 **Options ▸ General settings ▸ Reopen last project** starts LoopCraft on the project you last
 opened or saved instead of a new one (off unless you switch it on; a project given on the command

@@ -267,13 +267,14 @@ fn work_let_go(app: &LoopcraftApp) -> bool {
 pub(crate) fn settle_recovery(app: &mut LoopcraftApp) {
     // First all that is not in the project yet, so that what came after the answer changes the
     // revision. After an answer, what goes on by itself is no work to keep: the end of a take with
-    // nothing played that waits for it, and the automation of a plugin while the song plays.
-    let (asked, playing) = (work_let_go(app), app.transport.playing);
-    app.end_unwritten_takes();
+    // nothing played that waits for it, and a plugin that changes without the user.
+    let asked = work_let_go(app);
+    let plugins_move = app.transport.playing || app.pending.plugins_asked_at.is_some();
+    app.finish_work_under_way();
     if !asked {
         app.end_note_take();
     }
-    let unkept = if asked && playing { Vec::new() } else { app.session.take_in_plugin_edits() };
+    let unkept = if asked && plugins_move { Vec::new() } else { app.session.take_in_plugin_edits() };
     if work_let_go(app) || !app.session.dirty {
         app.session.clear_autosave();
     } else if let Err(e) = app.session.autosave() {
@@ -444,6 +445,7 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
             (Some(CloseAnswer::Save), Some((id, params))) => {
                 // What the save says, and only that, is in the hint bar once it has run.
                 app.status.clear();
+                app.pending.plugins_asked_at = None;
                 app.invoke("file.save");
                 // A save that asks for its path goes on once the pick has saved; a failed save stays put.
                 if app.session.dirty {
@@ -603,7 +605,7 @@ fn answer_pick(app: &mut LoopcraftApp, ui: &Ui) {
 /// while the question or the pick was up is.
 fn after_saved(app: &mut LoopcraftApp, id: &str, params: Value) {
     if app.status.is_empty() {
-        app.end_unwritten_takes();
+        app.finish_work_under_way();
         app.pending.confirmed = !app.session.dirty;
         app.invoke_with(id, params);
     } else {
@@ -628,7 +630,7 @@ fn go_on(app: &mut LoopcraftApp, id: &str, params: Value, let_go: u64) {
 /// changed is asked about only once more: one that automation moves, or whose settings never read
 /// the same, would bring the question up for ever.
 fn is_still_let_go(app: &mut LoopcraftApp, let_go: u64) -> bool {
-    app.end_unwritten_takes();
+    app.finish_work_under_way();
     let without_plugins = app.session.revision;
     app.session.take_in_plugin_edits();
     if app.session.revision == without_plugins {
