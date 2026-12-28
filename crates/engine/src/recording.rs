@@ -852,6 +852,9 @@ impl Session {
             return Err(format!("the take was recorded from input {} of {channels}", inputs.0 + 1));
         }
         let (whole, rate) = (capture.frames(), f64::from(capture.rate.max(1)));
+        // The project loads the whole file a clip plays (every input, at the rate it was captured
+        // at), no more of it than a file decodes to: a longer capture is left as it was recorded.
+        loopcraft_audiofile::check_size(whole, channels as u64).map_err(|e| format!("{e}: its capture is more than the project loads from one file"))?;
         // (What came off the head of the take as read back before it was given: a wait for the first sound.)
         let head = capture.read_frames.saturating_sub(given as u64);
         let read = |frame: usize| (frame.saturating_sub(pad).saturating_add(late) as u64).saturating_add(head);
@@ -1724,6 +1727,17 @@ mod tests {
         }
     }
 
+    /// `capture`, read back, made `frames` frames long, as though it had been recorded for that
+    /// long: its header says so, and what follows what was written is silence (sparse: no disk).
+    #[cfg(unix)]
+    fn lengthen(capture: &mut TakeFile, frames: u64) {
+        capture.samples = frames * u64::from(capture.channels);
+        let bytes = capture.samples * 4;
+        let mut file = std::fs::OpenOptions::new().write(true).open(capture.path()).unwrap();
+        file.set_len(WAV_HEAD + bytes).unwrap();
+        file.write_all(&float_wav_head(capture.channels, capture.rate, u32::try_from(bytes).unwrap())).unwrap();
+    }
+
     /// A take with no room for a file of its own whose capture is too large to read whole (more
     /// inputs than the take was made of, for a long time) is placed all the same, and plays from the
     /// project opened again in a session of its own: it is decoded as it is read.
@@ -1732,11 +1746,13 @@ mod tests {
     fn a_capture_too_large_to_read_whole_is_placed_and_plays_again_when_opened() {
         let (mut s, dir) = session("noroom-vast");
         let mut capture = s.take_file().unwrap();
-        capture.begin(1, 48000);
-        capture.write(&[0.5; 4800]);
-        let audio = capture.read().unwrap();
-        // (Sparse: a byte past the limit, for no disk.)
-        std::fs::OpenOptions::new().write(true).open(capture.path()).unwrap().set_len(crate::MAX_FILE_BYTES + 1).unwrap();
+        capture.begin(3, 48000);
+        capture.write(&[0.5; 4800 * 3]);
+        let read = capture.read().unwrap();
+        let audio = AudioBuffer { sample_rate: 48000, channels: read.channels[..2].to_vec() };
+        // (A frame past the limit, and the header says so.)
+        lengthen(&mut capture, crate::MAX_FILE_BYTES / 12 + 1);
+        assert!(std::fs::metadata(capture.path()).unwrap().len() > crate::MAX_FILE_BYTES);
         let recordings = capture.path().parent().unwrap().to_path_buf();
         let refused = refuse_new_files(&recordings, true);
         let committed = s.commit_captured_take(audio, 0, &Take::default(), &mut capture);
@@ -1755,6 +1771,40 @@ mod tests {
             let loud = |song: &AudioBuffer| song.channels.iter().flatten().filter(|x| x.abs() > 0.1).count();
             assert!(loud(&now) > 4000, "the take plays");
             assert_eq!(loud(&again), loud(&now), "the project opened again plays the take as it did");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A take with no room for a file of its own, captured at a rate above the one it is kept at
+    /// for longer than a file the project loads holds at that rate (though within the longest take
+    /// at the rate it is kept at): it is not placed, and its capture is left as it was recorded.
+    #[cfg(unix)]
+    #[test]
+    fn a_capture_longer_than_the_project_loads_is_left_as_recorded() {
+        let (mut s, dir) = session("noroom-long");
+        let mut capture = s.take_file().unwrap();
+        capture.begin(2, 96000);
+        capture.write(&[0.5; 4800 * 2]);
+        let audio = capture.read().unwrap();
+        let frames = loopcraft_audiofile::MAX_FRAMES as u64 + 1;
+        assert!(frames as f64 / 96000.0 < longest_take_secs(48000.0), "a take the recorder keeps");
+        lengthen(&mut capture, frames);
+        let head = |at: &Path| {
+            let mut head = [0u8; 64];
+            std::fs::File::open(at).unwrap().read_exact(&mut head).unwrap();
+            (head, std::fs::metadata(at).unwrap().len())
+        };
+        let (at, raw) = (capture.path().to_path_buf(), head(capture.path()));
+        let recordings = at.parent().unwrap().to_path_buf();
+        let refused = refuse_new_files(&recordings, true);
+        let committed = s.commit_captured_take(audio, 0, &Take { rate: 48000, ..Take::default() }, &mut capture);
+        let handed = capture.handed_over();
+        let kept = capture.keep();
+        refuse_new_files(&recordings, false);
+        if refused {
+            assert!(matches!(committed, Err(Error::Io(_))), "the take is not placed: {committed:?}");
+            assert!(!handed && s.project.clips.is_empty());
+            assert!(kept == at.to_str().unwrap() && head(&at) == raw, "the capture is as it was recorded, where it was");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -228,10 +228,11 @@ the hint bar says why. If there is no room to keep it as its own file, the proje
 unfinished one as it was recorded (each pass of a loop recording a clip of its own part of it); none
 of its audio is written again, and the hint bar says so, and where it is. Played that way, a take
 starts on a tick (up to a tick early with a negative recording offset), plays only the inputs you
-chose, and is not corrected for an output outage. However large the unfinished file is (one of
-many inputs, recorded for a long time, can be over 2 GB), the project loads it, also when it is
-opened again. Where even that cannot be done, the unfinished one stays where it is
-and the hint bar says where.
+chose, and is not corrected for an output outage. An unfinished file over 2 GB (one of many inputs,
+recorded for a long time) is loaded too, also when the project is opened again. The project loads
+all of it, every input at the rate it was recorded at, so it plays only an unfinished file of at
+most 268,435,456 frames (about 46 minutes at 96 kHz) and 2^30 samples across its inputs. Where even
+that cannot be done, the unfinished one stays where it is and the hint bar says where.
 
 ## The score log
 
