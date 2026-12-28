@@ -1093,6 +1093,14 @@ mod tests {
         assert!(format!("{err:?}").contains("pitch"), "it says why: {err:?}");
         assert_eq!(s.project.clips, before.clips);
         assert_eq!(s.project.automation, before.automation);
+        // Space put in at 96 moves both parts from 96 to 144, where the curve has the step behind it.
+        let err = s.execute("playlist.insertSpace", &json!({"tick": 96, "len": 48})).expect_err("refused");
+        assert!(format!("{err:?}").contains("pitch"), "it says why: {err:?}");
+        assert_eq!(s.project.clips, before.clips);
+        assert_eq!(s.project.automation, before.automation);
+        // Time taken out from 120 to its end leaves no part to start the bend: only the part the clip starts with.
+        run(&mut s, "playlist.deleteTime", json!({"start": 120, "end": 192}));
+        assert!(s.project.clips.iter().any(|c| c.audio.reversed && c.start == 0 && c.end() == 120), "{:?}", s.project.clips);
     }
 
     #[test]

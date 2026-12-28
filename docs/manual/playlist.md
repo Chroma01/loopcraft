@@ -489,7 +489,8 @@ table is under [Keyboard and screen readers](interface.md#keyboard-and-screen-re
   pitch LFO, off or play the clip forwards to cut it; time edits that only move it still work.
   A cut is also refused where automation would have a part sound where the clip is silent. Each
   part is checked with the automation as the cut leaves it, so a curve cut with the clip counts
-  from where its own part starts.
+  from where its own part starts. Time edits (insert space, delete or cut time, paste time) are
+  checked the same way, where the edit leaves each part; a part the edit takes out is not checked.
   Once its start is trimmed it remembers what it was trimmed from, and can be cut anywhere unless
   its sampler moves its pitch: each cut makes two parts, also where it goes round its loop or
   falls silent.
