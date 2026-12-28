@@ -140,8 +140,9 @@ pub(crate) struct Pending {
     /// The command that closes the project renders still run for.
     jobs: Option<(String, Value)>,
     /// The save (`preset.save` or `file.saveAsTemplate`) and its parameters while the user is asked
-    /// whether to replace their preset or template of that name, with the project open then.
-    replace: Option<(&'static str, Value, std::sync::Arc<loopcraft_project::Project>)>,
+    /// whether to replace their preset or template of that name, with the project open then and,
+    /// for a template, the file asked about, extension and all.
+    replace: Option<(&'static str, Value, std::sync::Arc<loopcraft_project::Project>, Option<String>)>,
     /// The command the open prompt runs with the typed `name`.
     prompt: Option<(&'static str, Value)>,
     /// The pick asked for since the last pass, sent through the frame's host by [`show`].
@@ -380,12 +381,16 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
             set_param(&mut params, "name", json!(text.trim()));
             // Saving over a preset or a template of one's own is asked about first.
             let replaces = match command {
-                "preset.save" => replaces_preset(app, &params).then(|| params["name"].as_str().unwrap_or_default().to_owned()),
-                "file.saveAsTemplate" => params["name"].as_str().filter(|name| !name.is_empty()).and_then(loopcraft_engine::bounce::template_taken),
+                "preset.save" => replaces_preset(app, &params).then(|| (params["name"].as_str().unwrap_or_default().to_owned(), None)),
+                "file.saveAsTemplate" => params["name"]
+                    .as_str()
+                    .filter(|name| !name.is_empty())
+                    .and_then(loopcraft_engine::bounce::template_file_taken)
+                    .map(|file| (file.rsplit_once('.').map_or(file.as_str(), |(stem, _)| stem).to_owned(), Some(file))),
                 _ => None,
             };
             match replaces {
-                Some(shown) => ask_replace(app, command, params, shown),
+                Some((shown, file)) => ask_replace(app, command, params, shown, file),
                 None => drop(app.exec(command, params)),
             }
         }
@@ -421,20 +426,19 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
             }
             // A template is replaced only when the command is told to, and only with the project
             // that was open when the user was asked; a preset's save replaces as it is.
-            (Some(PromptChoice::Proceed), None, Some((command, _, asked)))
+            (Some(PromptChoice::Proceed), None, Some((command, _, asked, _)))
                 if command == "file.saveAsTemplate" && !std::sync::Arc::ptr_eq(&asked, &app.session.project) =>
             {
                 app.status = "The project changed while you were asked: the template was not saved".into();
             }
-            // The template it named went while it asked: it is not made anew, and one spelled
-            // otherwise is not replaced.
-            (Some(PromptChoice::Proceed), None, Some((command, params, _)))
-                if command == "file.saveAsTemplate"
-                    && params["name"].as_str().is_some_and(|name| loopcraft_engine::bounce::template_taken(name).as_deref() != Some(name)) =>
+            // The file it named went while it asked: it is not made anew, and one spelled otherwise
+            // (`Mixing.loopproj` for `Mixing.LOOPPROJ`) is not replaced.
+            (Some(PromptChoice::Proceed), None, Some((command, params, _, file)))
+                if command == "file.saveAsTemplate" && params["name"].as_str().map(loopcraft_engine::bounce::template_file_taken).as_ref() != Some(&file) =>
             {
                 app.status = "The template you were asked about is gone: the template was not saved".into();
             }
-            (Some(PromptChoice::Proceed), None, Some((command, mut params, _))) => {
+            (Some(PromptChoice::Proceed), None, Some((command, mut params, _, _))) => {
                 if command == "file.saveAsTemplate" {
                     set_param(&mut params, "replace", json!(true));
                 }
@@ -454,8 +458,8 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
 }
 
 /// Asks before `command` (`preset.save` or `file.saveAsTemplate`) with `params` replaces a preset
-/// or a template the user has, named `name` as it is spelled.
-fn ask_replace(app: &mut LoopcraftApp, command: &'static str, mut params: Value, name: String) {
+/// or a template the user has, named `name` as it is spelled (and kept in `file`, for a template).
+fn ask_replace(app: &mut LoopcraftApp, command: &'static str, mut params: Value, name: String, file: Option<String>) {
     let (text, title) = if command == "file.saveAsTemplate" {
         // Replace replaces the template named here, as it is spelled, and no other.
         set_param(&mut params, "name", json!(name));
@@ -471,7 +475,7 @@ fn ask_replace(app: &mut LoopcraftApp, command: &'static str, mut params: Value,
         .answer_key(PromptChoice::Proceed, "replace")
         .answer_key(PromptChoice::Cancel, "cancel");
     app.dialogs.open(prompt);
-    (app.pending.replace, app.pending.jobs) = (Some((command, params, app.session.project.clone())), None);
+    (app.pending.replace, app.pending.jobs) = (Some((command, params, app.session.project.clone(), file)), None);
 }
 
 /// Whether `preset.save` with these parameters would replace a preset the user has.

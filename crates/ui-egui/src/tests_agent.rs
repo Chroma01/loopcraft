@@ -932,6 +932,37 @@ fn replace_writes_a_template_spelled_with_a_decomposed_accent_in_its_own_file() 
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Guards Replace being bound to the file it asked about, extension and all: where case is ignored
+/// (NTFS, APFS), `Mixing.LOOPPROJ` going and another project coming at `Mixing.loopproj` while it
+/// asks is not that file, and is left alone.
+#[test]
+fn replace_leaves_alone_a_file_that_came_under_another_extension_case_while_it_asked() {
+    use loopcraft_engine::{PROJECT_EXTENSION, bounce};
+    let dir = sandbox("template-extension");
+    let mut rig = rig(bare());
+    let templates = dir.join("templates");
+    let (upper, lower) = (templates.join(format!("Mixing.{}", PROJECT_EXTENSION.to_uppercase())), templates.join(format!("Mixing.{PROJECT_EXTENSION}")));
+    rig.run("transport.tempo", json!({"bpm": 87}));
+    rig.run("file.saveAsTemplate", json!({"name": "Mixing"}));
+    std::fs::rename(&lower, &upper).unwrap();
+    // Only where the two spellings are one file: elsewhere `Mixing.LOOPPROJ` is no template.
+    if lower.exists() {
+        rig.run("transport.tempo", json!({"bpm": 120}));
+        choose(&mut rig, &["menu.file", "menu.file.saveAsTemplate"]);
+        rig.text("mixing");
+        rig.key("Enter");
+        assert!(rig.has("confirm.replace"), "{}", rig.app().status);
+        std::fs::remove_file(&upper).unwrap();
+        let arrived = serde_json::to_vec(&loopcraft_project::Project { tempo: 140.0, ..Default::default() }).unwrap();
+        std::fs::write(&lower, &arrived).unwrap();
+        rig.click("confirm.replace");
+        assert_eq!(std::fs::read(&lower).unwrap(), arrived, "{}", rig.app().status);
+        assert!(rig.app().status.contains("not saved"), "{}", rig.app().status);
+        assert_eq!(bounce::templates(), vec!["Mixing".to_string()]);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The names a screen reader reads for the controls keyed `key`.
 fn names(rig: &Rig, key: &str) -> Vec<String> {
     let tree = rig.tree();
