@@ -983,32 +983,33 @@ impl LoopcraftApp {
         let (waited, stopped, saved) = (std::mem::take(&mut self.waited), recorder.stop(), loopcraft_engine::prefs::stored());
         let kept = stopped.and_then(|mut file| {
             let committed = file.read().and_then(|audio| {
+                let input = recording::picked(audio.channels.len(), saved.input_channel as usize, saved.input_stereo);
                 let audio = recording::chosen(audio, saved.input_channel as usize, saved.input_stereo, saved.mono_files);
-                let (start, take) = self.take_plan(pos, audio.sample_rate, waited);
-                // (With no room on the disk for the take's own file, it is kept in the one it was captured into.)
+                let (start, mut take) = self.take_plan(pos, audio.sample_rate, waited);
+                take.input = input;
+                // (With no room on the disk for the take's own file, the project plays the one it was captured into.)
                 self.session.commit_captured_take(if waited { heard(audio) } else { audio }, start, &take, &mut file)
             });
             match committed {
-                // (Where the take is kept is the file the playlist took, not the one it was captured into.)
-                Ok(out) => Ok(file.trouble().map(|trouble| match out["path"].as_str() {
-                    Some(path) => format!("{trouble}, in {path}"),
-                    None => trouble.to_string(),
-                })),
+                // (Where the take is kept is the file the playlist took; played from the one it was
+                // captured into, the notice says so, and what that leaves out.)
+                Ok(out) => Ok(match (file.trouble(), out["notice"].as_str()) {
+                    (Some(trouble), Some(notice)) => Some(format!("{trouble}. {notice}")),
+                    (Some(trouble), None) => Some(out["path"].as_str().map_or_else(|| trouble.to_string(), |path| format!("{trouble}, in {path}"))),
+                    (None, notice) => notice.map(str::to_string),
+                }),
                 // Kept it could not be for want of disk: what was recorded stays where it is.
                 Err(loopcraft_engine::Error::Io(e)) if file.frames() > 0 => {
                     // (What a full disk cut the take short to is told too.)
                     let trouble = file.trouble().map_or_else(String::new, |trouble| format!("{trouble}. "));
-                    let kept =
-                        if file.spoilt() { "What is left of the take, not as it was recorded, is in" } else { "The take is kept as it was recorded, in" };
-                    Err(format!("{trouble}{e}. {kept} {}", file.keep()))
+                    Err(format!("{trouble}{e}. The take is kept as it was recorded, in {}", file.keep()))
                 }
                 // Nor is what a full disk left of it let go when the playlist cannot take it (too
                 // short for the latency, or over before the punch region): it may be all there is.
-                // Nor one already written over the file it was captured into: that file stays, said where.
+                // Nor one the project was to play as it was recorded: that file stays, said where.
                 Err(e) if (file.cut_short() || file.handed_over()) && file.frames() > 0 => {
                     let trouble = file.trouble().map_or_else(String::new, |trouble| format!("{trouble}. "));
-                    let kept = if file.handed_over() { "The take is kept in" } else { "The take is kept as it was recorded, in" };
-                    Err(format!("{trouble}{e}. {kept} {}", file.keep()))
+                    Err(format!("{trouble}{e}. The take is kept as it was recorded, in {}", file.keep()))
                 }
                 // (A take the disk left empty is still told why.)
                 Err(e) => Err(file.trouble().map_or_else(|| e.to_string(), |trouble| format!("{e}: {trouble}"))),
