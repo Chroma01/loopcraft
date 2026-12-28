@@ -289,21 +289,23 @@ impl Session {
         if self.shown_editors.is_empty() {
             return Vec::new();
         }
-        let (before, counted) = (self.project.clone(), self.unkept_editors.clone());
         let mut unkept = crate::hosting::store_states(self);
-        if self.edited_in_plugins(&before) || !self.unkept_editors.is_subset(&counted) {
+        // The timed copy can have taken some in before.
+        if std::mem::take(&mut self.uncounted_edits) {
             self.revision += 1;
         }
         unkept.retain(|(uid, _)| self.shown_editors.contains(uid));
         crate::hosting::too_large_warnings(&self.project, &unkept, "project")
     }
 
-    /// The project took in the state of its plugins, which was that of `before`. No revision: a drag
-    /// under way goes by that, and the timed copy takes them in too.
+    /// The project took in the state of its plugins, which was that of `before`. No revision yet: a
+    /// drag under way goes by that, and the timed copy takes them in too.
     pub(crate) fn plugin_states_changed(&mut self, before: &Project) {
         // The recovery copy has the states of before.
         self.autosaved = None;
-        self.dirty |= self.edited_in_plugins(before);
+        if self.edited_in_plugins(before) {
+            self.edited_in_a_plugin();
+        }
     }
 
     /// The plugins `unkept` did not give their settings. Of one whose editor was shown they may have
@@ -311,7 +313,13 @@ impl Session {
     pub(crate) fn plugin_states_unkept(&mut self, unkept: &[(u64, Unkept)]) {
         let unkept = unkept.iter().map(|(uid, _)| *uid).filter(|uid| self.shown_editors.contains(uid)).collect();
         let counted = std::mem::replace(&mut self.unkept_editors, unkept);
-        self.dirty |= !self.unkept_editors.is_subset(&counted);
+        if !self.unkept_editors.is_subset(&counted) {
+            self.edited_in_a_plugin();
+        }
+    }
+
+    fn edited_in_a_plugin(&mut self) {
+        (self.dirty, self.uncounted_edits) = (true, true);
     }
 
     /// Whether a plugin's state is another than in `before`, and its own editor was shown. The state

@@ -4674,10 +4674,17 @@ mod tests {
         other.execute("file.save", &json!({"path": path("other.loopproj")})).unwrap();
         other.execute("file.exportZip", &json!({"path": path("other.zip")})).unwrap();
         type Change = fn(&mut rig::Rig);
-        let changes: [(&str, Option<Change>); 4] = [
+        let changes: [(&str, Option<Change>); 5] = [
             ("nothing", None),
             ("an edit", Some(|rig| _ = rig.run("transport.tempo", json!({"bpm": 135})))),
             ("a plugin's own editor", Some(|rig| turn_knob(rig, 2))),
+            (
+                "a plugin's own editor, and the timed copy",
+                Some(|rig| {
+                    turn_knob(rig, 2);
+                    rig.h.state_mut().session.autosave().unwrap();
+                }),
+            ),
             ("an audio take", Some(begin_take)),
         ];
         for (command, file) in [("file.open", "other.loopproj"), ("file.openZip", "other.zip")] {
@@ -4783,21 +4790,28 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Save keeps an edit done meanwhile, but not a take that is still being recorded.
     #[test]
-    fn an_audio_take_begun_while_the_question_was_up_is_asked_about_after_the_answer() {
-        let dir = rig::sandbox("take-in-question");
+    fn work_done_while_the_question_is_up_is_asked_about_unless_it_was_saved() {
+        type Case = (&'static str, fn(&mut rig::Rig), &'static str, bool);
+        let cases: [Case; 4] = [
+            ("an edit", |rig| _ = rig.run("transport.tempo", json!({"bpm": 135})), "confirm.save", false),
+            ("an edit", |rig| _ = rig.run("transport.tempo", json!({"bpm": 135})), "confirm.dontSave", true),
+            ("an audio take", begin_take, "confirm.save", true),
+            ("an audio take", begin_take, "confirm.dontSave", true),
+        ];
+        let dir = rig::sandbox("work-in-question");
         for command in ["file.exit", "file.new"] {
-            for answer in ["confirm.save", "confirm.dontSave"] {
+            for (what, change, answer, asked) in cases {
                 let mut rig = with_plugin_editor(&dir);
                 rig.run("transport.tempo", json!({"bpm": 133}));
                 rig.h.state_mut().invoke(command);
                 rig.frames(3);
-                begin_take(&mut rig);
+                change(&mut rig);
                 rig.click(answer);
                 rig.frames(3);
-                let app = rig.app();
-                assert!(app.take.is_none() && app.session.dirty && app.session.path.is_some(), "{command}, {answer}");
-                assert!(rig.has("confirm.save"), "{command}, {answer}: {:?}", rig.keys("confirm"));
+                assert_eq!(rig.has("confirm.save"), asked, "{command}, {what}, {answer}: {}", rig.app().status);
+                assert!(!asked || rig.app().session.dirty && rig.app().take.is_none(), "{command}, {what}, {answer}: nothing is lost");
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();

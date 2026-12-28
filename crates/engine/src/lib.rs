@@ -472,6 +472,8 @@ pub struct Session {
     pub(crate) shown_editors: std::collections::BTreeSet<u64>,
     /// Those of them that could not give their settings, which was counted as unsaved work.
     pub(crate) unkept_editors: std::collections::BTreeSet<u64>,
+    /// Whether plugins' own editors changed something that made no revision yet.
+    pub(crate) uncounted_edits: bool,
     /// Notes cut or copied in the piano roll.
     pub(crate) clipboard: Vec<loopcraft_project::Note>,
     /// The steps of a channel rack row taken by `step.copyRow`.
@@ -560,6 +562,7 @@ impl Session {
             stale_copies: Vec::new(),
             shown_editors: std::collections::BTreeSet::new(),
             unkept_editors: std::collections::BTreeSet::new(),
+            uncounted_edits: false,
             clipboard: Vec::new(),
             steps: None,
             clips: arrange::Clipboard::default(),

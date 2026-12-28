@@ -134,6 +134,8 @@ pub(crate) enum Then {
 pub(crate) struct Pending {
     /// The command (with its parameters) that unsaved work stands in the way of.
     unsaved: Option<(String, Value)>,
+    /// The revision that question is about.
+    asked_at: u64,
     /// The command that waits for Save to leave the project clean: a save that asks for its path
     /// finishes in a later pass.
     after_save: Option<(String, Value)>,
@@ -222,7 +224,7 @@ pub(crate) fn ask_unsaved(app: &mut LoopcraftApp, id: &str, params: Value) {
     let name = project_name(app);
     let question = UnsavedChangesDialog::new(scope, name).message("This project has changes that are not saved.").automation_key("confirm");
     app.dialogs.open(HostedUnsavedChangesDialog::new(question));
-    app.pending.unsaved = Some((id.to_owned(), params));
+    (app.pending.unsaved, app.pending.asked_at) = (Some((id.to_owned(), params)), app.session.revision);
 }
 
 /// Offers the work left behind by a session that crashed or was closed without asking.
@@ -435,7 +437,8 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
                 }
             }
             (Some(CloseAnswer::DontSave), Some((id, params))) => {
-                app.pending.confirmed = true;
+                // Work done while the question was up is asked about in its turn.
+                app.pending.confirmed = app.pending.asked_at == app.session.revision;
                 app.invoke_with(&id, params);
             }
             _ => {}

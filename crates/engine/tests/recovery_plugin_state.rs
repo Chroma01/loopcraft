@@ -101,6 +101,17 @@ fn what_a_plugins_own_editor_changed_is_unsaved_work_and_in_the_recovery_copy() 
     assert_eq!(kept(), Some(vec![4]));
     s.take_in_plugin_edits();
     assert!(!s.autosave().unwrap(), "nothing changed since");
+    // The timed copy after a command takes such a change in too: it is still to count as one.
+    s.execute("transport.tempo", &json!({"bpm": 98})).unwrap();
+    KNOB.store(10, Ordering::Relaxed);
+    let revision = s.revision;
+    assert!(s.autosave().unwrap() && s.revision == revision);
+    assert_eq!(kept(), Some(vec![10]));
+    s.take_in_plugin_edits();
+    assert!(s.revision > revision);
+    let revision = s.revision;
+    s.take_in_plugin_edits();
+    assert!(s.revision == revision, "counted once");
 
     // The same song again: its editor stays open. A song without the plugin closes it.
     s.execute("file.save", &path).unwrap();
