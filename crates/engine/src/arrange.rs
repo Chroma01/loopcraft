@@ -402,7 +402,7 @@ pub(crate) fn cut(s: &mut Session, list: &[usize], cuts: &[Tick]) -> Result<Vec<
                 if let Some(&(.., offset)) = read.iter().find(|(j, at, _)| *j == i && *at == part.start) {
                     resume(&mut part, offset);
                 }
-                made.extend(fresh(&reversed, i, &clip, &part, part.start));
+                made.extend(fresh(&reversed, i, &part, part.start));
                 if part.start == clip.start || matches!(clip.source, ClipSource::Automation { .. }) {
                     clips.push(part);
                 } else {
@@ -492,11 +492,12 @@ struct Part {
     part: Clip,
 }
 
-/// `part` of `clip` (clip `i`), which the edit has start at song tick `start`, if it is a [`Part`]
-/// to check: one that starts anew, of a clip `split` names.
-fn fresh(split: &[(usize, Tick)], i: usize, clip: &Clip, part: &Clip, start: Tick) -> Option<Part> {
+/// `part` of clip `i`, which the edit has start at song tick `start`, if it is a [`Part`] to check:
+/// any part of a clip `split` names, even one that starts where its clip did (the edit can cut
+/// the automation there as well, and so change what it starts with).
+fn fresh(split: &[(usize, Tick)], i: usize, part: &Clip, start: Tick) -> Option<Part> {
     let &(_, heard) = split.iter().find(|(j, _)| *j == i)?;
-    (part.start != clip.start).then(|| Part { clip: i, heard, was: part.start, part: Clip { start, ..part.clone() } })
+    Some(Part { clip: i, heard, was: part.start, part: Clip { start, ..part.clone() } })
 }
 
 /// Keeps an edit that split reversed clips only if each of the parts it left plays what its clip
@@ -644,9 +645,11 @@ fn ripple(s: &mut Session, from: Tick, to: Tick, gap: Tick, whole: bool) -> Resu
         // (A reversed clip can leave a sounding and a silent part on either side: [`pieces`].)
         let tail = pieces(&clip, sound, to, Tick::MAX);
         // (What lies in the range goes, and is not checked.)
-        made.extend(tail.iter().filter_map(|part| fresh(&reversed, i, &clip, part, land(part.start))));
+        made.extend(tail.iter().filter_map(|part| fresh(&reversed, i, part, land(part.start))));
         let mut tail = tail.into_iter().map(|tail| Clip { start: land(tail.start), ..tail }).peekable();
-        let mut head = pieces(&clip, sound, 0, from).into_iter();
+        let head = pieces(&clip, sound, 0, from);
+        made.extend(head.iter().filter_map(|part| fresh(&reversed, i, part, part.start)));
+        let mut head = head.into_iter();
         if let Some(first) = head.next() {
             project.clips.push(first);
             // As in cut, keep both halves of a curve in playback order.
@@ -731,7 +734,7 @@ fn take_time(s: &mut Session, p: &Value, copy: bool, remove: bool) -> Result<Val
         let mut parts = Vec::new();
         for (i, clip) in s.project.clips.iter().enumerate() {
             for part in pieces(clip, s.sound(clip), from, to) {
-                made.extend(fresh(&reversed, i, clip, &part, part.start));
+                made.extend(fresh(&reversed, i, &part, part.start));
                 parts.push(part);
             }
         }

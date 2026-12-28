@@ -1132,6 +1132,16 @@ mod tests {
             .filter_map(|i| s.project.clips.get(i.as_u64()? as usize))
             .find(|c| matches!(c.source, ClipSource::Automation { .. }));
         assert_eq!(curve.map(|c| c.offset), Some(0), "the curve pasted is the one copied from 0, not from 96");
+        // Moved to start at 96, the clip starts before the step. Copied from 96, the part it starts
+        // with starts with the curve's copied part, which starts with the step: refused too.
+        let mut s = pitch_stepped_at_96();
+        s.edit().clips[0].start = 96;
+        run(&mut s, "playlist.copyTime", json!({"start": 0, "end": 96}));
+        let err = s.execute("playlist.copyTime", &json!({"start": 96, "end": 192})).expect_err("refused");
+        assert!(format!("{err:?}").contains("pitch"), "it says why: {err:?}");
+        let pasted = run(&mut s, "playlist.pasteTime", json!({"at": 288}));
+        let audio = pasted["clips"].as_array().unwrap().iter().filter_map(|i| s.project.clips.get(i.as_u64()? as usize));
+        assert_eq!(audio.filter(|c| matches!(c.source, ClipSource::Audio { .. })).count(), 0, "the copy from 0 to 96 is still there");
     }
 
     #[test]
