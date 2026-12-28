@@ -191,16 +191,15 @@ fn float_wav_head(channels: u16, rate: u32, bytes: u32) -> Vec<u8> {
     head
 }
 
-/// Rates a capture is brought down to when it has more frames than a file decodes to: the first,
-/// from the top, at which it no longer has.
+/// Rates a capture is brought down to when it has more frames than a file decodes to ([`read_rate`]).
 const READ_RATES: [u32; 11] = [192_000, 176_400, 96_000, 88_200, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 8_000];
 /// Samples of a capture read (and brought to its new rate) at a time, across its inputs.
 const READ_BLOCK: u64 = 1 << 20;
 /// The most bytes of a capture read at a time, whatever its rate and the one it is brought to.
 const READ_BYTES: u64 = 4 * 4 * READ_BLOCK;
-/// The rates a capture past a file's limits is read at: the standard rates of the range the engine
-/// runs at (8 to 384 kHz). A capture at any other rate keeps those limits.
-const CAPTURE_RATES: [u32; 13] = [8_000, 11_025, 16_000, 22_050, 32_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000];
+/// The rates a capture past a file's limits is read at: any an input device may run at, up to the
+/// highest the audio library opens one at (24,576 kHz). A capture at a rate above keeps those limits.
+const CAPTURE_RATES: std::ops::RangeInclusive<u32> = 1..=24_576_000;
 /// The most inputs of a capture past a file's limits that is read; one with more keeps those limits.
 const CAPTURE_CHANNELS: u16 = 64;
 
@@ -224,8 +223,8 @@ fn capture_format(head: &[u8; WAV_HEAD as usize], len: u64) -> Option<(u16, u32,
 /// when it is more than the project reads whole ([`crate::MAX_FILE_BYTES`]) or than a file decodes to
 /// ([`loopcraft_audiofile::MAX_FRAMES`]), read as it was written; None for any other file, which keeps
 /// those limits. Every input is kept (the recorder keeps no more samples than a file decodes to); a
-/// capture with more frames than that is brought down as it is read to the first of [`READ_RATES`] at
-/// which it has no more, so it plays as it was recorded, at the same pitch, if with less treble.
+/// capture with more frames than that is brought down as it is read to a rate at which it has no more
+/// ([`read_rate`]), so it plays as it was recorded, at the same pitch, if with less treble.
 pub(crate) fn read_large_capture(path: &Path) -> Option<std::result::Result<AudioBuffer, String>> {
     // (Only a regular file is opened: a pipe can keep its opening waiting for ever.)
     crate::regular_file(path).ok()?;
@@ -239,30 +238,32 @@ pub(crate) fn read_large_capture(path: &Path) -> Option<std::result::Result<Audi
 }
 
 /// The `frames` frames of `channels` channels at `rate` that follow the header of the capture `file`,
-/// brought down, if there are more than `most`, to the first of [`READ_RATES`] at which there are not.
+/// brought down, if there are more than `most`, to a rate at which there are not ([`read_rate`]).
 fn read_capture(file: &mut std::fs::File, (channels, rate, frames): (u16, u32, u64), most: u64) -> std::result::Result<AudioBuffer, String> {
-    if frames == 0 {
+    if frames == 0 || rate == 0 {
         return Err("empty audio".into());
     }
-    let fits = |to: u32| u128::from(frames) * u128::from(to) / u128::from(rate) <= u128::from(most);
-    let to = std::iter::once(rate)
-        .chain(READ_RATES.into_iter().filter(|to| *to < rate))
-        .find(|to| fits(*to))
-        .ok_or_else(|| format!("{frames} frames at {rate} Hz: longer than LoopCraft plays from one file"))?;
-    let (up, down, reach, block) = read_steps(channels, rate, to).ok_or_else(|| format!("a capture at {rate} Hz is not read at {to} Hz"))?;
-    let kept = usize::try_from(frames * up / down).map_err(|_| "the capture is too long to read".to_string())?;
+    let to = read_rate(frames, rate, most).ok_or_else(|| format!("{frames} frames at {rate} Hz: longer than LoopCraft plays from one file"))?;
+    let (block, reach) = read_steps(channels, rate, to).ok_or_else(|| format!("{channels} inputs at {rate} Hz are not read at {to} Hz"))?;
+    // Output frame `n` lies at input frame `at(n)`.
+    let at = |n: u64| (u128::from(n) * u128::from(rate) / u128::from(to)) as u64;
+    let kept = (u128::from(frames) * u128::from(to) / u128::from(rate)) as u64;
     let mut out: Vec<Vec<f32>> = Vec::with_capacity(usize::from(channels));
     for _ in 0..channels {
         let mut channel = Vec::new();
-        channel.try_reserve_exact(kept).map_err(|_| "not enough memory to read the capture".to_string())?;
+        channel
+            .try_reserve_exact(usize::try_from(kept).map_err(|_| "the capture is too long to read".to_string())?)
+            .map_err(|_| "not enough memory to read the capture".to_string())?;
         out.push(channel);
     }
     let width = u64::from(channels) * 4;
     let mut bytes = Vec::new();
     let mut from = 0;
-    while from < frames {
-        let to_frame = from.saturating_add(block).min(frames);
-        let (lo, hi) = (from.saturating_sub(reach), to_frame.saturating_add(reach).min(frames));
+    while from < kept {
+        // A block of output frames, from the input frames the resampler reaches for around them: it
+        // comes out as the whole would, wherever it starts.
+        let end = from.saturating_add(block).min(kept);
+        let (lo, hi) = (at(from).saturating_sub(reach), at(end - 1).saturating_add(reach + 1).min(frames));
         bytes.resize(usize::try_from((hi - lo) * width).map_err(|_| "the capture is too long to read".to_string())?, 0);
         file.seek(std::io::SeekFrom::Start(WAV_HEAD + lo * width)).and_then(|_| file.read_exact(&mut bytes)).map_err(|e| e.to_string())?;
         let mut piece = AudioBuffer { sample_rate: rate, channels: vec![Vec::with_capacity((hi - lo) as usize); usize::from(channels)] };
@@ -272,34 +273,32 @@ fn read_capture(file: &mut std::fs::File, (channels, rate, frames): (u16, u32, u
                 channel.push(if sample.is_finite() { sample } else { 0.0 });
             }
         }
-        if up != down {
-            piece = loopcraft_dsp::resample(&piece, to);
+        for (channel, made) in out.iter_mut().zip(loopcraft_dsp::resample_part(&piece, lo, to, from..end).channels) {
+            channel.extend(made);
         }
-        let (skip, take) = (((from - lo) * up / down) as usize, (to_frame * up / down - from * up / down) as usize);
-        for (channel, made) in out.iter_mut().zip(&piece.channels) {
-            channel.extend(made.iter().skip(skip).take(take));
-        }
-        from = to_frame;
+        from = end;
     }
     Ok(AudioBuffer { sample_rate: to, channels: out })
 }
 
-/// How a capture of `channels` at `rate` is read to bring it to `to`: the ratio of the two rates in
-/// lowest terms (up, down), the frames read on either side of a block, and the frames of a block.
-/// None if a block would be more than [`READ_BYTES`].
-fn read_steps(channels: u16, rate: u32, to: u32) -> Option<(u64, u64, u64, u64)> {
-    let (mut up, mut down) = (u64::from(to), u64::from(rate));
-    let mut shared = (up, down);
-    while shared.1 != 0 {
-        shared = (shared.1, shared.0 % shared.1);
-    }
-    (up, down) = (up / shared.0.max(1), (down / shared.0.max(1)).max(1));
-    // Each block is read with the frames on either side that the resampler reaches for at its edges
-    // (and from a multiple of `down` frames, where an output frame falls): it comes out as the whole would.
-    let reach = if up == down { 0 } else { ((16 * down).div_ceil(up.max(1)) + 2).div_ceil(down) * down };
-    let block = (READ_BLOCK / u64::from(channels.max(1)) / down).max(1) * down;
-    let bytes = block.checked_add(reach.checked_mul(2)?)?.checked_mul(u64::from(channels) * 4)?;
-    (bytes <= READ_BYTES).then_some((up, down, reach, block))
+/// The rate a capture of `frames` frames at `rate` is read at so it has no more than `most`: its
+/// own, or else the first of [`READ_RATES`] below it at which it fits, or else the highest that fits.
+fn read_rate(frames: u64, rate: u32, most: u64) -> Option<u32> {
+    let fits = |to: &u32| *to > 0 && u128::from(frames) * u128::from(*to) / u128::from(rate.max(1)) <= u128::from(most);
+    let highest = u32::try_from(u128::from(most) * u128::from(rate) / u128::from(frames.max(1))).unwrap_or(rate);
+    std::iter::once(rate).chain(READ_RATES.into_iter().filter(|to| *to < rate)).chain(std::iter::once(highest)).find(fits)
+}
+
+/// How a capture of `channels` at `rate` is read to bring it to `to`: the output frames of a block,
+/// and the input frames read on either side of them. None if a block would be more than
+/// [`READ_BYTES`] (never for a capture [`capture_format`] takes).
+fn read_steps(channels: u16, rate: u32, to: u32) -> Option<(u64, u64)> {
+    let reach = loopcraft_dsp::resample_reach(rate, to);
+    let frames = READ_BLOCK / u64::from(channels.max(1));
+    let block = (u128::from(frames) * u128::from(to) / u128::from(rate.max(1))).max(1) as u64;
+    // (A block's output frames lie within `frames` input frames, `reach` more read on either side.)
+    let bytes = frames.checked_add(reach.checked_mul(2)?.checked_add(1)?)?.checked_mul(u64::from(channels) * 4)?;
+    (bytes <= READ_BYTES).then_some((block, reach))
 }
 
 impl TakeFile {
@@ -1956,8 +1955,7 @@ mod tests {
     }
 
     /// A header that says it is a capture is not trusted for what it reads: a rate or a count of
-    /// inputs no recorder writes is refused unread, and every capture that is read, at any rate it
-    /// may be brought to, is read a bounded block at a time.
+    /// inputs no recorder writes is refused unread.
     #[cfg(unix)]
     #[test]
     fn a_capture_header_no_recorder_writes_is_refused_unread() {
@@ -1974,14 +1972,40 @@ mod tests {
         let mut head = [0u8; WAV_HEAD as usize];
         head.copy_from_slice(&float_wav_head(CAPTURE_CHANNELS + 1, 48_000, 4000));
         assert!(capture_format(&head, 1 << 40).is_none(), "more inputs than are read");
-        for rate in CAPTURE_RATES {
-            for to in std::iter::once(rate).chain(READ_RATES.into_iter().filter(|to| *to < rate)) {
-                for channels in [1, 2, CAPTURE_CHANNELS] {
-                    assert!(read_steps(channels, rate, to).is_some(), "{channels} inputs at {rate} Hz to {to} Hz");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A capture at any rate an input device runs at (every one the audio library tries a device at,
+    /// and an odd one) is read past a file's limits: its header is taken, and one with more frames
+    /// than a file decodes to is brought to a rate at which it has no more, a bounded block at a time.
+    #[test]
+    fn a_capture_at_any_rate_a_device_runs_at_is_read_past_a_files_limits() {
+        // (cpal's `COMMON_SAMPLE_RATES`.)
+        let device_rates = [
+            5512, 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000, 176400, 192000, 352800, 384000, 705600, 768000, 1411200,
+            1536000, 2822400, 3072000, 5644800, 6144000, 11289600, 12288000, 22579200, 24576000,
+        ];
+        let most = loopcraft_audiofile::MAX_FRAMES as u64;
+        for rate in device_rates.into_iter().chain([44_101]) {
+            for channels in [1, 2, CAPTURE_CHANNELS] {
+                let mut head = [0u8; WAV_HEAD as usize];
+                head.copy_from_slice(&float_wav_head(channels, rate, 4000));
+                assert!(capture_format(&head, 1 << 40).is_some(), "{channels} inputs at {rate} Hz are taken");
+                let to = read_rate(most + 1, rate, most).unwrap_or_else(|| panic!("{rate} Hz is not brought down"));
+                assert!(to < rate && (most + 1) * u64::from(to) / u64::from(rate) <= most, "{rate} Hz to {to} Hz fits");
+                for to in [rate, to] {
+                    assert!(read_steps(channels, rate, to).is_some(), "{channels} inputs at {rate} Hz to {to} Hz in a bounded block");
                 }
             }
         }
-        std::fs::remove_dir_all(&dir).unwrap();
+        // A stereo take at 64 kHz past 2 GiB (70 minutes): the reviewer's example.
+        let bytes: u64 = 2_150_400_044;
+        let mut head = [0u8; WAV_HEAD as usize];
+        head.copy_from_slice(&float_wav_head(2, 64_000, u32::try_from(bytes - WAV_HEAD).unwrap()));
+        let (channels, rate, frames) = capture_format(&head, bytes).unwrap();
+        assert!(bytes > crate::MAX_FILE_BYTES && frames > most, "past both limits");
+        let to = read_rate(frames, rate, most).unwrap();
+        assert!(frames * u64::from(to) / u64::from(rate) <= most && read_steps(channels, rate, to).is_some(), "read at {to} Hz");
     }
 
     /// A sample that is no regular file (a pipe no one writes to) is refused before it is opened,
