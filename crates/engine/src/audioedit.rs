@@ -508,6 +508,16 @@ impl Session {
         envelope || self.editing.work.as_ref().is_some_and(Work::has_edits)
     }
 
+    /// Puts the gain envelope `points` over the sample the editor shows, unless the file it would make
+    /// could not be loaded again.
+    pub fn draw_envelope(&mut self, points: Vec<(usize, f32)>) -> Result<()> {
+        if let Some(audio) = self.editor_audio().filter(|_| !points.is_empty()) {
+            fits_file(&audio, self.editing.most_frames)?;
+        }
+        self.view.audio_editor.envelope = points;
+        Ok(())
+    }
+
     /// The editor's edits could not be applied: they stay there, and are unsaved work. Edits made
     /// since the last time make a revision of their own.
     pub fn editor_edits_unapplied(&mut self) {
@@ -517,7 +527,7 @@ impl Session {
             channel: editor.channel,
             pad: editor.pad,
             file: channel.and_then(|i| file_at(self, i, editor.pad)).map(str::to_string),
-            version: self.editing.work.as_ref().map(|w| w.version),
+            version: self.editing.work.as_ref().filter(|w| w.has_edits()).map(|w| w.version),
             envelope: editor.envelope.clone(),
         };
         if self.editing.unapplied.as_ref() != Some(&edits) {
@@ -970,10 +980,7 @@ fn envelope(s: &mut Session, p: &Value) -> Result<Value> {
         (*at, *db) = ((*at).min(frames), db.clamp(-60.0, 12.0));
     }
     points.sort_by_key(|(at, _)| *at);
-    if !points.is_empty() {
-        fits_file(&audio, s.editing.most_frames)?;
-    }
-    s.view.audio_editor.envelope = points;
+    s.draw_envelope(points)?;
     Ok(json!({"points": s.view.audio_editor.envelope}))
 }
 
@@ -1396,6 +1403,8 @@ mod tests {
             s.execute("audio.envelope", &envelope).unwrap();
             let before = s.revision;
             s.editor_edits_unapplied();
+            // A copy is no edit.
+            s.execute("audio.op", &json!({"op": "copy", "from": 0, "to": 100})).unwrap();
             s.editor_edits_unapplied();
             assert_eq!(s.revision, before + 1, "channel {channel}");
         }

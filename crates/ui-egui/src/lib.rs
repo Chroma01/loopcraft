@@ -1525,7 +1525,10 @@ impl LoopcraftApp {
     /// Finishes what the project has only once it ends: takes of audio, of a performance and of
     /// notes, and the edits of the audio editor.
     fn finish_work_under_way(&mut self) {
+        let taking = self.take.is_some();
         self.end_take();
+        // What it says of the take (where one that was refused is) stays, whatever the rest says.
+        let told = if taking { self.status.clone() } else { String::new() };
         if self.session.perform.take.is_some() {
             self.exec("perform.record", json!({"on": false}));
         }
@@ -1534,6 +1537,9 @@ impl LoopcraftApp {
         }
         if self.session.editor_pending() && self.exec("audio.commit", json!({})).is_none() {
             self.session.editor_edits_unapplied();
+        }
+        if !told.is_empty() {
+            self.status = told;
         }
     }
 
@@ -4974,6 +4980,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// And where it is stays to be read, though the edits of a sample are applied after it.
     #[test]
     fn a_take_that_no_track_takes_is_asked_about() {
         let dir = rig::sandbox("locked-take");
@@ -4982,6 +4989,7 @@ mod tests {
             rig.run("playlist.track", json!({"track": track, "locked": true}));
         }
         rig.run("file.save", json!({}));
+        edit_sample(&mut rig);
         begin_take(&mut rig);
         rig.h.state_mut().invoke("file.new");
         rig.frames(3);

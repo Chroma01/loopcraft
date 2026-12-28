@@ -164,14 +164,14 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     if dialog.output.response.contains_pointer() && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::C)) {
         asked = Some(("audio.toPlaylist", op_params(&state, index, "playlist")));
     }
-    // (A gain envelope can be refused, so it goes the way an agent's does.)
-    let envelope = std::mem::replace(&mut state.envelope, shown.envelope.clone());
-    let drawn = envelope != shown.envelope;
     if state != shown {
+        let envelope = std::mem::replace(&mut state.envelope, shown.envelope.clone());
         app.session.view.audio_editor = state;
-    }
-    if drawn {
-        app.exec("audio.envelope", json!({"points": envelope}));
+        if envelope != shown.envelope
+            && let Err(e) = app.session.draw_envelope(envelope)
+        {
+            app.status = e.to_string();
+        }
     }
     if !open {
         app.exec("audio.edit", json!({"open": false}));
