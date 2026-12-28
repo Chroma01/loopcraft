@@ -260,6 +260,28 @@ pub(crate) fn store_states(s: &mut Session) {
     }
 }
 
+/// Gives the plugins of `to` the state they have in `from`.
+pub(crate) fn copy_states(from: &loopcraft_project::Project, to: &mut loopcraft_project::Project) {
+    for entry in to.hosted_mut() {
+        if let Some(now) = from.hosted().find(|now| (now.uid, now.format, &now.path, &now.id) == (entry.uid, entry.format, &entry.path, &entry.id)) {
+            entry.state.clone_from(&now.state);
+        }
+    }
+}
+
+/// Gives the plugins of `to` the state a save stored in `stored` over the one they had in
+/// `unstored`; a plugin whose state in `to` is another one (loaded before or after) keeps it.
+pub(crate) fn carry_stored(unstored: &loopcraft_project::Project, stored: &loopcraft_project::Project, to: &mut loopcraft_project::Project) {
+    let same = |a: &Hosted, b: &Hosted| (a.uid, a.format, &a.path, &a.id) == (b.uid, b.format, &b.path, &b.id);
+    for entry in to.hosted_mut() {
+        if let (Some(was), Some(now)) = (unstored.hosted().find(|h| same(h, entry)), stored.hosted().find(|h| same(h, entry)))
+            && entry.state == was.state
+        {
+            entry.state.clone_from(&now.state);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,6 +294,21 @@ mod tests {
     /// The same list for every test: they share the process's.
     fn install() {
         set_installed(vec![found("synth", true), found("verb", false)]);
+    }
+
+    #[test]
+    fn a_state_goes_only_to_the_same_plugin() {
+        let playing = |path: &str, state: &str| {
+            let mut project = loopcraft_project::Project::default();
+            let hosted = Hosted { path: path.into(), id: "synth".into(), state: state.into(), uid: 7, ..Hosted::default() };
+            project.channels[0].plugin = Plugin::of_hosted(hosted, true);
+            project
+        };
+        for (path, state) in [("a.clap", "bmV3"), ("b.clap", "b2xk")] {
+            let mut began = playing(path, "b2xk");
+            copy_states(&playing("a.clap", "bmV3"), &mut began);
+            assert_eq!(began.hosted().next().unwrap().state, state, "{path}");
+        }
     }
 
     #[test]
