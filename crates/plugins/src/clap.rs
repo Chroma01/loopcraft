@@ -581,6 +581,8 @@ pub struct Instance {
     latency: AtomicU32,
     /// Its state was too large when last asked for ([`Instance::save`]).
     too_large: AtomicBool,
+    /// Its state call failed when last asked ([`Instance::save`]).
+    failed: AtomicBool,
     /// Its editor, while it shows (main thread).
     pub(crate) editor: Mutex<Option<crate::editor::Window>>,
     /// Its editor was made floating, in a window of its own, and not destroyed yet (main thread).
@@ -700,6 +702,7 @@ impl Instance {
             active: AtomicBool::new(false),
             latency: AtomicU32::new(0),
             too_large: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
             editor: Mutex::new(None),
             floating: AtomicBool::new(false),
             params: Vec::new(),
@@ -805,7 +808,8 @@ impl Instance {
         (count(true), count(false))
     }
 
-    /// Its state as it saves it. Main thread.
+    /// Its state as it saves it. Main thread. None, with `too_large` set, where it is more than a
+    /// state may be; None too, with `failed` set, where its state call fails or crashes.
     pub fn save(&self) -> Option<Vec<u8>> {
         unsafe extern "C" fn write(stream: *const clap_ostream, buffer: *const c_void, size: u64) -> i64 {
             // SAFETY: `ctx` is the pair below; the plugin hands `size` bytes at `buffer`.
@@ -822,6 +826,7 @@ impl Instance {
             }
         }
         self.too_large.store(false, Ordering::Release);
+        self.failed.store(false, Ordering::Release);
         let state = self.state;
         if state.is_null() {
             return None;
@@ -830,8 +835,11 @@ impl Instance {
         let mut out: (Vec<u8>, bool) = (Vec::new(), false);
         let stream = clap_ostream { ctx: (&raw mut out).cast(), write: Some(write) };
         // SAFETY: the plugin's own extension, on the main thread; `stream` outlives the call.
-        let saved = self.call(|plugin| unsafe { (*state).save.is_some_and(|save| save(plugin, &stream)) }).unwrap_or(false);
+        let saved = self.call(|plugin| unsafe { (*state).save.map(|save| save(plugin, &stream)) });
         self.too_large.store(out.1, Ordering::Release);
+        // A plugin without a save call has no state to give; one whose call fails or crashes does.
+        self.failed.store(!out.1 && matches!(saved, Ok(Some(false)) | Err(_)), Ordering::Release);
+        let saved = matches!(saved, Ok(Some(true)));
         (saved && !out.1).then_some(out.0)
     }
 
@@ -1449,6 +1457,10 @@ impl Played for Clap {
 
     fn too_large(&self) -> bool {
         self.instance.as_ref().is_some_and(|instance| instance.too_large.load(Ordering::Acquire))
+    }
+
+    fn failed(&self) -> bool {
+        self.instance.as_ref().is_some_and(|instance| instance.failed.load(Ordering::Acquire))
     }
 
     fn saver(&self) -> Option<Saver> {

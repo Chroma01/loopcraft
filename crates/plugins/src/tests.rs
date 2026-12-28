@@ -211,7 +211,8 @@ unsafe extern "C" fn save(plugin: *const clap_plugin, stream: *const clap_ostrea
             return true;
         }
         let bytes = stand(plugin).gain.to_le_bytes();
-        (*stream).write.is_some_and(|write| write(stream, bytes.as_ptr().cast(), 4) == 4)
+        // A negative gain writes its state and then says the call failed.
+        (*stream).write.is_some_and(|write| write(stream, bytes.as_ptr().cast(), 4) == 4) && stand(plugin).gain >= 0.0
     }
 }
 
@@ -468,6 +469,16 @@ fn a_state_too_large_is_not_saved_in_part_and_says_so() {
         let state = gain.to_le_bytes().to_vec();
         let mut synth = load("test.synth", &state);
         assert_eq!((synth.save(), synth.too_large()), (fits.then_some(state), !fits), "gain {gain}");
+    }
+}
+
+#[test]
+fn a_state_its_call_fails_to_give_is_not_saved_and_says_so() {
+    let _lib = library();
+    for (gain, fails) in [(0.25f32, false), (-1.0, true), (1000.0, false)] {
+        let mut synth = load("test.synth", &gain.to_le_bytes());
+        let saved = synth.save();
+        assert_eq!((saved.is_none(), synth.failed()), (fails || gain > 100.0, fails), "gain {gain}");
     }
 }
 
