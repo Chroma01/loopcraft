@@ -13,7 +13,7 @@ use loopcraft_project::{ClipSource, Plugin, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::commands::{Command, cmd, flag, no_history, num, path_of};
+use crate::commands::{Command, cmd, flag, no_history, path_of};
 use crate::jobs::{self, Part, RenderJob, Source};
 use crate::unpack::Unpack;
 use crate::{Error, Result, Session};
@@ -206,10 +206,15 @@ impl RenderOptions {
         self.tail_mode = choice(p, "tail_mode", self.tail_mode)?;
         self.split = choice(p, "split", self.split)?;
         self.channels = choice(p, "channels", self.channels)?;
-        self.sample_rate = num(p, "sample_rate").map_or(self.sample_rate, |r| r.clamp(8000.0, 384_000.0) as u32);
-        self.tail = num(p, "tail").map_or(self.tail, |t| t.clamp(0.0, 60.0) as f32);
-        self.bits = num(p, "bits").map_or(self.bits, |b| b as u8);
-        self.bitrate = num(p, "bitrate").map_or(self.bitrate, |b| b as u32);
+        // A number given as anything else is refused rather than exported at the default.
+        let number = |key: &str| match p.get(key).filter(|v| !v.is_null()) {
+            None => Ok(None),
+            Some(v) => v.as_f64().map(Some).ok_or_else(|| Error::BadParam(format!("'{key}' must be a number, not {v}"))),
+        };
+        self.sample_rate = number("sample_rate")?.map_or(self.sample_rate, |r| r.clamp(8000.0, 384_000.0) as u32);
+        self.tail = number("tail")?.map_or(self.tail, |t| t.clamp(0.0, 60.0) as f32);
+        self.bits = number("bits")?.map_or(self.bits, |b| b as u8);
+        self.bitrate = number("bitrate")?.map_or(self.bitrate, |b| b as u32);
         self.dither = flag(p, "dither")?.unwrap_or(self.dither);
         self.include_master = choice(p, "include_master", self.include_master)?;
         self.master_fx = flag(p, "master_fx")?.unwrap_or(self.master_fx);
@@ -2020,6 +2025,11 @@ mod tests {
             ("file.export", json!({"normalize": "loud"})),
             ("file.export", json!({"channels": "surround"})),
             ("file.export", json!({"format": "midi", "mode": "loop"})),
+            // A number given as anything else is refused, not exported at the default.
+            ("file.export", json!({"bits": "16"})),
+            ("file.export", json!({"sample_rate": "32000"})),
+            ("file.exportMp3", json!({"bitrate": "320"})),
+            ("file.export", json!({"tail": true})),
         ] {
             let mut p = options.clone();
             p["path"] = json!(path);
