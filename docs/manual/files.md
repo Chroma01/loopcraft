@@ -60,7 +60,8 @@ goes into the user data folder instead, so save early.
   Each open window keeps a copy of its own, also when two of them recover the same work.
   When several are left, each start offers the newest. A copy that a newer LoopCraft wrote may not be
   offered, or may stay after **Recover**, so that nothing in it that this version doesn't know is lost.
-  An earlier LoopCraft doesn't offer the copies of this one. What you change in an installed plugin's
+  An earlier LoopCraft doesn't offer the copies of this one, nor one of its own that this one has
+  offered: open this one to recover them. What you change in an installed plugin's
   own editor is asked about and kept too, but the copy has it only once LoopCraft closes, or after the
   next change to the project.
 

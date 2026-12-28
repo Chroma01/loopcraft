@@ -126,7 +126,7 @@ reports it too.
 |---|---|
 | `prefs.json` | Settings, shortcuts, theme |
 | `library.json` | The browser's folders and favourites |
-| `autosave-….loopproj` | A recovery copy, with a random name, present while there is unsaved work or work left to recover (`autosave.loopproj` or `autosave-2.loopproj`, for example, when an earlier LoopCraft wrote it) |
+| `autosave-….loopproj` | A recovery copy, with a random name, present while there is unsaved work or work left to recover (`autosave.loopproj` or `autosave-2.loopproj`, for example, when an earlier LoopCraft wrote it; once offered, its work moves to a random name and an empty file stays) |
 | `backups` | Earlier saves of each project (the folder can be changed in File settings) |
 | `templates` | Your templates |
 | `presets` | [Your presets](instruments.md#your-own-presets), a folder per plugin |
