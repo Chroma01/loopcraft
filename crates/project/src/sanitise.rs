@@ -27,7 +27,7 @@ pub const MAX_CHANNELS: usize = 1 << 24;
 /// Mixer tracks a project holds at most, the master included.
 pub const MAX_INSERTS: usize = 126;
 /// Effect slots per mixer track.
-pub const MAX_EFFECTS: usize = 10;
+pub const MAX_EFFECTS: usize = 25;
 /// The most points an automation curve holds.
 pub const MAX_POINTS: usize = 1 << 14;
 /// The most controller links a project holds.
@@ -139,6 +139,7 @@ impl Report {
         for (i, insert) in mixer.iter_mut().enumerate() {
             self.float(&mut insert.volume, (0.0, 2.0), 1.0, "a mixer level out of its range was brought into it");
             self.float(&mut insert.pan, (-1.0, 1.0), 0.0, "a pan out of its range was brought into it");
+            self.float(&mut insert.width, (0.0, 2.0), 1.0, "a stereo width out of its range was brought into it");
             self.keep(&mut insert.effects, "an effect slot that held an instrument was dropped", |slot| !slot.plugin.kind.is_generator());
             self.cap(&mut insert.effects, MAX_EFFECTS, "an effect past the most a mixer track holds was dropped");
             for slot in &mut insert.effects {
@@ -233,6 +234,10 @@ impl Report {
                     note.key = 127;
                     self.say("a note above the highest key was moved to it", 1);
                 }
+                if note.color >= crate::NOTE_COLORS {
+                    note.color = crate::NOTE_COLORS - 1;
+                    self.say("a note colour past the last was brought to it", 1);
+                }
                 self.float(&mut note.vel, (0.0, 1.0), 0.78, "a note velocity out of its range was brought into it");
                 self.float(&mut note.pan, (-1.0, 1.0), 0.0, "a pan out of its range was brought into it");
                 self.float(&mut note.fine, (-100.0, 100.0), 0.0, "a note's fine pitch out of its range was brought into it");
@@ -265,8 +270,14 @@ impl Project {
     /// does not have. Returns what it changed, for the user to read; nothing for a sound project.
     pub fn sanitise(&mut self) -> Vec<String> {
         let mut r = Report::default();
-        let newer = (self.version > VERSION).then(|| {
-            format!("the file was written by a newer LoopCraft (format {}, this one writes {VERSION}): what this one does not know was left out", self.version)
+        let in_part = self.read_in_part.take();
+        let newer = (self.version > VERSION || in_part.is_some()).then(|| match self.version > VERSION {
+            true => format!(
+                "the file was written by a newer LoopCraft (format {}, this one writes {VERSION}): what this one does not know was left out",
+                self.version
+            ),
+            // A later build added an instrument, effect or other kind without a new format number.
+            false => "the file was written by a newer LoopCraft: what this one does not know was left out".to_string(),
         });
         if self.version < 2 {
             // Format 1 named a send by its place among its track's sends: before any send is
@@ -316,6 +327,8 @@ impl Project {
                 clip.points.sort_by_key(|point| point.tick);
                 r.say("automation points out of order were sorted", 1);
             }
+            r.float(&mut clip.min, (0.0, 1.0), 0.0, "an automation minimum out of range was brought into it");
+            r.float(&mut clip.max, (0.0, 1.0), 1.0, "an automation maximum out of range was brought into it");
             let lfo = &mut clip.lfo;
             r.float(&mut lfo.beats, LFO_BEAT_RANGE, 1.0, "an LFO setting out of its range was brought into it");
             r.float(&mut lfo.hz, LFO_HZ_RANGE, 2.0, "an LFO setting out of its range was brought into it");
@@ -355,7 +368,11 @@ impl Project {
             self.playlist(&mut r, &places, &ids);
             self.swap_playlist(i);
         }
-        newer.into_iter().chain(r.0.into_iter().map(|(what, times)| if times == 1 { what.to_string() } else { format!("{what} ({times} times)") })).collect()
+        newer
+            .into_iter()
+            .chain(in_part.into_iter().flatten())
+            .chain(r.0.into_iter().map(|(what, times)| if times == 1 { what.to_string() } else { format!("{what} ({times} times)") }))
+            .collect()
     }
 
     /// The tracks, clips and markers of the playlist: what [`Project::sanitise`] holds every
@@ -369,6 +386,10 @@ impl Project {
                 r.say("a playlist track linked to a mixer track that is not there was unlinked", 1);
             }
         }
+        r.say(
+            "a group of playlist tracks that had none, apart from its others, or the id of another was repaired",
+            crate::settle_groups(&mut self.tracks, &mut self.track_groups),
+        );
         let (tracks, patterns) = (self.tracks.len(), self.patterns.len());
         for clip in &mut self.clips {
             if let ClipSource::Automation { index } = &mut clip.source {
@@ -385,7 +406,14 @@ impl Project {
                 }
         });
         for clip in &mut self.clips {
-            for (tick, min) in [(&mut clip.start, 0), (&mut clip.len, 1), (&mut clip.offset, 0), (&mut clip.audio.fade_in, 0), (&mut clip.audio.fade_out, 0)] {
+            for (tick, min) in [
+                (&mut clip.start, 0),
+                (&mut clip.len, 1),
+                (&mut clip.offset, 0),
+                (&mut clip.audio.fade_in, 0),
+                (&mut clip.audio.fade_out, 0),
+                (&mut clip.audio.fade_out_past, 0),
+            ] {
                 r.tick(tick, min, "a playlist clip's position or length out of its range was brought into it");
             }
             r.float(&mut clip.audio.gain, CLIP_GAIN_DB, 0.0, "a clip gain out of its range was brought into it");
@@ -393,6 +421,10 @@ impl Project {
             r.float(&mut clip.audio.stretch, CLIP_STRETCH, 1.0, pitch);
             r.float(&mut clip.audio.transpose, (-CLIP_TRANSPOSE, CLIP_TRANSPOSE), 0.0, pitch);
             r.float(&mut clip.audio.fine, (-CLIP_FINE, CLIP_FINE), 0.0, pitch);
+            if clip.audio.untrimmed.is_some_and(|whole| !whole.in_range() || !clip.plays_backwards()) {
+                clip.audio.untrimmed = None;
+                r.say("a clip's untrimmed length out of its range, or of a clip that is not reversed audio, was dropped", 1);
+            }
         }
         for marker in &mut self.markers {
             r.tick(&mut marker.tick, 0, "a marker past the end of time was moved to it");
@@ -427,6 +459,34 @@ mod tests {
     }
 
     #[test]
+    fn damaged_stereo_width_is_repaired_before_saving() {
+        let mut file = serde_json::to_value(Project::default()).unwrap();
+        file["mixer"][0]["width"] = serde_json::json!(1e40);
+        let mut project: Project = serde_json::from_str(&file.to_string()).unwrap();
+        assert_eq!(project.sanitise(), ["a stereo width out of its range was brought into it"]);
+        let saved = serde_json::to_string(&project).unwrap();
+        let mut reopened: Project = serde_json::from_str(&saved).unwrap();
+        assert_eq!(reopened.mixer[0].width, 1.0);
+        assert!(reopened.sanitise().is_empty());
+    }
+
+    #[test]
+    fn only_a_reversed_audio_clip_keeps_the_play_it_was_trimmed_from() {
+        let clip = |source: &ClipSource, reversed, lead| {
+            let audio = crate::AudioProps { reversed, untrimmed: Some(crate::Untrimmed { lead, len: 288.0 }), ..Default::default() };
+            Clip { track: 0, start: 0, len: 96, offset: 0, source: source.clone(), muted: false, group: 0, audio }
+        };
+        let (audio, pattern) = (&ClipSource::Audio { channel: 1 }, &ClipSource::Pattern { index: 0 });
+        let clips = vec![clip(audio, true, 96.0), clip(audio, false, 96.0), clip(pattern, true, 96.0), clip(audio, true, f64::NAN), clip(audio, true, 1e40)];
+        let mut p = Project { clips, ..Project::default() };
+        assert_eq!(p.sanitise().len(), 1);
+        assert_eq!(p.clips.iter().map(|clip| clip.audio.untrimmed.is_some()).collect::<Vec<_>>(), [true, false, false, false, false]);
+        // One left on another kind of clip is not cut as if it were.
+        assert_eq!(clip(audio, false, 96.0).source_after(48), (48, None));
+        assert_eq!(clip(audio, true, 96.0).source_after(48).1.map(|whole| whole.lead), Some(144.0));
+    }
+
+    #[test]
     fn numbers_that_are_none_and_names_of_nothing_are_repaired_once_and_for_all() {
         let mut p = Project::default();
         // What no file can hold but memory can: every kind of float that is no number.
@@ -434,7 +494,9 @@ mod tests {
             (f32::NAN, f32::INFINITY, f32::NAN, f32::NEG_INFINITY, f32::NAN);
         p.master_pitch = f32::NAN;
         p.channels[2].plugin.params[0] = f32::NAN;
-        p.patterns[0].notes.insert(1, vec![Note { vel: f32::NAN, pan: f32::INFINITY, fine: f32::NAN, cutoff: 3.0, resonance: f32::NAN, ..Note::default() }]);
+        p.patterns[0]
+            .notes
+            .insert(1, vec![Note { vel: f32::NAN, pan: f32::INFINITY, fine: f32::NAN, cutoff: 3.0, resonance: f32::NAN, color: 200, ..Note::default() }]);
         p.mixer[1].effects.push(EffectSlot { mix: f32::NAN, ..EffectSlot::default() });
         p.automation.push(AutomationClip { target: Target::EffectMix { insert: 1, slot: 0 }, ..AutomationClip::default() });
         p.automation.push(AutomationClip { target: Target::EffectMix { insert: 1, slot: 5 }, ..AutomationClip::default() });
@@ -458,7 +520,7 @@ mod tests {
         );
         assert_eq!(p.master_pitch, 0.0);
         let note = &p.patterns[0].notes[&1][0];
-        assert_eq!((note.cutoff, note.resonance), (1.0, 0.0));
+        assert_eq!((note.cutoff, note.resonance, note.color), (1.0, 0.0, 15));
         // The clips of the automation clips that stayed follow them to their new places.
         assert_eq!(p.clips.iter().map(|c| c.source.clone()).collect::<Vec<_>>(), [ClipSource::Automation { index: 0 }, ClipSource::Automation { index: 1 }]);
         assert_eq!(p.automation[1].target, Target::Tempo);
@@ -486,6 +548,7 @@ mod tests {
             tracks: vec![crate::Track::default(); 2],
             clips: vec![clip(0, 0), clip(1, 9), clip(5, 0)],
             markers: vec![marker(900, MarkerKind::Jump, u32::MAX), marker(10, MarkerKind::Pause, 7)],
+            ..Arrangement::default()
         };
         let mut p = Project { arrangements: vec![Arrangement { name: "A".into(), ..stored.clone() }, stored], arrangement: 7, ..Project::default() };
         let said = p.sanitise();

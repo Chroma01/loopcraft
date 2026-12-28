@@ -5,6 +5,7 @@
 
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use loopcraft_audio::hosted::Unkept;
 use loopcraft_project::{Channel, EffectSlot, Format, Hosted, MAX_EFFECTS, Plugin};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -20,6 +21,14 @@ pub const COMMANDS: &[Command] = &[
         "",
         "plugin ({format, path, id} of one `plugin.installed` lists, or its place there), insert? (an effect goes on this mixer track; the selected one when omitted)",
         add_installed,
+    ),
+    cmd(
+        "plugin.addFolder",
+        "Add plugin folder",
+        "",
+        "",
+        "path (a folder to look through for installed plugins; they are looked for again once it is added)",
+        add_folder,
     ),
     cmd("plugin.installed", "Installed plugins", "", "", "", installed),
     cmd("plugin.rescan", "Look for installed plugins", "", "", "", rescan),
@@ -131,7 +140,7 @@ pub(crate) fn mark(s: &mut Session, n: &Value, p: &Value) -> Result<Value> {
     let key = list.get(at).map(Found::key).unwrap_or_default();
     let mut options = s.prefs().workspace;
     for (flag, keys) in [("favorite", &mut options.favorite_installed), ("hidden", &mut options.hidden_installed)] {
-        match crate::commands::flag(p, flag) {
+        match crate::commands::flag(p, flag)? {
             Some(true) => drop(keys.insert(key.clone())),
             Some(false) => drop(keys.remove(&key)),
             None => {}
@@ -163,6 +172,15 @@ fn folders(s: &mut Session, p: &Value) -> Result<Value> {
     }
     crate::bounce::sub(s, "options.set", &json!({"plugin_folders": folders}))?;
     Ok(json!({"folders": s.prefs().workspace.plugin_folders}))
+}
+
+/// Adds the folder `path` to the ones plugins are looked for in, and looks again only once it is added.
+fn add_folder(s: &mut Session, p: &Value) -> Result<Value> {
+    let path = crate::commands::text(p, "path").ok_or_else(|| Error::BadParam("'path' is required".into()))?;
+    let added = crate::bounce::sub(s, "plugin.folders", &json!({"add": path}))?;
+    // A build with nothing to look with keeps the folder and reports that it did not look.
+    let rescanning = crate::bounce::sub(s, "plugin.rescan", &json!({})).is_ok();
+    Ok(json!({"folders": added["folders"], "rescanning": rescanning}))
 }
 
 /// Where the host keeps what it found in each plugin file, so that a file it looked at before is not looked at again.
@@ -231,15 +249,55 @@ fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Writes the state each loaded copy has now into the project, so that what is written to disk
-/// is what is heard. No undo step: the plugins' own editors changed it, not a command.
-pub(crate) fn store_states(s: &mut Session) {
+/// is what is heard. No undo step: the plugins' own editors changed it, not a command. Answers the
+/// uids of the plugins whose state it could not keep, and why ([`too_large_warnings`]).
+pub(crate) fn store_states(s: &mut Session) -> Vec<(u64, Unkept)> {
     if s.project.hosted().next().is_none() {
-        return;
+        return Vec::new();
     }
     let hosts = s.with_renderer(|r| r.hosts());
     let mut project = (*s.project).clone();
-    if hosts.store(&mut project) > 0 {
+    let (changed, too_large) = hosts.store_or_name(&mut project);
+    if changed > 0 {
         s.project = Arc::new(project);
+    }
+    too_large
+}
+
+/// A warning for each plugin of `project` among `unkept`, whose state is more than a project keeps
+/// or that failed to give it: `kept` (the file, the package) has the one the project held before.
+pub(crate) fn too_large_warnings(project: &loopcraft_project::Project, unkept: &[(u64, Unkept)], kept: &str) -> Vec<String> {
+    let named = project.hosted().filter_map(|h| unkept.iter().find(|(uid, _)| *uid == h.uid).map(|(_, why)| (h, why)));
+    named
+        .map(|(h, why)| {
+            let why = match why {
+                Unkept::TooLarge => "its settings are too large to keep",
+                Unkept::Failed => "it failed to give its current settings",
+            };
+            format!("{}: {why} (the {kept} has the ones it was last saved with)", h.name)
+        })
+        .collect()
+}
+
+/// Gives the plugins of `to` the state they have in `from`.
+pub(crate) fn copy_states(from: &loopcraft_project::Project, to: &mut loopcraft_project::Project) {
+    for entry in to.hosted_mut() {
+        if let Some(now) = from.hosted().find(|now| (now.uid, now.format, &now.path, &now.id) == (entry.uid, entry.format, &entry.path, &entry.id)) {
+            entry.state.clone_from(&now.state);
+        }
+    }
+}
+
+/// Gives the plugins of `to` the state a save stored in `stored` over the one they had in
+/// `unstored`; a plugin whose state in `to` is another one (loaded before or after) keeps it.
+pub(crate) fn carry_stored(unstored: &loopcraft_project::Project, stored: &loopcraft_project::Project, to: &mut loopcraft_project::Project) {
+    let same = |a: &Hosted, b: &Hosted| (a.uid, a.format, &a.path, &a.id) == (b.uid, b.format, &b.path, &b.id);
+    for entry in to.hosted_mut() {
+        if let (Some(was), Some(now)) = (unstored.hosted().find(|h| same(h, entry)), stored.hosted().find(|h| same(h, entry)))
+            && entry.state == was.state
+        {
+            entry.state.clone_from(&now.state);
+        }
     }
 }
 
@@ -255,6 +313,21 @@ mod tests {
     /// The same list for every test: they share the process's.
     fn install() {
         set_installed(vec![found("synth", true), found("verb", false)]);
+    }
+
+    #[test]
+    fn a_state_goes_only_to_the_same_plugin() {
+        let playing = |path: &str, state: &str| {
+            let mut project = loopcraft_project::Project::default();
+            let hosted = Hosted { path: path.into(), id: "synth".into(), state: state.into(), uid: 7, ..Hosted::default() };
+            project.channels[0].plugin = Plugin::of_hosted(hosted, true);
+            project
+        };
+        for (path, state) in [("a.clap", "bmV3"), ("b.clap", "b2xk")] {
+            let mut began = playing(path, "b2xk");
+            copy_states(&playing("a.clap", "bmV3"), &mut began);
+            assert_eq!(began.hosted().next().unwrap().state, state, "{path}");
+        }
     }
 
     #[test]
@@ -298,6 +371,11 @@ mod tests {
         let folder = dir.to_string_lossy().into_owned();
         assert_eq!(s.execute("plugin.folders", &json!({"add": folder})).unwrap()["folders"], json!([folder]));
         assert!(s.execute("plugin.folders", &json!({"add": dir.join("nope").to_string_lossy()})).is_err(), "only a folder that is there");
+        assert_eq!(s.execute("plugin.folders", &json!({"remove": folder})).unwrap()["folders"], json!([]));
+        // Adding a folder that is not there fails before any look and keeps the list as it was.
+        assert!(s.execute("plugin.addFolder", &json!({"path": dir.join("nope").to_string_lossy()})).is_err());
+        let added = s.execute("plugin.addFolder", &json!({"path": folder})).unwrap();
+        assert_eq!((added["folders"].clone(), added["rescanning"].clone()), (json!([folder]), json!(false)));
         assert_eq!(s.execute("plugin.folders", &json!({"remove": folder})).unwrap()["folders"], json!([]));
         std::fs::remove_dir_all(&dir).unwrap();
         // This build has nothing that looks for plugins, and says so.
