@@ -56,16 +56,9 @@ fn what_a_plugins_own_editor_changed_is_unsaved_work_and_in_the_recovery_copy() 
     hosted::set_loader(Box::new(Loads));
 
     let mut project = Project::default();
-    project.channels[0].plugin = Plugin::of_hosted(Hosted { id: "synth".into(), name: "Synth".into(), uid: 7, ..Hosted::default() }, true);
+    project.channels[0].plugin = Plugin::of_hosted(Hosted { id: "synth".into(), name: "Synth".into(), ..Hosted::default() }, true);
     let mut s = Session::new(project);
-    let loaded = (0..500).any(|_| {
-        let loaded = s.with_renderer(|r| r.hosts().get(7).is_some());
-        if !loaded {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        loaded
-    });
-    assert!(loaded, "the plugin loads");
+    load(&mut s);
     let kept = || autosave::recovery().unwrap().hosted().next().map(Hosted::state_bytes);
 
     let saved = root.join("saved.loopproj");
@@ -78,7 +71,7 @@ fn what_a_plugins_own_editor_changed_is_unsaved_work_and_in_the_recovery_copy() 
     s.take_in_plugin_edits();
     assert!(!s.dirty && !s.autosave().unwrap() && autosave::recovery().is_none());
     // What its own editor changes is, though nothing else is unsaved.
-    s.plugin_editor_shown(7);
+    s.plugin_editor_shown(uid(&s, 0));
     assert_eq!(s.project.hosted().next().map(Hosted::state_bytes), Some(vec![2]));
     s.take_in_plugin_edits();
     assert!(!s.dirty, "shown, and nothing changed in it");
@@ -113,20 +106,26 @@ fn what_a_plugins_own_editor_changed_is_unsaved_work_and_in_the_recovery_copy() 
     s.take_in_plugin_edits();
     assert!(s.revision == revision, "counted once");
 
-    // The same song again: its editor stays open. A song without the plugin closes it.
+    // Opened again, the song loads a plugin of its own, whose editor was not shown.
     s.execute("file.save", &path).unwrap();
     s.execute("file.open", &path).unwrap();
+    load(&mut s);
     KNOB.store(5, Ordering::Relaxed);
     s.take_in_plugin_edits();
-    assert!(s.dirty, "changed in the editor still open");
-    s.execute("file.new", &json!({})).unwrap();
-    s.execute("file.open", &path).unwrap();
-    s.take_in_plugin_edits();
     assert!(!s.dirty, "not shown since");
+    s.plugin_editor_shown(uid(&s, 0));
+    KNOB.store(9, Ordering::Relaxed);
+    s.take_in_plugin_edits();
+    assert!(s.dirty, "changed in the editor shown now");
     a_second_editor_shown_loses_no_edit_of_the_first(&mut s, &path);
     settings_a_plugin_fails_to_give_are_unsaved_work_once(&mut s, &path);
     recovered_settings_play_though_the_saved_song_is_open(&mut s, &root);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The uid the session gave the open project's plugin at `i`.
+fn uid(s: &Session, i: usize) -> u64 {
+    s.project.hosted().nth(i).unwrap().uid
 }
 
 /// Waits until the plugins of the open project are loaded.
@@ -139,20 +138,20 @@ fn load(s: &mut Session) {
     assert!(loaded, "the plugins load");
 }
 
-fn with_other(uid: u64) -> Plugin {
-    Plugin::of_hosted(Hosted { id: "other".into(), name: "Other".into(), uid, ..Hosted::default() }, true)
+fn with_other() -> Plugin {
+    Plugin::of_hosted(Hosted { id: "other".into(), name: "Other".into(), ..Hosted::default() }, true)
 }
 
 fn a_second_editor_shown_loses_no_edit_of_the_first(s: &mut Session, path: &Value) {
     let mut project = (*s.project).clone();
-    project.channels[1].plugin = with_other(8);
+    project.channels[1].plugin = with_other();
     *s = Session::new(project);
     load(s);
     s.execute("file.save", path).unwrap();
-    s.plugin_editor_shown(7);
+    s.plugin_editor_shown(uid(s, 0));
     KNOB.store(6, Ordering::Relaxed);
     let revision = s.revision;
-    s.plugin_editor_shown(8);
+    s.plugin_editor_shown(uid(s, 1));
     assert!(s.dirty && s.autosave().unwrap(), "the first plugin's edit is unsaved work");
     KNOB.store(7, Ordering::Relaxed);
     s.execute("transport.tempo", &json!({"bpm": 98})).unwrap();
@@ -179,8 +178,8 @@ fn settings_a_plugin_fails_to_give_are_unsaved_work_once(s: &mut Session, path: 
     assert_eq!(s.take_in_plugin_edits().len(), 1);
     assert!(!s.dirty, "the save said it");
     // Another editor shown finds it out too.
-    s.plugin_editor_shown(7);
-    s.plugin_editor_shown(8);
+    s.plugin_editor_shown(uid(s, 0));
+    s.plugin_editor_shown(uid(s, 1));
     s.execute("transport.tempo", &json!({"bpm": 97})).unwrap();
     assert!(s.autosave().unwrap());
     s.execute("file.save", path).unwrap();
@@ -199,13 +198,13 @@ fn settings_a_plugin_fails_to_give_are_unsaved_work_once(s: &mut Session, path: 
 /// As at a start that opens the last project first, and then offers the unsaved work on it.
 fn recovered_settings_play_though_the_saved_song_is_open(s: &mut Session, root: &std::path::Path) {
     let mut project = Project::default();
-    project.channels[0].plugin = with_other(1);
+    project.channels[0].plugin = with_other();
     let path = json!({"path": root.join("song.loopproj").to_str().unwrap()});
     *s = Session::new(project);
     load(s);
     OTHER_KNOB.store(2, Ordering::Relaxed);
     s.execute("file.save", &path).unwrap();
-    s.plugin_editor_shown(1);
+    s.plugin_editor_shown(uid(s, 0));
     OTHER_KNOB.store(3, Ordering::Relaxed);
     s.take_in_plugin_edits();
     assert!(s.autosave().unwrap());

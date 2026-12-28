@@ -6,7 +6,7 @@
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use loopcraft_audio::hosted::Unkept;
-use loopcraft_project::{Channel, EffectSlot, Format, Hosted, MAX_EFFECTS, Plugin};
+use loopcraft_project::{Channel, EffectSlot, Format, Hosted, MAX_EFFECTS, Plugin, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -230,7 +230,7 @@ fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
     if found.instrument {
         crate::commands::room_in_rack(s, 1)?;
     }
-    let uid = s.project.fresh_uid();
+    let uid = crate::new_uid();
     let hosted = Hosted { format: found.format, path: found.path, id: found.id, name: found.name.clone(), vendor: found.vendor, state: String::new(), uid };
     let plugin = Plugin::of_hosted(hosted, found.instrument);
     if found.instrument {
@@ -246,6 +246,16 @@ fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
     }
     effects.push(EffectSlot { plugin, ..EffectSlot::default() });
     Ok(json!({"insert": insert, "slot": effects.len() - 1, "uid": uid}))
+}
+
+/// Makes `plugin`, a clone of one of the project's, a copy with the settings that one has now: an
+/// installed plugin is loaded anew for it. Answers a warning when that one could not give them:
+/// `kept` (the copy, the file) has the ones it was last saved with.
+pub(crate) fn copied(s: &Session, plugin: &mut Plugin, kept: &str) -> Option<String> {
+    let hosted = plugin.hosted.as_mut()?;
+    let unkept = s.with_renderer(|r| r.hosts()).keep(hosted).err();
+    hosted.uid = 0;
+    unkept.map(|why| unkept_warning(&hosted.name, why, kept))
 }
 
 /// Writes the state each loaded copy has now into the project, so that what is written to disk
@@ -270,15 +280,69 @@ pub(crate) fn store_states(s: &mut Session) -> Vec<(u64, Unkept)> {
 /// or that failed to give it: `kept` (the file, the package) has the one the project held before.
 pub(crate) fn too_large_warnings(project: &loopcraft_project::Project, unkept: &[(u64, Unkept)], kept: &str) -> Vec<String> {
     let named = project.hosted().filter_map(|h| unkept.iter().find(|(uid, _)| *uid == h.uid).map(|(_, why)| (h, why)));
-    named
-        .map(|(h, why)| {
-            let why = match why {
-                Unkept::TooLarge => "its settings are too large to keep",
-                Unkept::Failed => "it failed to give its current settings",
-            };
-            format!("{}: {why} (the {kept} has the ones it was last saved with)", h.name)
-        })
-        .collect()
+    named.map(|(h, why)| unkept_warning(&h.name, *why, kept)).collect()
+}
+
+/// The warning for the plugin `name`, whose current state `kept` could not have for `why`.
+fn unkept_warning(name: &str, why: Unkept, kept: &str) -> String {
+    let why = match why {
+        Unkept::TooLarge => "its settings are too large to keep",
+        Unkept::Failed => "it failed to give its current settings",
+    };
+    format!("{name}: {why} (the {kept} has the ones it was last saved with)")
+}
+
+/// The open project turns from `left` into `now`, by a command, a step of the history or a project
+/// replaced: the installed plugins of `left` that `now` has no longer lose their running copies.
+/// `step`, the project the history keeps for an undo (from before `left` when a gesture goes on),
+/// and the start of each script running, which a failed script goes back to, keep the settings
+/// those have now: an undo, or the failure, loads them again with those. One that cannot give
+/// them comes back with those the project held, and the command that let go of it says so.
+pub(crate) fn let_go(s: &mut Session, left: &Project, step: Option<&mut Arc<Project>>, now: &Project) {
+    let removed = |hosted: &&Hosted| !now.hosted().any(|h| h.uid == hosted.uid);
+    if !left.hosted().any(|h| removed(&h)) {
+        return;
+    }
+    let hosts = s.with_renderer(|r| r.hosts());
+    let mut gone: Vec<Hosted> = left.hosted().filter(removed).cloned().collect();
+    let kept = if step.is_some() { "undo step" } else { "script's start" };
+    for hosted in &mut gone {
+        if let Err(why) = hosts.keep(hosted) {
+            s.unkept.push(unkept_warning(&hosted.name, why, kept));
+        }
+    }
+    for to in step.into_iter().chain(&mut s.scripts.bases) {
+        carry(|| gone.iter(), to);
+    }
+}
+
+/// Brings the installed plugins `to`, a project of the history, shares with `now` to the state
+/// `now` keeps: theirs may be from before it was last stored, and still have to be loaded.
+pub(crate) fn carry_states(now: &Project, to: &mut Arc<Project>) {
+    carry(|| now.hosted(), to);
+}
+
+/// Brings into `to` the settings the installed plugins `from` names have there.
+fn carry<'a, I: Iterator<Item = &'a Hosted>>(from: impl Fn() -> I, to: &mut Arc<Project>) {
+    let newer = |hosted: &Hosted| from().find(|h| h.uid == hosted.uid && h.state != hosted.state);
+    if to.hosted().any(|h| newer(h).is_some()) {
+        for hosted in Arc::make_mut(to).hosted_mut() {
+            if let Some(newer) = newer(hosted) {
+                hosted.state.clone_from(&newer.state);
+            }
+        }
+    }
+}
+
+/// Brings into `to`, the project a failed script goes back to, the settings `kept` (the script's
+/// start, with those of the plugins it let go of as they ran then) has for the installed plugins
+/// that play no longer: those the open project has no longer, and those it brought back (by an
+/// undo) that are not loaded again yet. They load again with those. The others play on, and keep
+/// the settings the project had.
+pub(crate) fn carry_removed(s: &Session, kept: &Project, to: &mut Arc<Project>) {
+    let hosts = s.with_renderer(|r| r.hosts());
+    let gone = |h: &&Hosted| !s.project.hosted().any(|l| l.uid == h.uid) || !hosts.plays(h);
+    carry(|| kept.hosted().filter(gone), to);
 }
 
 /// Gives the plugins of `to` the state they have in `from`.

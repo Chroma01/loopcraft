@@ -4520,21 +4520,21 @@ mod tests {
     /// A project saved in `dir`, with an installed plugin whose own editor is shown.
     fn with_plugin_editor(dir: &std::path::Path) -> rig::Rig {
         use loopcraft_project::{Hosted, Plugin, Project};
-        const UID: u64 = 7;
         std::fs::create_dir_all(dir).unwrap();
         rig::load_plugins();
         let path = dir.to_string_lossy().into_owned();
         rig::turn_knob(&path, 1);
         let mut project = Project::default();
-        project.channels[0].plugin = Plugin::of_hosted(Hosted { id: rig::KEPT.into(), path, name: "Kept".into(), uid: UID, ..Hosted::default() }, true);
+        project.channels[0].plugin = Plugin::of_hosted(Hosted { id: rig::KEPT.into(), path, name: "Kept".into(), ..Hosted::default() }, true);
         let mut rig = rig::Rig::hosted(Session::new(project), 1.0 / 60.0, |mut app| {
             app.attach_audio_recorder(Box::new(Input(true, Default::default(), None)));
             app.attach_plugin_host(Box::new(Idles(Default::default())));
             app.with_recovery()
         });
+        let uid = rig.app().session.project.hosted().next().unwrap().uid;
         let loaded = (0..3000).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(10));
-            rig.h.state_mut().session.with_renderer(|r| r.hosts().get(UID).is_some())
+            rig.h.state_mut().session.with_renderer(|r| r.hosts().get(uid).is_some())
         });
         assert!(loaded, "the plugin loads");
         let id = rig.app().session.project.channels[0].id;

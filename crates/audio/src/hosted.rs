@@ -421,26 +421,35 @@ impl Hosts {
     pub fn store_or_name(&self, project: &mut Project) -> (usize, Vec<(u64, Unkept)>) {
         let (mut changed, mut too_large) = (0, Vec::new());
         for entry in project.hosted_mut() {
-            let Some((_, shared)) = self.live.get(&entry.uid).filter(|(was, _)| was.is(entry)) else { continue };
-            let mut plugin = lock(shared);
-            let Some(state) = plugin.save() else {
-                if plugin.too_large() {
-                    too_large.push((entry.uid, Unkept::TooLarge));
-                } else if plugin.failed() {
-                    too_large.push((entry.uid, Unkept::Failed));
-                }
-                continue;
-            };
-            drop(plugin);
-            let before = std::mem::take(&mut entry.state);
-            if entry.set_state(&state) {
-                changed += usize::from(entry.state != before);
-            } else {
-                entry.state = before;
-                too_large.push((entry.uid, Unkept::TooLarge));
+            match self.keep(entry) {
+                Ok(kept) => changed += usize::from(kept),
+                Err(why) => too_large.push((entry.uid, why)),
             }
         }
         (changed, too_large)
+    }
+
+    /// Writes the state of the loaded copy that plays `entry` into it; whether that changed it. Or
+    /// why it could not ([`Unkept`]): the entry keeps the one it held.
+    pub fn keep(&self, entry: &mut Entry) -> Result<bool, Unkept> {
+        let Some((_, shared)) = self.live.get(&entry.uid).filter(|(was, _)| was.is(entry)) else { return Ok(false) };
+        let mut plugin = lock(shared);
+        let Some(state) = plugin.save() else {
+            return if plugin.too_large() {
+                Err(Unkept::TooLarge)
+            } else if plugin.failed() {
+                Err(Unkept::Failed)
+            } else {
+                Ok(false)
+            };
+        };
+        drop(plugin);
+        let before = std::mem::take(&mut entry.state);
+        if entry.set_state(&state) {
+            return Ok(entry.state != before);
+        }
+        entry.state = before;
+        Err(Unkept::TooLarge)
     }
 }
 

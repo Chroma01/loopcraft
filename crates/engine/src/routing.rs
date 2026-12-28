@@ -318,9 +318,10 @@ fn copy_effect(s: &mut Session, p: &Value) -> Result<Value> {
     let fx = s.project.mixer.get(i).ok_or_else(|| missing("mixer track", i))?.effects.get(slot).ok_or_else(|| missing("effect slot", slot))?;
     let kind = fx.plugin.kind.id();
     let mut effect = fx.clone();
+    let unkept = crate::hosting::copied(s, &mut effect.plugin, "copy");
     let target_instance = effect.link.as_mut().and_then(target_effect).and_then(|(i, n)| s.project.mixer.get(*i)?.effects.get(*n)).map(|fx| fx.instance);
     s.effect_clip = Some(CopiedEffect { effect, target_instance });
-    Ok(json!({"kind": kind}))
+    Ok(crate::with_warnings(json!({"kind": kind}), unkept.into_iter().collect()))
 }
 
 fn paste_effect(s: &mut Session, p: &Value) -> Result<Value> {
@@ -625,7 +626,8 @@ fn trim_unused(s: &mut Session, p: &Value) -> Result<Value> {
 /// Gives `dst` the sound of `src`: its name, colour, level, pan and effects. `dst` keeps its own
 /// routing, mute and solo. `src` may come from a file: its numbers are brought into range. What a
 /// Peak or Envelope Controller in it drove comes along, as the place in the mixer or the channel
-/// it named; only a controller has a link ([`unlink_unknown`] drops what a project lacks).
+/// it named; only a controller has a link ([`unlink_unknown`] drops what a project lacks). An
+/// installed plugin is loaded anew, in the state `src` has.
 fn adopt(dst: &mut Insert, src: Insert) {
     let within = |v: f32, min: f32, max: f32, or: f32| if v.is_finite() { v.clamp(min, max) } else { or };
     dst.name = src.name.chars().take(64).collect();
@@ -643,22 +645,33 @@ fn adopt(dst: &mut Insert, src: Insert) {
             let link = fx.link.clone().filter(|_| fx.plugin.kind.controller().is_some());
             let mut fx = EffectSlot { mix: within(fx.mix, 0.0, 1.0, 1.0), link, ..fx };
             fx.renew();
+            if let Some(hosted) = &mut fx.plugin.hosted {
+                hosted.uid = 0;
+            }
             fx
         })
         .collect();
+}
+
+/// Mixer track `i`, cloned with the settings its installed plugins have now, and a warning for
+/// each that could not give them: `kept` (the copy, the file) has the ones it was last saved with.
+fn copied(s: &Session, i: usize, kept: &str) -> Result<(Insert, Vec<String>)> {
+    let mut insert = s.project.mixer.get(i).ok_or_else(|| missing("mixer track", i))?.clone();
+    let unkept = insert.effects.iter_mut().filter_map(|fx| crate::hosting::copied(s, &mut fx.plugin, kept)).collect();
+    Ok((insert, unkept))
 }
 
 fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let from = index(p, "insert", s.insert)?;
     need(p, "to")?;
     let to = index(p, "to", 0)?;
-    let src = s.project.mixer.get(from).ok_or_else(|| missing("mixer track", from))?.clone();
+    let (src, unkept) = copied(s, from, "copy")?;
     if to == from {
         return Err(Error::BadParam(format!("mixer track {from} is the one being copied")));
     }
     adopt(s.edit().mixer.get_mut(to).ok_or_else(|| missing("mixer track", to))?, src);
     reslot(s, to, |_| None);
-    Ok(json!({"to": to}))
+    Ok(crate::with_warnings(json!({"to": to}), unkept))
 }
 
 fn save_state(s: &mut Session, p: &Value) -> Result<Value> {
@@ -668,11 +681,12 @@ fn save_state(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let i = index(p, "insert", s.insert)?;
     let mut state = Insert::default();
-    adopt(&mut state, s.project.mixer.get(i).ok_or_else(|| missing("mixer track", i))?.clone());
+    let (src, unkept) = copied(s, i, "file")?;
+    adopt(&mut state, src);
     let json = serde_json::to_vec_pretty(&state).map_err(|e| Error::Io(e.to_string()))?;
     // Atomic: a failed save never truncates the file that was there.
     craft_atomic::atomic_write(std::path::Path::new(&path), &json).map_err(|e| Error::Io(format!("{path}: {e}")))?;
-    Ok(json!({"path": path}))
+    Ok(crate::with_warnings(json!({"path": path}), unkept))
 }
 
 fn load_state(s: &mut Session, p: &Value) -> Result<Value> {

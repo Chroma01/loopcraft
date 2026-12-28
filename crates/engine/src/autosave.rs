@@ -28,12 +28,11 @@ use crate::{Error, Result, Session};
 
 pub const COMMANDS: &[Command] = &[
     no_history(cmd("file.recover", "Recover unsaved work", "", "", "", |s, _| {
-        let (copy, mut project) = s.recovery_copy().ok_or_else(|| Error::NotFound("nothing to recover".into()))?;
+        let (copy, project) = s.recovery_copy().ok_or_else(|| Error::NotFound("nothing to recover".into()))?;
         // The copy being recovered stays on disk until the work has a new one, even when this session
         // wrote it, or was done with it and could not remove it.
         (s.autosaved, s.copy) = (None, None);
         s.stale_copies.retain(|stale| stale.path != copy.path);
-        give_new_uids(&mut project, &s.project);
         let mut warnings = s.replace_project(project, None);
         // Recovered work has never been saved anywhere the user chose.
         s.dirty = true;
@@ -198,15 +197,6 @@ pub fn recovery() -> Option<Project> {
     Some(newest()?.1)
 }
 
-/// Gives the installed plugins of `project` uids that none of `open` has: under the uid of one that
-/// is loaded, that copy would play on with its own settings, and the next save would write those.
-fn give_new_uids(project: &mut Project, open: &Project) {
-    let free = (1..).filter(|uid| open.hosted().all(|loaded| loaded.uid != *uid));
-    for (hosted, uid) in project.hosted_mut().zip(free) {
-        hosted.uid = uid;
-    }
-}
-
 impl Session {
     /// The work to offer at start-up, and how long ago its copy was written: zero when the file
     /// system keeps no time for it, the clock is behind that time, or the file could not be moved
@@ -271,15 +261,6 @@ impl Session {
             let _ = crate::hosting::store_states(self);
             self.shown_editors.insert(uid);
         }
-    }
-
-    /// Forgets the shown editors but those of plugins that the project before this one, `before`,
-    /// has too: the loaded copy of such a plugin plays on, and its editor stays open.
-    pub(crate) fn keep_shown_editors(&mut self, before: &Project) {
-        self.unkept_editors.clear();
-        let plugin = |project: &Project, uid| project.hosted().find(|h| h.uid == uid).map(|h| (h.format, h.path.clone(), h.id.clone()));
-        let project = &self.project;
-        self.shown_editors.retain(|uid| plugin(project, *uid).is_some_and(|now| plugin(before, *uid) == Some(now)));
     }
 
     /// Takes into the project what installed plugins hold by now, for a host about to ask whether to

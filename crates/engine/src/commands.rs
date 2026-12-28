@@ -765,9 +765,10 @@ fn channel_clone(s: &mut Session, p: &Value) -> Result<Value> {
     room_in_rack(s, 1)?;
     let i = index(p, "channel", s.channel)?;
     let was = channel_ids(s);
-    let project = s.edit();
-    let src = project.channels.get(i).ok_or_else(|| missing("channel", i))?.clone();
+    let mut src = s.project.channels.get(i).ok_or_else(|| missing("channel", i))?.clone();
+    let unkept = crate::hosting::copied(s, &mut src.plugin, "copy");
     let src_id = src.id;
+    let project = s.edit();
     let new = project.add_channel(src).ok_or_else(rack_full)?;
     let new_id = project.channels.get(new).map_or(0, |c| c.id);
     for pat in &mut project.patterns {
@@ -780,7 +781,7 @@ fn channel_clone(s: &mut Session, p: &Value) -> Result<Value> {
     project.channels.insert(i + 1, ch);
     project.follow_channels(&was);
     s.channel = i + 1;
-    Ok(json!({"channel": i + 1}))
+    Ok(crate::with_warnings(json!({"channel": i + 1}), unkept.into_iter().collect()))
 }
 
 fn channel_move(s: &mut Session, p: &Value) -> Result<Value> {

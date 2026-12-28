@@ -520,7 +520,10 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             // the track armed on it. Saved or opened on the way, it may differ from its file now:
             // it counts as unsaved.
             s.dirty |= dirty || !Arc::ptr_eq(&before, &s.project);
-            (s.project, (s.pattern, s.channel, s.insert), s.undo, s.redo, s.last_drag, s.path) = (before, selected, undo, redo, None, path);
+            // Only the plugins it let go of take the settings they ran with: they load again.
+            let mut restored = before;
+            crate::hosting::carry_removed(s, &base, &mut restored);
+            (s.project, (s.pattern, s.channel, s.insert), s.undo, s.redo, s.last_drag, s.path) = (restored, selected, undo, redo, None, path);
             s.pattern_ids = pattern_ids;
             s.view.arrange.armed = armed;
             s.controllers.program = program;
