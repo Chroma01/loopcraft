@@ -5,6 +5,7 @@
 //! they gave, the file pick to send and the pick answered. Each result is taken once from the host and
 //! each pick answer once from the file service, so a second pass in the same frame applies nothing again.
 
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -136,6 +137,8 @@ pub(crate) struct Pending {
     unsaved: Option<(String, Value)>,
     /// The revision that question is about.
     asked_at: u64,
+    /// The same, where it came up again for what plugins changed meanwhile.
+    plugins_asked_at: Option<u64>,
     /// The command that waits for Save to leave the project clean: a save that asks for its path
     /// finishes in a later pass.
     after_save: Option<(String, Value)>,
@@ -270,16 +273,21 @@ pub(crate) fn settle_recovery(app: &mut LoopcraftApp) {
         app.end_note_take();
     }
     let unkept = if asked && playing { Vec::new() } else { app.session.take_in_plugin_edits() };
-    if !work_let_go(app) {
-        // As below, only the terminal is left to say it.
-        unkept.iter().for_each(|warning| eprintln!("loopcraft: {warning}"));
-    }
     if work_let_go(app) || !app.session.dirty {
         app.session.clear_autosave();
     } else if let Err(e) = app.session.autosave() {
-        // The window is gone, so the status line can't say it. An earlier timed copy stays.
-        eprintln!("loopcraft: the unsaved work could not be kept in full: {e}");
+        // An earlier timed copy stays.
+        tell_terminal(&format!("the unsaved work could not be kept in full: {e}"));
     }
+    if !work_let_go(app) {
+        unkept.iter().for_each(|warning| tell_terminal(warning));
+    }
+}
+
+/// Says `message` on the terminal, now that the window is gone. One that takes nothing (a closed
+/// pipe) must not end the exit, as it would with `eprintln!`.
+fn tell_terminal(message: &str) {
+    let _ = writeln!(std::io::stderr().lock(), "loopcraft: {message}");
 }
 
 /// Runs once per root pass: the update flow, the dialogs, then their answers and the
@@ -318,10 +326,7 @@ pub(crate) fn close_requested(app: &mut LoopcraftApp) -> CloseDecision {
         return CloseDecision::Close;
     }
     if !app.session.jobs.busy() {
-        // What a take has captured is in the project, and so unsaved work, only once it ends. So is
-        // what a plugin's own editor changed, once it is asked for.
-        app.end_take();
-        app.session.take_in_plugin_edits();
+        app.take_in_work();
     }
     if app.session.dirty || app.session.jobs.busy() {
         app.invoke("file.exit");
@@ -434,7 +439,11 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
     }
     if let Some(result) = app.dialogs.take::<HostedUnsavedChangesDialog>() {
         let then = app.pending.unsaved.take();
-        match (result.ok().map(|answer| answer.answer), then) {
+        let answer = result.ok().map(|answer| answer.answer);
+        if answer != Some(CloseAnswer::DontSave) {
+            app.pending.plugins_asked_at = None;
+        }
+        match (answer, then) {
             (Some(CloseAnswer::Save), Some((id, params))) => {
                 // What the save says, and only that, is in the hint bar once it has run.
                 app.status.clear();
@@ -448,7 +457,7 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
             }
             (Some(CloseAnswer::DontSave), Some((id, params))) => {
                 // Work done while the question was up is asked about in its turn.
-                app.pending.confirmed = app.pending.asked_at == app.session.revision;
+                app.pending.confirmed = is_still_let_go(app, app.pending.asked_at);
                 app.invoke_with(&id, params);
             }
             _ => {}
@@ -597,11 +606,11 @@ fn answer_pick(app: &mut LoopcraftApp, ui: &Ui) {
 /// the project clean; but not where the save warned (a plugin whose current settings it could not
 /// keep): the warning stays in the hint bar and the project stays open, so that it is read before
 /// what it warns about is gone. The command run again goes on, with nothing unsaved to ask about.
-/// A plugin's state that moves on right after the save is no reason to ask again; an audio take that
-/// began while the question or the pick was up is.
+/// A plugin's state that moves on right after the save is no reason to ask again; a take that began
+/// while the question or the pick was up is.
 fn after_saved(app: &mut LoopcraftApp, id: &str, params: Value) {
     if app.status.is_empty() {
-        app.end_take();
+        app.end_unwritten_takes();
         app.pending.confirmed = !app.session.dirty;
         app.invoke_with(id, params);
     } else {
@@ -609,11 +618,17 @@ fn after_saved(app: &mut LoopcraftApp, id: &str, params: Value) {
     }
 }
 
-/// Whether the project is as it was at `revision`, with all that is not in it yet taken in.
-fn is_still_at(app: &mut LoopcraftApp, revision: u64) -> bool {
-    app.end_take();
+/// Whether the project is still at `revision`, the one the user let go, with the work done since
+/// taken in. What plugins changed is asked about only once more: one that automation moves, or
+/// whose settings never read the same, would bring the question up for ever.
+fn is_still_let_go(app: &mut LoopcraftApp, revision: u64) -> bool {
+    app.end_unwritten_takes();
+    let without_plugins = app.session.revision;
     app.session.take_in_plugin_edits();
-    app.session.revision == revision
+    let plugins_changed = app.session.revision != without_plugins;
+    let let_go = without_plugins == revision && (!plugins_changed || app.pending.plugins_asked_at == Some(revision));
+    app.pending.plugins_asked_at = Some(app.session.revision).filter(|_| plugins_changed && !let_go);
+    let_go
 }
 
 /// Runs what waited for `path`.
@@ -623,7 +638,7 @@ fn run_then(app: &mut LoopcraftApp, then: Then, path: PathBuf) {
         Then::Run(id, mut params, let_go) => {
             set_param(&mut params, "path", json!(text));
             // `invoke_with` takes this word once, for this call only.
-            app.pending.confirmed = let_go.is_some_and(|revision| is_still_at(app, revision));
+            app.pending.confirmed = let_go.is_some_and(|revision| is_still_let_go(app, revision));
             app.invoke_with(id, params);
         }
         Then::Set(id, mut params, field) => {

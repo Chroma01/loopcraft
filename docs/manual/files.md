@@ -29,7 +29,8 @@ from File settings. With unsaved changes each of them asks first: **Save** (and 
 unless the save was cancelled or failed), **Don't save** or **Cancel**. A save that warns (an installed
 plugin whose current settings it could not keep) stops there instead: the project stays open, saved,
 with the warning in the hint bar, and choosing the command again goes ahead. This is so whether
-Save writes in place or first asks where.
+Save writes in place or first asks where. A take still being recorded ends before the question and
+counts as a change, also a note whose key is still down.
 
 **Options ▸ General settings ▸ Reopen last project** starts LoopCraft on the project you last
 opened or saved instead of a new one (off unless you switch it on; a project given on the command
