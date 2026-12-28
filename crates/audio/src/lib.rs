@@ -53,10 +53,11 @@ pub use realtime::{Basis, Callback, Snapshot, Staged};
 /// How many levels a spectrum analyser reports ([`Renderer::spectrum`], [`Snapshot::spectra`]).
 pub const SPECTRUM_BINS: usize = analyser::SIZE / 2;
 use realtime::{Live, Scratch};
+pub use sculpt::pitch_moves;
 pub use slicer::{SLICE_KEYS, slices};
 pub use stretch::{Reading, Stretched};
-pub use voice::clip_scatter;
 use voice::{Spare, Voice};
+pub use voice::{clip_scatter, crossfade, loop_of};
 
 /// What the files named by [`loopcraft_project::Plugin::sample`] hold, by that path: decoded
 /// audio (the bank is used as that map), parsed SoundFonts, and the transients and the markers
@@ -3713,6 +3714,22 @@ pub fn tempo_clip_at(project: &Project, pos: f64) -> Option<(&Clip, f32)> {
 /// The placement to write into when recording the parameter heard at this position.
 pub fn automation_clip_at<'a>(project: &'a Project, pos: f64, target: &Target) -> Option<(&'a Clip, f32)> {
     automation_of(project, pos, |of| of == target).filter_map(|(clip, auto, local)| Some((clip, auto.value_at(local, project.tempo)?))).last()
+}
+
+/// The instrument of the channel with id `channel` as a reversed clip whose whole play starts at
+/// song position `pos` plays it: what is stored, with the automation it starts with written over
+/// it ([`automation_before`]), as the render reads it for that play.
+pub fn plugin_at(project: &Project, channel: u32, pos: f64) -> Option<loopcraft_project::Plugin> {
+    let mut plugin = project.channels.iter().find(|c| c.id == channel)?.plugin.clone();
+    for (target, value) in automation_before(project, pos) {
+        if let Target::ChannelParam { channel: id, param } = *target
+            && id == channel
+            && let Some(scale) = project.automation_scale(target)
+        {
+            plugin.set(param, scale.units(value));
+        }
+    }
+    Some(plugin)
 }
 
 /// The automation playing from song position `pos` on: each target with the value its curve

@@ -76,6 +76,24 @@ const ACCENT_SWEEP: f32 = 2.0;
 const ACCENT_FEEDBACK: f32 = 0.3;
 const ACCENT_LEVEL: f32 = 0.5;
 
+/// The fewest frames a loop goes around: a shorter one is not played.
+const MIN_LOOP: f64 = 2.0;
+
+/// The loop region the sampler `p` goes around in a sample `frames` long, in frames, and whether
+/// it bounces (ping-pong) instead of wrapping; `None` when it plays the sample once.
+pub fn loop_of(p: &Plugin, frames: f64) -> Option<(f64, f64, bool)> {
+    let mode = p.get(sampler::LOOP) as usize;
+    let (_, (a, b)) = sampler::regions(p);
+    let (a, b) = (f64::from(a) * frames, f64::from(b) * frames);
+    (p.kind == PluginKind::Sampler && mode > 0 && b - a >= MIN_LOOP).then_some((a, b, mode == 2))
+}
+
+/// How many frames of the end of its loop `(start, end)` the sampler `p` crosses over into the
+/// loop's start (one that wraps), in a sample of `rate` frames a second.
+pub fn crossfade(p: &Plugin, (a, b): (f64, f64), rate: f64) -> f64 {
+    (f64::from(p.get(sampler::CROSSFADE)) / 1000.0 * rate).min((b - a) / 2.0)
+}
+
 /// How many times a grid to add to a number, and take away again, to round it to that grid.
 const ROUNDS_TO_GRID: f64 = 1.5 * (1_u64 << 52) as f64;
 
@@ -100,12 +118,11 @@ impl Cut {
     /// The sampler's: its start and end, loop, direction, gain and declick parameters.
     fn of_sampler(p: &Plugin, buf: &AudioBuffer) -> Self {
         let frames = buf.frames() as f64;
-        let ((lo, hi), (a, b)) = sampler::regions(p);
+        let ((lo, hi), _) = sampler::regions(p);
         let at = |fraction: f32| f64::from(fraction) * frames;
-        let mode = p.get(sampler::LOOP) as usize;
         Cut {
             span: (at(lo), at(hi)),
-            looped: (mode > 0).then(|| (at(a), at(b), mode == 2)),
+            looped: loop_of(p, frames),
             reverse: p.get(sampler::REVERSE) >= 0.5,
             rate: f64::from(buf.sample_rate),
             gain: db_to_gain(p.get(sampler::GAIN)),
@@ -237,8 +254,7 @@ impl Playhead {
     fn refine(&mut self, p: &Plugin, vel: f32, struck: f32) {
         self.cubic = p.get(sampler::INTERPOLATION) >= 0.5;
         if let Some((a, b, false)) = self.looped {
-            let cross = f64::from(p.get(sampler::CROSSFADE)) / 1000.0 * f64::from(self.buf.sample_rate);
-            self.cross = on_grid(cross.min((b - a) / 2.0), self.grid);
+            self.cross = on_grid(crossfade(p, (a, b), f64::from(self.buf.sample_rate)), self.grid);
         }
         let (room, forwards) = (self.span.1 - self.span.0, self.step.signum());
         let into = f64::from(p.get(sampler::VEL_START) * (1.0 - vel)) * room;
@@ -349,7 +365,7 @@ impl Playhead {
             _ => 0.0,
         };
         // A loop needs at least two frames to go around.
-        let looped = cut.looped.filter(|(a, b, _)| b - a >= 2.0);
+        let looped = cut.looped.filter(|(a, b, _)| b - a >= MIN_LOOP);
         let grid = if looped.is_some() { fineness(buf.frames()) } else { 0.0 };
         let on_grid = |place: f64| on_grid(place, grid);
         let (span, skip) = ((on_grid(span.0), on_grid(span.1)), on_grid(skip));
