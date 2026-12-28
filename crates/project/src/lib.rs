@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 mod bars;
 mod curve;
 pub mod hosted;
+mod newer;
 pub mod perform;
 mod plugins;
 mod sanitise;
@@ -265,6 +266,84 @@ pub const CLIP_STRETCH: (f32, f32) = (0.25, 4.0);
 pub const CLIP_TRANSPOSE: f32 = 24.0;
 pub const CLIP_FINE: f32 = 100.0;
 
+/// The surrounding placement of a marker-cut part, for its fades and tempo-warped sample.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MarkerSlice {
+    pub before: Tick,
+    pub after: Tick,
+    pub original_offset: Tick,
+    /// Ticks trimmed from the current warp when a slip gave it different bounds from the fades.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warp_trims: Option<(Tick, Tick)>,
+    /// Source offset assigned to this part when cut, before any slip edit.
+    pub cut_offset: Option<Tick>,
+    /// The fades the cut left the part: while they stand, they run on through the cut.
+    pub fade_in: SliceFade,
+    pub fade_out: SliceFade,
+}
+
+/// A fade a part was cut from: it plays on through the part while the part keeps the fade the cut left it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SliceFade {
+    /// The part's own fade when cut.
+    pub kept: Tick,
+    /// The whole fade, from where it starts (or, for a fade out, ends) beyond the part.
+    pub len: Tick,
+    /// The ticks of it that lie beyond the part's edge.
+    pub trimmed: Tick,
+    /// It started on a voice that waited out the sampler's envelope delay.
+    pub delayed: bool,
+}
+
+impl SliceFade {
+    /// Whether a part whose own fade is `fade` still plays this one.
+    pub fn inherited(self, fade: Tick) -> bool {
+        self.len > 0 && fade == self.kept
+    }
+
+    /// What is left of it once `by` more ticks are cut off a part that played `fade` (on a voice
+    /// that waited out the delay if `delayed`), leaving that part a fade of `kept`.
+    fn trimmed(self, fade: Tick, by: Tick, kept: Tick, delayed: bool) -> Self {
+        let whole = if self.inherited(fade) { self } else { SliceFade { len: fade, trimmed: 0, delayed, kept: fade } };
+        SliceFade { kept, trimmed: whole.trimmed.saturating_add(by), ..whole }
+    }
+}
+
+impl MarkerSlice {
+    /// What is left of the part playing `audio` once `left` ticks are cut from its start and
+    /// `right` from its end, leaving it the fades `kept`: it keeps its warp, its fades and its
+    /// source. It plays on from the audio before it as a continuation where `continues`, and
+    /// otherwise only if the part already was one.
+    pub fn trimmed(self, audio: &AudioProps, (left, right): (Tick, Tick), kept: (Tick, Tick), continues: bool) -> Self {
+        if (left, right) == (0, 0) {
+            return self;
+        }
+        let delayed = self.before == 0;
+        let before = if continues || !delayed { self.before.saturating_add(left) } else { 0 };
+        let after = self.after.saturating_add(right);
+        let (warp_left, warp_right) = self.warp_trims.unwrap_or((self.before, self.after));
+        let warp = (warp_left.saturating_add(left), warp_right.saturating_add(right));
+        MarkerSlice {
+            before,
+            after,
+            warp_trims: (warp != (before, after)).then_some(warp),
+            cut_offset: self.cut_offset.map(|offset| offset.saturating_add(left)),
+            fade_in: self.fade_in.trimmed(audio.fade_in, left, kept.0, delayed),
+            fade_out: self.fade_out.trimmed(audio.fade_out, right, kept.1, delayed),
+            ..self
+        }
+    }
+
+    /// The trims into the shared warp if it still covers the part's source offset.
+    pub fn shared_warp_trims(self, offset: Tick) -> Option<(Tick, Tick)> {
+        let (before, after) = self.warp_trims.unwrap_or((self.before, self.after));
+        (self.cut_offset == Some(offset) || offset.checked_sub(self.original_offset).is_some_and(|into| into <= before.saturating_add(after)))
+            .then_some((before, after))
+    }
+}
+
 /// How a clip plays its sample, plus placement properties for automation trims and frozen tracks.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -274,6 +353,8 @@ pub struct AudioProps {
     /// The fades at the clip's two ends, in ticks.
     pub fade_in: Tick,
     pub fade_out: Tick,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marker_slice: Option<MarkerSlice>,
     /// How many ticks past the clip's end its fade out reaches silence (0 = at its end): the
     /// sounding part of a reversed clip cut off the silence after it keeps the fade it was in.
     #[serde(skip_serializing_if = "is_zero")]
@@ -307,6 +388,47 @@ pub struct AudioProps {
     /// differ when part of that step already fit in the placement.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub automation_tail: Option<(Tick, Tick)>,
+    /// The play a trimmed reversed clip is a part of. Absent in older files, and where the clip
+    /// plays the same without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub untrimmed: Option<Untrimmed>,
+}
+
+/// The whole backwards play of a reversed clip, before its edges were trimmed: its length says how
+/// far into the sample it starts, and its start which tempo and sampler settings it keeps. They are
+/// read off the song there, so an edit of the song under the part cut off still counts, and so does
+/// moving the clip to where the tempo or the automation before it differs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Untrimmed {
+    /// The ticks from its start to the clip's; negative where the clip starts first.
+    pub lead: f64,
+    /// Its length in ticks; negative where the clip starts first and is silent before it starts.
+    pub len: f64,
+}
+
+impl Untrimmed {
+    pub fn in_range(&self) -> bool {
+        let limit = f64::from(MAX_TICK);
+        self.lead.abs() <= limit && self.len.abs() <= limit
+    }
+
+    /// With both ends in the range a file keeps, as a clip's own ticks stop at its end.
+    pub fn clamped(self) -> Self {
+        let limit = f64::from(MAX_TICK);
+        Self { lead: self.lead.clamp(-limit, limit), len: self.len.clamp(-limit, limit) }
+    }
+
+    /// The whole play of the part that starts `by` ticks later.
+    pub fn after(self, by: Tick) -> Self {
+        Self { lead: self.lead + f64::from(by), ..self }.clamped()
+    }
+
+    /// It from the clip's start on, where that comes first.
+    pub fn from_clip(self) -> Self {
+        let early = (-self.lead).max(0.0);
+        Self { lead: self.lead + early, len: self.len + early }
+    }
 }
 
 impl Default for AudioProps {
@@ -314,6 +436,7 @@ impl Default for AudioProps {
         let (curve_in, curve_out) = Default::default();
         AudioProps {
             gain: 0.0,
+            marker_slice: None,
             fade_in: 0,
             fade_out: 0,
             fade_out_past: 0,
@@ -328,11 +451,17 @@ impl Default for AudioProps {
             frozen: 0,
             automation_trimmed: None,
             automation_tail: None,
+            untrimmed: None,
         }
     }
 }
 
 impl AudioProps {
+    /// Whether the voice applies the clip's stretch directly to its playback rate.
+    pub fn resampled(&self) -> bool {
+        self.resample && self.stretched() && self.pitch() == 1.0
+    }
+
     /// Whether the clip plays a stretched copy of its sample: it has a stretch, or keeps its
     /// length while repitched.
     pub fn stretched(&self) -> bool {
@@ -692,16 +821,26 @@ impl Project {
     /// channel to where it is now, and is 0 (none) once the channel is gone. A number that named
     /// no channel stays.
     pub fn follow_channels(&mut self, was: &[u32]) {
-        use plugins::envelope_controller as ev;
-        let now: Vec<u32> = self.channels.iter().map(|ch| ch.id).collect();
-        if was == now {
+        if self.channels.iter().map(|ch| ch.id).eq(was.iter().copied()) {
             return;
         }
+        // The first row of each id.
+        let mut now = std::collections::HashMap::new();
+        for (row, ch) in self.channels.iter().enumerate() {
+            now.entry(ch.id).or_insert(row);
+        }
+        self.follow_rows(&was.iter().map(|id| now.get(id).copied()).collect::<Vec<_>>());
+    }
+
+    /// [`Project::follow_channels`], given the row each row of the rack is at now (`None`: its
+    /// channel is gone).
+    fn follow_rows(&mut self, now: &[Option<usize>]) {
+        use plugins::envelope_controller as ev;
         // A channel number as it was, as it is now; `None` for one that named no channel.
         let follow = |number: f32| {
             let number = number.round();
-            let id = (number >= 1.0).then(|| was.get(number as usize - 1)).flatten()?;
-            Some(now.iter().position(|other| other == id).map_or(0.0, |at| (at + 1) as f32))
+            let row = (number >= 1.0).then(|| now.get(number as usize - 1)).flatten()?;
+            Some(row.map_or(0.0, |at| (at + 1) as f32))
         };
         let plugins = self.mixer.iter_mut().flat_map(|insert| &mut insert.effects).map(|slot| &mut slot.plugin);
         for plugin in plugins.filter(|plugin| plugin.kind == PluginKind::EnvelopeController) {
@@ -846,6 +985,26 @@ impl Project {
 impl Clip {
     pub fn end(&self) -> Tick {
         self.start.saturating_add(self.len)
+    }
+
+    /// Whether the clip is audio that plays backwards.
+    pub fn plays_backwards(&self) -> bool {
+        self.audio.reversed && matches!(self.source, ClipSource::Audio { .. })
+    }
+
+    /// What a reversed clip plays a part of: all of its own play, unless it was trimmed.
+    pub fn untrimmed(&self) -> Untrimmed {
+        self.audio.untrimmed.unwrap_or(Untrimmed { lead: 0.0, len: f64::from(self.len) })
+    }
+
+    /// The offset and the untrimmed play of what the clip plays from `by` ticks after its start.
+    /// shortcut: a reversed clip without an untrimmed play is taken as if it played forwards; only a
+    /// recorded performance asks that, where a take began in the middle of one.
+    pub fn source_after(&self, by: Tick) -> (Tick, Option<Untrimmed>) {
+        match self.audio.untrimmed.filter(|_| self.plays_backwards()) {
+            Some(whole) => (self.offset, Some(whole.after(by))),
+            None => (self.offset.saturating_add(by).min(MAX_TICK), None),
+        }
     }
 
     /// Where the automatically added part of a final step yields to other clips.
@@ -1142,6 +1301,10 @@ pub struct Project {
     /// The file format the project was written in ([`VERSION`]); 0 for a file from before it was kept.
     #[serde(default)]
     pub version: u32,
+    /// `Some` for a file [`Project::from_json`] could read only in part, as a later LoopCraft wrote
+    /// it: what it says about that beyond what [`Project::sanitise`] says, which also clears it.
+    #[serde(skip)]
+    pub read_in_part: Option<Vec<String>>,
     pub title: String,
     pub tempo: f32,
     /// 0..1: how late every second sixteenth plays (1 = a full triplet shuffle).
@@ -1197,6 +1360,7 @@ impl Default for Project {
     fn default() -> Self {
         let mut p = Project {
             version: VERSION,
+            read_in_part: None,
             title: String::new(),
             tempo: 130.0,
             swing: 0.0,

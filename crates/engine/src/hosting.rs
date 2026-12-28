@@ -298,17 +298,53 @@ pub(crate) fn carry_states(now: &Project, to: &mut Arc<Project>) {
     }
 }
 
-/// Brings into `to`, the project a failed script goes back to, the settings `stored` (the project
-/// it started from, with the running settings) has for the installed plugins `left` has no longer:
-/// their running copies went, and they load again. The others play on, and keep the settings the
-/// project had.
-pub(crate) fn carry_removed(stored: &Project, left: &Project, to: &mut Arc<Project>) {
-    let newer = |hosted: &Hosted| stored.hosted().find(|h| h.uid == hosted.uid && h.state != hosted.state && !left.hosted().any(|l| l.uid == h.uid));
+/// Brings into `to` the settings `from` has for the installed plugins `gone` picks.
+fn carry_gone(from: &Project, gone: impl Fn(&Hosted) -> bool, to: &mut Arc<Project>) {
+    let newer = |hosted: &Hosted| from.hosted().find(|h| h.uid == hosted.uid && h.state != hosted.state && gone(h));
     if to.hosted().any(|h| newer(h).is_some()) {
         for hosted in Arc::make_mut(to).hosted_mut() {
             if let Some(newer) = newer(hosted) {
                 hosted.state.clone_from(&newer.state);
             }
+        }
+    }
+}
+
+/// Keeps in the start of each script running, `bases`, the settings `was` kept ([`keep_removed`])
+/// for the installed plugins `now` has no longer: an undo of the script, or its failure, loads
+/// them again with those.
+pub(crate) fn keep_removed_in(bases: &mut [Arc<Project>], was: &Project, now: &Project) {
+    for base in bases {
+        carry_gone(was, |h| !now.hosted().any(|n| n.uid == h.uid), base);
+    }
+}
+
+/// Brings into `to`, the project a failed script goes back to, the settings `kept` (the script's
+/// start, with those of the plugins it let go of as they ran then) has for the installed plugins
+/// the open project has no longer: their running copies went, and they load again. The others
+/// play on, and keep the settings the project had.
+pub(crate) fn carry_removed(s: &Session, kept: &Project, to: &mut Arc<Project>) {
+    carry_gone(kept, |h| !s.project.hosted().any(|l| l.uid == h.uid), to);
+}
+
+/// Gives the plugins of `to` the state they have in `from`.
+pub(crate) fn copy_states(from: &loopcraft_project::Project, to: &mut loopcraft_project::Project) {
+    for entry in to.hosted_mut() {
+        if let Some(now) = from.hosted().find(|now| (now.uid, now.format, &now.path, &now.id) == (entry.uid, entry.format, &entry.path, &entry.id)) {
+            entry.state.clone_from(&now.state);
+        }
+    }
+}
+
+/// Gives the plugins of `to` the state a save stored in `stored` over the one they had in
+/// `unstored`; a plugin whose state in `to` is another one (loaded before or after) keeps it.
+pub(crate) fn carry_stored(unstored: &loopcraft_project::Project, stored: &loopcraft_project::Project, to: &mut loopcraft_project::Project) {
+    let same = |a: &Hosted, b: &Hosted| (a.uid, a.format, &a.path, &a.id) == (b.uid, b.format, &b.path, &b.id);
+    for entry in to.hosted_mut() {
+        if let (Some(was), Some(now)) = (unstored.hosted().find(|h| same(h, entry)), stored.hosted().find(|h| same(h, entry)))
+            && entry.state == was.state
+        {
+            entry.state.clone_from(&now.state);
         }
     }
 }
@@ -325,6 +361,21 @@ mod tests {
     /// The same list for every test: they share the process's.
     fn install() {
         set_installed(vec![found("synth", true), found("verb", false)]);
+    }
+
+    #[test]
+    fn a_state_goes_only_to_the_same_plugin() {
+        let playing = |path: &str, state: &str| {
+            let mut project = loopcraft_project::Project::default();
+            let hosted = Hosted { path: path.into(), id: "synth".into(), state: state.into(), uid: 7, ..Hosted::default() };
+            project.channels[0].plugin = Plugin::of_hosted(hosted, true);
+            project
+        };
+        for (path, state) in [("a.clap", "bmV3"), ("b.clap", "b2xk")] {
+            let mut began = playing(path, "b2xk");
+            copy_states(&playing("a.clap", "bmV3"), &mut began);
+            assert_eq!(began.hosted().next().unwrap().state, state, "{path}");
+        }
     }
 
     #[test]

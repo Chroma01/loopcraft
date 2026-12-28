@@ -354,6 +354,13 @@ impl Live {
         }
     }
 
+    /// The step that began at `was` begins at `now`: a take in progress it is of goes back there.
+    pub(crate) fn take_begins_at(&mut self, was: &Arc<Project>, now: &Arc<Project>) {
+        if let Some(before) = self.pass.as_mut().and_then(|pass| pass.before.as_mut()).filter(|before| Arc::ptr_eq(before, was)) {
+            *before = now.clone();
+        }
+    }
+
     /// A nonzero ID to distinguish live notes sharing a channel and pitch.
     pub fn next_strike(&mut self) -> u64 {
         self.last_strike = self.last_strike.wrapping_add(1).max(1);

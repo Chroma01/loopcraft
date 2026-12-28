@@ -26,6 +26,7 @@ mod chansettings;
 mod chanstate;
 mod clipcursor;
 pub mod clips;
+mod cliptrim;
 mod commands;
 pub mod composer;
 pub mod controllers;
@@ -367,6 +368,7 @@ fn shown_in_panels(a: &Project, b: &Project) -> (bool, bool) {
         play_cut_notes,
         // The file's own, and the playlist's.
         version: _,
+        read_in_part: _,
         title: _,
         info: _,
         tracks: _,
@@ -974,6 +976,13 @@ impl Session {
 
     fn run(&mut self, id: &str, params: &Value) -> Result<Value> {
         let cmd = COMMANDS.iter().find(|c| c.id == id).ok_or_else(|| Error::UnknownCommand(id.to_string()))?;
+        // A save keeps the plugins' own state in the open project too, before the snapshot the
+        // command is compared with: what is saved is no edit, but later undo steps, copies and
+        // saves start from it.
+        let mut unstored = self.project.clone();
+        if commands::saves(self, id, params) {
+            hosting::store_states(self);
+        }
         let (mut before, selected, armed) = (self.project.clone(), (self.pattern, self.channel, self.insert), self.view.arrange.armed);
         patterns::identify_appended(self);
         let pattern_ids = self.pattern_ids.clone();
@@ -992,15 +1001,32 @@ impl Session {
         let result = (cmd.run)(self, params);
         if result.is_err() {
             // A script that failed may have let go of installed plugins, which load again: it put
-            // the project back with the settings they had. The gesture's start holds older ones.
-            if !from_base {
-                hosting::carry_states(&self.project, &mut before);
+            // the project back with the settings they had. The gesture's start holds older ones,
+            // and a save that failed left the project it stored, which goes back too.
+            if !from_base && !Arc::ptr_eq(&before, &self.project) {
+                hosting::carry_states(&self.project, &mut unstored);
             }
             // The selection and the armed track go back with the project: they may name what the
-            // command made or moved before it failed.
-            (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (before, selected, armed);
+            // command made or moved before it failed. A save that failed stored nothing either.
+            (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (unstored, selected, armed);
             self.pattern_ids = pattern_ids;
             return result;
+        }
+        // A script running starts its one step from what was saved too, the states it loaded aside.
+        // It is carried into each script's start as it happens: nothing is kept per save.
+        if !Arc::ptr_eq(&unstored, &before) {
+            for base in &mut self.scripts.bases {
+                hosting::carry_stored(&unstored, &before, Arc::make_mut(base));
+            }
+        }
+        // A gesture under way goes on from the project as it began, but with what was just saved.
+        if !Arc::ptr_eq(&unstored, &before)
+            && self.last_drag.is_some()
+            && let Some((began, ..)) = self.undo.last_mut()
+        {
+            let was = began.clone();
+            hosting::copy_states(&before, Arc::make_mut(began));
+            self.live.take_begins_at(&was, began);
         }
         // A parameter moved while automation is recorded writes its curve too: the whole pass is one step.
         let (pass, failed) = autoedit::follow(self, id, params, &before);
@@ -1034,6 +1060,7 @@ impl Session {
                 let drag = pass.or(drag);
                 if drag.is_none() || drag != self.last_drag {
                     hosting::keep_removed(self, &mut before, &self.project);
+                    hosting::keep_removed_in(&mut self.scripts.bases, &before, &self.project);
                     if drag.is_some() && drag.as_deref() == self.live.take_key() {
                         self.live.take_began(&before);
                     }
@@ -1046,6 +1073,7 @@ impl Session {
                     // A plugin the gesture lets go of later leaves its settings in its step too.
                     if let Some(mut began) = self.undo.pop() {
                         hosting::keep_removed(self, &mut began.0, &self.project);
+                        hosting::keep_removed_in(&mut self.scripts.bases, &began.0, &self.project);
                         self.undo.push(began);
                     }
                     if self.undo.last().is_some_and(|(began, _, _, ids)| same_project(began, &self.project) && ids == &self.pattern_ids) {
