@@ -778,12 +778,6 @@ impl Project {
     /// channel to where it is now, and is 0 (none) once the channel is gone. A number that named
     /// no channel stays.
     pub fn follow_channels(&mut self, was: &[u32]) {
-        self.follow_channel_edit(was, &[]);
-    }
-
-    /// As with follow_channels, but for a rack command deleting several rows, removed
-    /// gives their original zero-based indexes in ascending order. Other edits pass no rows.
-    pub fn follow_channel_edit(&mut self, was: &[u32], removed: &[usize]) {
         use plugins::envelope_controller as ev;
         let now: Vec<u32> = self.channels.iter().map(|ch| ch.id).collect();
         if was == now {
@@ -795,17 +789,40 @@ impl Project {
             let id = (number >= 1.0).then(|| was.get(number as usize - 1)).flatten()?;
             Some(now.iter().position(|other| other == id).map_or(0.0, |at| (at + 1) as f32))
         };
+        self.follow_channel_numbers(ev::CHANNEL, follow, &[]);
+    }
+
+    /// Follow an ascending, deduplicated set of zero-based rack rows removed together.
+    pub fn follow_removed_channels(&mut self, rows: &[usize]) {
+        let last = self.channels.len() + rows.len();
+        self.follow_channel_numbers(
+            envelope_controller::CHANNEL,
+            |number| {
+                let row = number.round() as usize;
+                if row == 0 || row > last {
+                    return None;
+                }
+                Some(match rows.binary_search(&(row - 1)) {
+                    Ok(_) => 0.0,
+                    Err(before) => (row - before) as f32,
+                })
+            },
+            rows,
+        );
+    }
+
+    fn follow_channel_numbers(&mut self, channel: usize, follow: impl Fn(f32) -> Option<f32> + Copy, removed: &[usize]) {
         let plugins = self.mixer.iter_mut().flat_map(|insert| &mut insert.effects).map(|slot| &mut slot.plugin);
         for plugin in plugins.filter(|plugin| plugin.kind == PluginKind::EnvelopeController) {
-            if let Some(moved) = follow(plugin.get(ev::CHANNEL)) {
-                plugin.set(ev::CHANNEL, moved);
+            if let Some(moved) = follow(plugin.get(channel)) {
+                plugin.set(channel, moved);
             }
         }
         // The points of an automation clip of the number follow their channels the same way
         // (an LFO on it, or a controller linked to it, goes by the rack's rows).
         let chosen = |target: &Target| match *target {
             Target::EffectParam { insert, slot, param } => {
-                param == ev::CHANNEL && self.slot(insert, slot).is_some_and(|slot| slot.plugin.kind == PluginKind::EnvelopeController)
+                param == channel && self.slot(insert, slot).is_some_and(|slot| slot.plugin.kind == PluginKind::EnvelopeController)
             }
             _ => false,
         };
@@ -819,7 +836,7 @@ impl Project {
             if removed.len() > 1 {
                 for (step, &index) in removed.iter().rev().enumerate() {
                     let row = (index + 1) as f32;
-                    let last = (was.len() - step) as f32;
+                    let last = (self.channels.len() + removed.len() - step) as f32;
                     Self::follow_curve(clip, scale, |number| {
                         let n = number.round();
                         if n < 1.0 || n > last {

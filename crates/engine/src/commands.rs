@@ -720,10 +720,14 @@ pub(crate) fn remove_channels(s: &mut Session, gone: &[u32]) {
 
 fn remove_channel_rows(s: &mut Session, gone: &[u32], rows: &[usize]) {
     let gone = gone.iter().copied().collect::<std::collections::HashSet<_>>();
-    let was = channel_ids(s);
+    let was = rows.is_empty().then(|| channel_ids(s));
     let project = s.edit();
     project.channels.retain(|c| !gone.contains(&c.id));
-    project.follow_channel_edit(&was, rows);
+    if let Some(was) = was {
+        project.follow_channels(&was);
+    } else {
+        project.follow_removed_channels(rows);
+    }
     for pat in &mut project.patterns {
         pat.notes.retain(|id, _| !gone.contains(id));
     }
