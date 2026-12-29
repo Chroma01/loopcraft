@@ -1444,8 +1444,12 @@ impl Project {
 
     /// Where the song ends: at its first end marker, else at the end of the last playlist clip.
     pub fn song_len(&self) -> Tick {
-        let ends_at = self.markers.iter().filter(|m| m.kind == MarkerKind::End && m.tick > 0).map(|m| m.tick).min();
-        ends_at.unwrap_or_else(|| self.clips.iter().map(Clip::end).max().unwrap_or(0))
+        self.end_marker().unwrap_or_else(|| self.clips.iter().map(Clip::end).max().unwrap_or(0))
+    }
+
+    /// Where the song's first end marker stops it, if it has one.
+    pub fn end_marker(&self) -> Option<Tick> {
+        self.markers.iter().filter(|m| m.kind == MarkerKind::End && m.tick > 0).map(|m| m.tick).min()
     }
 
     /// The region (start, end) the loop marker ahead of `tick` makes playback go round: from the
