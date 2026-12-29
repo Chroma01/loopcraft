@@ -60,8 +60,7 @@ pub struct Clipboard {
     /// in the project, which may be another by the time they are pasted: see [`relocate`].
     from: Option<Arc<Project>>,
     /// Equal patterns may be removed independently. Their session IDs follow reordering and undo.
-    pattern_ids: Arc<Vec<u64>>,
-    pattern_origin: Arc<()>,
+    pattern_ids: Arc<crate::patterns::PatternIds>,
 }
 
 /// What a copied clip played in the project `then`, found in the project as it is `now`; `None`
@@ -751,13 +750,7 @@ fn take_time(s: &mut Session, p: &Value, copy: bool, remove: bool) -> Result<Val
             kept?;
         }
         let clips = parts.into_iter().map(|part| Clip { start: part.start - from, ..part }).collect();
-        copied = Some(Clipboard {
-            clips,
-            len: to - from,
-            from: Some(s.project.clone()),
-            pattern_ids: s.pattern_ids.clone(),
-            pattern_origin: s.pattern_origin.clone(),
-        });
+        copied = Some(Clipboard { clips, len: to - from, from: Some(s.project.clone()), pattern_ids: s.pattern_ids.clone() });
     }
     if remove {
         let (_, made) = ripple(s, from, to, 0, false)?;
@@ -779,7 +772,7 @@ fn landing(s: &Session, at: Tick, top: Option<usize>, visible: bool) -> Result<V
     let then = s.clips.from.as_ref().unwrap_or(&s.project);
     let mut moved = BTreeMap::<u64, usize>::new();
     // A clipboard outlives the project. Only its original project shares the IDs it was copied with.
-    let same_project = Arc::ptr_eq(&s.clips.pattern_origin, &s.pattern_origin);
+    let same_project = s.clips.pattern_ids.same_project(&s.pattern_ids);
     if same_project && !Arc::ptr_eq(&s.clips.pattern_ids, &s.pattern_ids) {
         moved.extend(s.pattern_ids.iter().enumerate().map(|(index, &id)| (id, index)));
     }
@@ -912,7 +905,6 @@ fn copy_clips(s: &mut Session, p: &Value, cut: bool) -> Result<Value> {
         len,
         from: Some(s.project.clone()),
         pattern_ids: s.pattern_ids.clone(),
-        pattern_origin: s.pattern_origin.clone(),
     };
     if cut {
         remove_at(s, &list);
@@ -2732,6 +2724,27 @@ mod tests {
             assert_eq!(s.project.clips[0].start, 192);
             assert_eq!(s.project.clips[1].track, 2 - removed);
             assert_eq!(s.project.clips[1].source, ClipSource::Pattern { index: 1 });
+        }
+    }
+
+    #[test]
+    fn copied_patterns_follow_the_project_in_history() {
+        for redo in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "playlist.addClip", json!({"track": 0, "pattern": 0, "start": 0}));
+            // The script replaces an unsaved project with another. The two have equal patterns
+            // but distinct IDs, and going back and forth leaves the clipboard in hand.
+            let script = "file.new {}\nplaylist.addClip {\"track\": 0, \"pattern\": 0, \"start\": 192}";
+            run(&mut s, "script.run", json!({"text": script}));
+            if redo {
+                run(&mut s, "edit.undo", json!({}));
+            }
+            run(&mut s, "playlist.copyClips", json!({"clips": [0]}));
+            let step = if redo { "edit.redo" } else { "edit.undo" };
+            assert_eq!(run(&mut s, step, json!({}))["changed"], true);
+            let pasted = run(&mut s, "playlist.pasteClips", json!({"at": 384}));
+            assert_eq!(pasted["clips"], json!([1]));
+            assert_eq!(s.project.clips[1].source, ClipSource::Pattern { index: 0 });
         }
     }
 
