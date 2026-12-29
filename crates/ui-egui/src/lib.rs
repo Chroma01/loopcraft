@@ -463,6 +463,8 @@ pub struct LoopcraftApp {
     sustained: Vec<(u8, HeldChannel, MidiSource)>,
     /// The keys and on-screen note controls down on each channel, and the pitch each sounds.
     keyed: Vec<(HeldChannel, MidiSource, InputKeys)>,
+    /// The typing keyboard's keys that are down.
+    typed: Vec<TypedKey>,
     /// Keys held on the rack preview's MIDI channel (see [`rack::midi`]).
     previewed: Vec<rack::Previewed>,
     /// The channel a MIDI keyboard's pitch wheel bent, while it is off its middle, and the MIDI
@@ -621,6 +623,7 @@ impl LoopcraftApp {
             pedal: Vec::new(),
             sustained: Vec::new(),
             keyed: Vec::new(),
+            typed: Vec::new(),
             previewed: Vec::new(),
             bent: None,
             wheel: 0.0,
@@ -861,6 +864,7 @@ impl LoopcraftApp {
             raw.events.append(&mut self.waiting_input);
         }
         self.piano.read_stretch_key(&raw.events);
+        self.leave_typed_keys(&raw.events);
         let recording = self.session.view.settings == Some(prefs::Tab::Keyboard) && self.settings.recording_shortcut();
         // Craft delivers a shared chord to the first capture. Over the roll its colour
         // command comes before Quantize even if the playlist still has keyboard focus.
@@ -1934,21 +1938,40 @@ impl LoopcraftApp {
     /// one gives a piano key up, see [`Self::before_input`]). A frame's key events reach only its
     /// first pass, so a pass run again plays no key twice.
     fn typing_keyboard(&mut self, ctx: &egui::Context) {
-        // A field being typed in keeps its keys.
-        if !self.session.typing_keyboard || ctx.text_edit_focused() {
+        if !self.session.typing_keyboard {
             return;
         }
-        let events: Vec<(u8, bool)> = craft::ui::runtime::keys::unclaimed_events(ctx)
-            .into_iter()
-            .filter_map(|e| match e {
-                egui::Event::Key { key, physical_key, pressed, repeat: false, modifiers } if !modifiers.any() => {
-                    Some((typing_note(key, physical_key)?, pressed))
-                }
-                _ => None,
-            })
-            .collect();
-        for (offset, pressed) in events {
-            self.input_key(InputSource::Typing, loopcraft_project::ROOT_KEY + offset, pressed, None);
+        self.see_typed_keys_up(ctx);
+        let mut presses = typing_presses(ctx).into_iter().peekable();
+        for event in ctx.input(|i| i.raw.events.clone()) {
+            self.release_typed(|typed| typed.ends_at(&event));
+            if let Some((_, typed)) = presses.next_if(|(press, _)| *press == event) {
+                self.input_key(InputSource::Typing, typed.note, true, None);
+                self.typed.push(typed);
+            }
+        }
+        self.release_typed(|typed| typed.up);
+    }
+
+    /// Marks the typing keyboard's keys that came up in this pass, also those whose release a text field took.
+    fn see_typed_keys_up(&mut self, ctx: &egui::Context) {
+        for typed in &mut self.typed {
+            typed.up = Key::from_egui(typed.physical.unwrap_or(typed.key)).is_some_and(|key| craft::ui::runtime::keys::release(ctx, key).is_some());
+        }
+    }
+
+    /// Ends the typing keyboard's notes when it is off, or another window gets the keyboard and with it
+    /// the keys coming up. Runs before the pass, as a minimised window has none.
+    fn leave_typed_keys(&mut self, events: &[egui::Event]) {
+        if !self.session.typing_keyboard || events.contains(&egui::Event::WindowFocused(false)) {
+            self.release_typed(|_| true);
+        }
+    }
+
+    /// Ends the notes of the typing keyboard's held keys that `ends` picks.
+    fn release_typed(&mut self, ends: impl Fn(&TypedKey) -> bool) {
+        for typed in self.typed.extract_if(.., |typed| ends(typed)).collect::<Vec<_>>() {
+            self.input_key(InputSource::Typing, typed.note, false, None);
         }
     }
 
@@ -2243,6 +2266,48 @@ pub(crate) fn painted_grid(out: &egui::FullOutput, grid: egui::Rect) -> Vec<(f32
         .collect()
 }
 
+/// A key of the typing keyboard that is down, and the note it plays.
+struct TypedKey {
+    key: egui::Key,
+    physical: Option<egui::Key>,
+    note: u8,
+    /// Whether it came up in this pass.
+    up: bool,
+}
+
+impl TypedKey {
+    /// Whether `event` is this key coming up, or the window losing the keyboard and with it that event.
+    fn ends_at(&self, event: &egui::Event) -> bool {
+        match event {
+            egui::Event::Key { key, physical_key, pressed: false, .. } => self.is(*key, *physical_key),
+            egui::Event::WindowFocused(focused) => !focused,
+            _ => false,
+        }
+    }
+
+    /// Whether this is the key an event names: by its place, or by its letter when either has no place.
+    fn is(&self, key: egui::Key, physical: Option<egui::Key>) -> bool {
+        self.physical.zip(physical).map_or(self.key == key, |(held, other)| held == other)
+    }
+}
+
+/// The presses of this pass that the typing keyboard plays: none in a text field, and none of a shortcut.
+fn typing_presses(ctx: &egui::Context) -> Vec<(egui::Event, TypedKey)> {
+    if ctx.text_edit_focused() {
+        return Vec::new();
+    }
+    craft::ui::runtime::keys::unclaimed_events(ctx)
+        .into_iter()
+        .filter_map(|event| match event {
+            egui::Event::Key { key, physical_key: physical, pressed: true, repeat: false, modifiers } if !modifiers.any() => {
+                let note = loopcraft_project::ROOT_KEY + typing_note(key, physical)?;
+                Some((event, TypedKey { key, physical, note, up: false }))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// The semitone above C5 that a key of the typing keyboard plays: `key` is the name the layout
 /// gives it, `physical` its place on a US keyboard (none for a key sent by name, from the control
 /// channel or a test: its name is its place). `None` for a key that plays nothing, and for a
@@ -2490,6 +2555,164 @@ mod tests {
         rig.h.state_mut().session.typing_keyboard = false;
         assert!(strike(&mut rig, K::L, Some(K::U)).is_empty());
         assert_eq!(rig.app().session.song_mode, song);
+    }
+
+    fn typed_key(key: egui::Key, physical_key: Option<egui::Key>, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key, pressed, repeat: false, modifiers }
+    }
+
+    /// Runs a frame that gets all of `events`, where the harness gives each a frame of its own.
+    fn in_one_frame(rig: &mut rig::Rig, events: impl IntoIterator<Item = egui::Event>) {
+        rig.h.input_mut().events.extend(events);
+        rig.frames(1);
+    }
+
+    /// Presses `keys` of a US keyboard, does `meanwhile`, and lets them go with `modifiers` down.
+    fn hold_through(rig: &mut rig::Rig, keys: &[egui::Key], meanwhile: fn(&mut rig::Rig), modifiers: egui::Modifiers) {
+        for key in keys {
+            rig.h.event(typed_key(*key, Some(*key), true, egui::Modifiers::NONE));
+        }
+        rig.frames(8);
+        assert_eq!(rig.app().held.len(), keys.len(), "the keys sound");
+        meanwhile(rig);
+        rig.frames(2);
+        // The last key repeats while it is held, and types into what has the keyboard by now.
+        for _ in 0..3 {
+            let repeat = typed_key(keys[keys.len() - 1], keys.last().copied(), true, modifiers);
+            in_one_frame(rig, [repeat, egui::Event::Text("t".into())]);
+        }
+        assert_eq!(rig.app().held.len(), keys.len(), "the notes last until their keys come up");
+        for key in keys {
+            rig.h.event(typed_key(*key, Some(*key), false, modifiers));
+        }
+        rig.frames(2);
+    }
+
+    #[test]
+    fn a_typed_note_ends_when_its_key_comes_up_whatever_has_the_keyboard_by_then() {
+        use egui::{Key as K, Modifiers as M};
+        use std::collections::BTreeSet;
+        type Moment = (&'static str, fn(&mut rig::Rig), M);
+        let moments: [Moment; 11] = [
+            ("nothing", |_| {}, M::NONE),
+            ("a rack step", |rig| rig.click("rack.0.step3"), M::NONE),
+            ("the tempo clicked", |rig| rig.click("transport.tempo"), M::NONE),
+            ("the tempo typed", |rig| rig.double_click("transport.tempo"), M::NONE),
+            ("a search", |rig| rig.click("browser.search"), M::NONE),
+            ("a dialog", |rig| dialogs::ask(rig.h.state_mut(), "Rename", "Verse", "pattern.rename", json!({})), M::NONE),
+            ("Shift", |_| {}, M::SHIFT),
+            ("Ctrl", |_| {}, M::CTRL),
+            ("Command", |_| {}, M::COMMAND),
+            ("Alt", |_| {}, M::ALT),
+            ("Shift in a search", |rig| rig.click("browser.search"), M::SHIFT),
+        ];
+        for (name, meanwhile, modifiers) in moments {
+            let mut rig = rig::Rig::with(Session::default(), 1.0 / 60.0);
+            rig.frames(3);
+            rig.click("transport.record");
+            rig.click("transport.play");
+            hold_through(&mut rig, &[K::Z, K::Num3, K::T], meanwhile, modifiers);
+            assert!(rig.app().held.is_empty(), "{name}: a note stays on");
+            let session = &rig.app().session;
+            let written: BTreeSet<u8> = session.project.patterns[session.pattern].notes.values().flatten().map(|note| note.key).collect();
+            assert_eq!(written, BTreeSet::from([60, 75, 79]), "{name}: the notes are recorded");
+        }
+    }
+
+    #[test]
+    fn a_typed_note_ends_when_the_window_or_the_typing_keyboard_goes_while_its_key_is_down() {
+        let moments: [(&str, fn(&mut rig::Rig), fn(&mut rig::Rig)); 2] = [
+            ("another window", |rig| rig.h.event(egui::Event::WindowFocused(false)), |rig| rig.h.event(egui::Event::WindowFocused(true))),
+            (
+                "switched off",
+                |rig| _ = rig.run("options.typingKeyboard", json!({"on": false})),
+                |rig| _ = rig.run("options.typingKeyboard", json!({"on": true})),
+            ),
+        ];
+        let press = typed_key(egui::Key::Z, Some(egui::Key::Z), true, egui::Modifiers::NONE);
+        for (name, leave, come_back) in moments {
+            let mut rig = rig::Rig::with(Session::default(), 1.0 / 60.0);
+            rig.frames(3);
+            rig.h.event(press.clone());
+            rig.frames(2);
+            assert_eq!(rig.app().held.len(), 1, "{name}: the key sounds");
+            leave(&mut rig);
+            rig.frames(2);
+            assert!(rig.app().held.is_empty(), "{name}: the note stays on");
+            come_back(&mut rig);
+            rig.h.event(typed_key(egui::Key::Z, Some(egui::Key::Z), false, egui::Modifiers::NONE));
+            rig.h.event(press.clone());
+            rig.frames(2);
+            assert_eq!(rig.app().held.len(), 1, "{name}: the key plays again");
+        }
+    }
+
+    #[test]
+    fn a_typed_key_that_comes_up_under_another_name_ends_its_own_note() {
+        use egui::{Key as K, Modifiers as M};
+        // A QWERTZ Y whose release a browser sends by its letter alone, after Ctrl; and a key pressed
+        // by name, let go by its place.
+        for (down, up) in [((K::Y, Some(K::Z)), (K::Y, None)), ((K::Z, None), (K::Z, Some(K::Z)))] {
+            let mut rig = rig::Rig::with(Session::default(), 1.0 / 60.0);
+            rig.frames(3);
+            rig.h.event(typed_key(down.0, down.1, true, M::NONE));
+            rig.frames(2);
+            assert_eq!(rig.app().held.len(), 1, "{down:?} sounds");
+            // Another key coming up leaves it alone.
+            rig.h.event(typed_key(K::X, Some(K::X), false, M::NONE));
+            rig.frames(2);
+            assert_eq!(rig.app().held.len(), 1, "{down:?} lasts");
+            rig.h.event(typed_key(up.0, up.1, false, M::NONE));
+            rig.frames(2);
+            assert!(rig.app().held.is_empty(), "{down:?} let go as {up:?} stays on");
+        }
+    }
+
+    #[test]
+    fn typed_keys_play_in_the_order_they_came_within_one_frame() {
+        let [down, up] = [true, false].map(|pressed| typed_key(egui::Key::Z, Some(egui::Key::Z), pressed, egui::Modifiers::NONE));
+        let left = egui::Event::WindowFocused(false);
+        for (events, sounding) in [(vec![&down, &up], 0), (vec![&down, &up, &down], 1), (vec![&down, &left], 0), (vec![&left, &down], 1)] {
+            let mut rig = rig::Rig::with(Session::default(), 1.0 / 60.0);
+            rig.frames(3);
+            in_one_frame(&mut rig, events.iter().map(|event| (*event).clone()));
+            rig.frames(1);
+            assert_eq!(rig.app().held.len(), sounding, "{events:?}");
+        }
+    }
+
+    #[test]
+    fn a_typed_key_pressed_as_another_comes_up_in_the_same_frame_is_played_with_it() {
+        use egui::{Key as K, Modifiers as M};
+        let mut rig = rig::Rig::with(Session::default(), 1.0 / 60.0);
+        rig.run("options.stepEdit", json!({"on": true}));
+        rig.run("transport.record", json!({}));
+        in_one_frame(&mut rig, [typed_key(K::Z, Some(K::Z), true, M::NONE)]);
+        in_one_frame(&mut rig, [typed_key(K::X, Some(K::X), true, M::NONE), typed_key(K::Z, Some(K::Z), false, M::NONE)]);
+        let session = &rig.app().session;
+        let written: Vec<_> = session.project.patterns[session.pattern].notes.values().flatten().map(|note| (note.start, note.key)).collect();
+        assert_eq!(written, [(0, 60), (0, 62)], "keys held together share a step");
+    }
+
+    #[test]
+    fn a_typed_note_ends_while_the_window_is_out_of_sight() {
+        use eframe::App as _;
+        // A window out of sight runs its input step and no pass.
+        let hide = |app: &mut LoopcraftApp, events| {
+            app.raw_input_hook(&egui::Context::default(), &mut egui::RawInput { events, focused: false, ..Default::default() });
+        };
+        for switched_off in [false, true] {
+            let mut rig = rig::Rig::with(Session::default(), 1.0 / 60.0);
+            rig.frames(3);
+            rig.h.event(typed_key(egui::Key::Z, Some(egui::Key::Z), true, egui::Modifiers::NONE));
+            rig.frames(2);
+            let app = rig.h.state_mut();
+            hide(app, Vec::new());
+            assert_eq!(app.held.len(), 1, "the key sounds");
+            app.session.typing_keyboard = !switched_off;
+            hide(app, if switched_off { Vec::new() } else { vec![egui::Event::WindowFocused(false)] });
+            assert!(app.held.is_empty(), "switched off {switched_off}: the note stays on");
+        }
     }
 
     #[test]
