@@ -441,6 +441,8 @@ pub struct Session {
     redo: Vec<HistoryStep>,
     /// Session-only pattern identities, shared with history until the pattern order changes.
     pattern_ids: Arc<Vec<u64>>,
+    /// The clipboard can outlive a project. Only its own project knows the IDs it copied.
+    pattern_origin: Arc<()>,
     /// How many times playlist tracks have been put elsewhere: by a command (insert, delete,
     /// move) or by an undo or redo of such a step. A command or script that changed it is one.
     pub(crate) track_edits: u64,
@@ -556,6 +558,7 @@ impl Session {
             renderer: Arc::new(Mutex::new(Renderer::new(project.clone(), bank.clone(), DEFAULT_SAMPLE_RATE))),
             project,
             pattern_ids: Arc::default(),
+            pattern_origin: Arc::default(),
             undo: Vec::new(),
             redo: Vec::new(),
             track_edits: 0,
@@ -946,8 +949,7 @@ impl Session {
         self.project = project;
         self.saved_mixer = self.project.mixer.iter().map(|t| t.instance).collect();
         self.pattern_ids = Arc::default();
-        // A paste into another project finds the copied patterns by their contents again.
-        self.clips.pattern_ids = Arc::default();
+        self.pattern_origin = Arc::default();
         self.view.composer.render = None;
         self.undo.clear();
         self.redo.clear();
@@ -1022,6 +1024,7 @@ impl Session {
         let (mut before, selected, armed) = (self.project.clone(), (self.pattern, self.channel, self.insert), self.view.arrange.armed);
         patterns::identify_appended(self);
         let pattern_ids = self.pattern_ids.clone();
+        let pattern_origin = self.pattern_origin.clone();
         let track_edits = self.track_edits;
         let drag = gesture_key(id, params);
         // A gesture-relative command applies its totals to the project as the gesture found it: a total clamps once.
@@ -1048,6 +1051,7 @@ impl Session {
             // command made or moved before it failed. A save that failed stored nothing either.
             (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (unstored, selected, armed);
             self.pattern_ids = pattern_ids;
+            self.pattern_origin = pattern_origin;
             return result;
         }
         // A script running starts its one step from what was saved too, the states it loaded aside.

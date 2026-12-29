@@ -60,7 +60,8 @@ pub struct Clipboard {
     /// in the project, which may be another by the time they are pasted: see [`relocate`].
     from: Option<Arc<Project>>,
     /// Equal patterns may be removed independently. Their session IDs follow reordering and undo.
-    pub(super) pattern_ids: Arc<Vec<u64>>,
+    pattern_ids: Arc<Vec<u64>>,
+    pattern_origin: Arc<()>,
 }
 
 /// What a copied clip played in the project `then`, found in the project as it is `now`; `None`
@@ -750,7 +751,13 @@ fn take_time(s: &mut Session, p: &Value, copy: bool, remove: bool) -> Result<Val
             kept?;
         }
         let clips = parts.into_iter().map(|part| Clip { start: part.start - from, ..part }).collect();
-        copied = Some(Clipboard { clips, len: to - from, from: Some(s.project.clone()), pattern_ids: s.pattern_ids.clone() });
+        copied = Some(Clipboard {
+            clips,
+            len: to - from,
+            from: Some(s.project.clone()),
+            pattern_ids: s.pattern_ids.clone(),
+            pattern_origin: s.pattern_origin.clone(),
+        });
     }
     if remove {
         let (_, made) = ripple(s, from, to, 0, false)?;
@@ -772,7 +779,7 @@ fn landing(s: &Session, at: Tick, top: Option<usize>, visible: bool) -> Result<V
     let then = s.clips.from.as_ref().unwrap_or(&s.project);
     let mut moved = BTreeMap::<u64, usize>::new();
     // A clipboard outlives the project. Only its original project shares the IDs it was copied with.
-    let same_project = !s.clips.pattern_ids.is_empty();
+    let same_project = Arc::ptr_eq(&s.clips.pattern_origin, &s.pattern_origin);
     if same_project && !Arc::ptr_eq(&s.clips.pattern_ids, &s.pattern_ids) {
         moved.extend(s.pattern_ids.iter().enumerate().map(|(index, &id)| (id, index)));
     }
@@ -905,6 +912,7 @@ fn copy_clips(s: &mut Session, p: &Value, cut: bool) -> Result<Value> {
         len,
         from: Some(s.project.clone()),
         pattern_ids: s.pattern_ids.clone(),
+        pattern_origin: s.pattern_origin.clone(),
     };
     if cut {
         remove_at(s, &list);
@@ -2694,10 +2702,19 @@ mod tests {
         assert_eq!(s.project, before);
 
         run(&mut s, "pattern.remove", json!({"pattern": 2}));
-        let result = run(&mut s, "playlist.pasteTime", paste);
-        assert_eq!(result["clips"], json!([1]));
-        assert_eq!(s.project.clips[0].start, s.clips.len);
-        assert_eq!((s.project.clips[1].track, s.project.clips[1].start), (0, 0));
+        let paste_survivor = |s: &mut Session| {
+            let result = run(s, "playlist.pasteTime", paste.clone());
+            assert_eq!(result["clips"], json!([1]));
+            assert_eq!(s.project.clips[0].start, s.clips.len);
+            assert_eq!((s.project.clips[1].track, s.project.clips[1].start), (0, 0));
+        };
+        paste_survivor(&mut s);
+        run(&mut s, "edit.undo", json!({}));
+
+        // A failed script restores the song the copies came from, including which twin was deleted.
+        let failing = "file.new {}\nplaylist.moveTrack {\"track\": 9999, \"to\": 0}";
+        assert!(matches!(s.execute("script.run", &json!({"text": failing})), Err(Error::Io(reason)) if reason.starts_with("line 2:")));
+        paste_survivor(&mut s);
     }
 
     #[test]
