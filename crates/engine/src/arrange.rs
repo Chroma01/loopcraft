@@ -60,7 +60,7 @@ pub struct Clipboard {
     /// in the project, which may be another by the time they are pasted: see [`relocate`].
     from: Option<Arc<Project>>,
     /// Equal patterns may be removed independently. Their session IDs follow reordering and undo.
-    pattern_ids: Arc<Vec<u64>>,
+    pub(super) pattern_ids: Arc<Vec<u64>>,
 }
 
 /// What a copied clip played in the project `then`, found in the project as it is `now`; `None`
@@ -771,12 +771,14 @@ fn landing(s: &Session, at: Tick, top: Option<usize>, visible: bool) -> Result<V
     let last = s.project.tracks.len().saturating_sub(1);
     let then = s.clips.from.as_ref().unwrap_or(&s.project);
     let mut moved = BTreeMap::<u64, usize>::new();
-    if !Arc::ptr_eq(&s.clips.pattern_ids, &s.pattern_ids) {
+    // A clipboard outlives the project. Only its original project shares the IDs it was copied with.
+    let same_project = !s.clips.pattern_ids.is_empty();
+    if same_project && !Arc::ptr_eq(&s.clips.pattern_ids, &s.pattern_ids) {
         moved.extend(s.pattern_ids.iter().enumerate().map(|(index, &id)| (id, index)));
     }
     let landed = |c: &Clip| {
         let source = match c.source {
-            ClipSource::Pattern { index } => {
+            ClipSource::Pattern { index } if same_project => {
                 let id = s.clips.pattern_ids.get(index)?;
                 let index = if s.pattern_ids.get(index) == Some(id) { index } else { *moved.get(id)? };
                 ClipSource::Pattern { index }
@@ -2713,6 +2715,21 @@ mod tests {
             assert_eq!(s.project.clips[0].start, 192);
             assert_eq!(s.project.clips[1].track, 2 - removed);
             assert_eq!(s.project.clips[1].source, ClipSource::Pattern { index: 1 });
+        }
+    }
+
+    #[test]
+    fn copied_patterns_survive_reopening_the_project() {
+        let mut s = Session::default();
+        run(&mut s, "pattern.add", json!({"name": "Verse"}));
+        run(&mut s, "playlist.addClip", json!({"track": 0, "pattern": 1, "start": 0}));
+        run(&mut s, "playlist.copyClips", json!({"clips": [0]}));
+        let saved = (*s.project).clone();
+        s.replace_project(saved, None);
+        for command in ["playlist.pasteClips", "playlist.pasteTime"] {
+            let result = run(&mut s, command, json!({"at": 0}));
+            let pasted = result["clips"][0].as_u64().unwrap() as usize;
+            assert_eq!(s.project.clips[pasted].source, ClipSource::Pattern { index: 1 });
         }
     }
 
