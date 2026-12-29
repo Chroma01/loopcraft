@@ -789,29 +789,36 @@ impl Project {
             let id = (number >= 1.0).then(|| was.get(number as usize - 1)).flatten()?;
             Some(now.iter().position(|other| other == id).map_or(0.0, |at| (at + 1) as f32))
         };
-        self.follow_channel_numbers(ev::CHANNEL, follow, &[]);
+        self.follow_channel_numbers(ev::CHANNEL, follow, |clip, scale| Self::follow_curve(clip, scale, follow));
     }
 
-    /// Follow an ascending, deduplicated set of zero-based rack rows removed together.
-    pub fn follow_removed_channels(&mut self, rows: &[usize]) {
-        let last = self.channels.len() + rows.len();
-        self.follow_channel_numbers(
-            envelope_controller::CHANNEL,
-            |number| {
-                let row = number.round() as usize;
-                if row == 0 || row > last {
-                    return None;
-                }
-                Some(match rows.binary_search(&(row - 1)) {
-                    Ok(_) => 0.0,
-                    Err(before) => (row - before) as f32,
-                })
-            },
-            rows,
-        );
+    /// Follow the ascending original rack rows being removed. Each step contains the
+    /// ascending rows removed for one ID, relative to the rack after the earlier steps.
+    pub fn follow_removed_channels<'a>(&mut self, rows: &[usize], steps: impl Iterator<Item = &'a [usize]> + Clone) {
+        let original_len = self.channels.len() + rows.len();
+        let follow = |number| Self::after_channel_delete(number, original_len, rows);
+        self.follow_channel_numbers(envelope_controller::CHANNEL, follow, |clip, scale| {
+            // The range may widen at each deletion. Replay those remaps on the curve alone.
+            let mut len = original_len;
+            for removed in steps.clone() {
+                Self::follow_curve(clip, scale, |number| Self::after_channel_delete(number, len, removed));
+                len -= removed.len();
+            }
+        });
     }
 
-    fn follow_channel_numbers(&mut self, channel: usize, follow: impl Fn(f32) -> Option<f32> + Copy, removed: &[usize]) {
+    fn after_channel_delete(number: f32, len: usize, rows: &[usize]) -> Option<f32> {
+        let row = number.round() as usize;
+        if row == 0 || row > len {
+            return None;
+        }
+        Some(match rows.binary_search(&(row - 1)) {
+            Ok(_) => 0.0,
+            Err(before) => (row - before) as f32,
+        })
+    }
+
+    fn follow_channel_numbers(&mut self, channel: usize, follow: impl Fn(f32) -> Option<f32>, mut remap: impl FnMut(&mut AutomationClip, Scale)) {
         let plugins = self.mixer.iter_mut().flat_map(|insert| &mut insert.effects).map(|slot| &mut slot.plugin);
         for plugin in plugins.filter(|plugin| plugin.kind == PluginKind::EnvelopeController) {
             if let Some(moved) = follow(plugin.get(channel)) {
@@ -831,26 +838,7 @@ impl Project {
             let Some(clip) = self.automation.get(i) else { continue };
             let Some(scale) = self.automation_scale(&clip.target) else { continue };
             let Some(clip) = self.automation.get_mut(i) else { continue };
-            // A move can widen the range, which changes later moves and the reach of the LFO.
-            // Replay descending deletes only on these curves, without visiting the song again.
-            if removed.len() > 1 {
-                for (step, &index) in removed.iter().rev().enumerate() {
-                    let row = (index + 1) as f32;
-                    let last = (self.channels.len() + removed.len() - step) as f32;
-                    Self::follow_curve(clip, scale, |number| {
-                        let n = number.round();
-                        if n < 1.0 || n > last {
-                            None
-                        } else if n == row {
-                            Some(0.0)
-                        } else {
-                            Some(if n > row { n - 1.0 } else { n })
-                        }
-                    });
-                }
-            } else {
-                Self::follow_curve(clip, scale, follow);
-            }
+            remap(clip, scale);
         }
     }
 

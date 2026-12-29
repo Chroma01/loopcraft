@@ -705,11 +705,35 @@ fn channel_remove(s: &mut Session, p: &Value) -> Result<Value> {
     // so each arrangement needs cleaning only once.
     let channels = &s.project.channels;
     let focus = channels.get(s.channel).map(|c| c.id);
-    let ids = rows.iter().map(|&i| channels.get(i).map(|c| c.id).ok_or_else(|| missing("channel", i))).collect::<Result<HashSet<_>>>()?;
-    // Adding a channel at the ID limit can reuse the last ID. Follow every row the
-    // cleanup will remove, including an unselected channel with that same ID.
-    let removed: Vec<_> = channels.iter().enumerate().filter_map(|(i, c)| ids.contains(&c.id).then_some(i)).collect();
-    remove_channel_rows(s, &ids, &removed);
+    let requested = rows.iter().rev().map(|&i| channels.get(i).map(|c| c.id).ok_or_else(|| missing("channel", i))).collect::<Result<Vec<_>>>()?;
+    let mut ids = HashSet::new();
+    let requested: Vec<_> = requested.into_iter().filter(|&id| ids.insert(id)).collect();
+    if requested.len() == 1 {
+        remove_channel_rows(s, &ids, &[], &[]);
+    } else {
+        // At the ID limit, one deletion can remove several rack rows.
+        let removed: Vec<_> = channels.iter().enumerate().filter_map(|(i, c)| ids.contains(&c.id).then_some(i)).collect();
+        // The usual descending delete order needs no simulation. With shared IDs, compute
+        // each deletion's current rows from the rack alone, before walking the song.
+        let mut groups = Vec::new();
+        if removed.len() > requested.len() {
+            let mut rack = channel_ids(s);
+            for id in requested {
+                let mut group = Vec::new();
+                let mut row = 0;
+                rack.retain(|&current| {
+                    let keep = current != id;
+                    if !keep {
+                        group.push(row);
+                    }
+                    row += 1;
+                    keep
+                });
+                groups.push(group);
+            }
+        }
+        remove_channel_rows(s, &ids, &removed, &groups);
+    }
     if let Some(at) = s.project.channels.iter().position(|c| Some(c.id) == focus) {
         s.channel = at;
     }
@@ -720,17 +744,19 @@ fn channel_remove(s: &mut Session, p: &Value) -> Result<Value> {
 /// their notes, their places in layers, their audio clips, and what drove them (automation clips
 /// and controller links).
 pub(crate) fn remove_channels(s: &mut Session, gone: &[u32]) {
-    remove_channel_rows(s, &gone.iter().copied().collect(), &[]);
+    remove_channel_rows(s, &gone.iter().copied().collect(), &[], &[]);
 }
 
-fn remove_channel_rows(s: &mut Session, gone: &HashSet<u32>, rows: &[usize]) {
+fn remove_channel_rows(s: &mut Session, gone: &HashSet<u32>, rows: &[usize], groups: &[Vec<usize>]) {
     let was = rows.is_empty().then(|| channel_ids(s));
     let project = s.edit();
     project.channels.retain(|c| !gone.contains(&c.id));
     if let Some(was) = was {
         project.follow_channels(&was);
+    } else if groups.is_empty() {
+        project.follow_removed_channels(rows, rows.iter().rev().map(std::slice::from_ref));
     } else {
-        project.follow_removed_channels(rows);
+        project.follow_removed_channels(rows, groups.iter().map(Vec::as_slice));
     }
     for pat in &mut project.patterns {
         pat.notes.retain(|id, _| !gone.contains(id));
@@ -1955,6 +1981,45 @@ mod tests {
         assert_eq!(s.project, before);
         s.execute("channel.remove", &json!({"channels": [0, 3]})).unwrap();
         assert_eq!(selected(&s), expected);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project, before);
+    }
+
+    #[test]
+    fn a_shared_channel_id_remaps_the_envelope_controller_lfo_once_per_deletion() {
+        use loopcraft_project::{LfoShape, envelope_controller as ev};
+
+        let mut s = Session::default();
+        s.edit().channels[1].id = u32::MAX;
+        s.execute("channel.add", &json!({"kind": "triple-osc"})).unwrap();
+        assert_eq!(s.project.channels[4].id, u32::MAX);
+        let watched = s.project.channels[2].id;
+        s.execute("mixer.addEffect", &json!({"insert": 2, "kind": "envelope-controller"})).unwrap();
+        let target = json!({"type": "effect-param", "insert": 2, "slot": 0, "param": ev::CHANNEL});
+        s.execute("automation.add", &json!({"target": target, "points": [[0, 1.0], [384, 1.0]]})).unwrap();
+        let clip = &mut s.edit().automation[0];
+        clip.min = 1.0 / ev::MAX_CHANNEL;
+        clip.max = 2.75 / ev::MAX_CHANNEL;
+        clip.lfo.on = true;
+        clip.lfo.shape = LfoShape::Square;
+        clip.lfo.depth = 0.56;
+        let before = s.project.clone();
+
+        s.execute("channel.remove", &json!({"channel": 4})).unwrap();
+        assert_eq!(s.project.channels.len(), 3);
+        let clip = &s.project.automation[0];
+        let scale = s.project.automation_scale(&clip.target).unwrap();
+        let row = scale.units(clip.value_at(0.0, 120.0).unwrap()).round() as usize;
+        assert_eq!(s.project.channels[row - 1].id, watched);
+
+        s.execute("channel.remove", &json!({"channel": 0})).unwrap();
+        let expected = s.project.clone();
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project, before);
+        s.execute("channel.remove", &json!({"channels": [0, 4]})).unwrap();
+        assert_eq!(s.project.automation, expected.automation);
+        assert_eq!(s.project.channels, expected.channels);
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.project, before);
     }
