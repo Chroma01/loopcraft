@@ -262,6 +262,16 @@ fn work_let_go(app: &LoopcraftApp) -> bool {
     app.pending.let_go == Some(app.session.revision)
 }
 
+/// Ends a running take at exit, and says on the terminal what the hint bar can't any more: why it
+/// could not be kept in full, and where it is.
+pub(crate) fn end_last_take(app: &mut LoopcraftApp) {
+    let taking = app.take.is_some();
+    app.end_take();
+    if taking && !app.status.is_empty() {
+        tell_terminal(&app.status);
+    }
+}
+
 /// The recovery copy at exit: kept for the next start, with the last changes to the project, while
 /// there is unsaved work the user did not let go, else removed.
 pub(crate) fn settle_recovery(app: &mut LoopcraftApp) {
@@ -270,11 +280,7 @@ pub(crate) fn settle_recovery(app: &mut LoopcraftApp) {
     // nothing played that waits for it, and a plugin that changes without the user.
     let asked = work_let_go(app);
     let plugins_move = app.transport.playing || app.pending.plugins_asked_at.is_some();
-    let taking = app.take.is_some();
     app.finish_work_under_way();
-    if taking && !app.status.is_empty() {
-        tell_terminal(&app.status);
-    }
     if !asked {
         app.end_note_take();
     }

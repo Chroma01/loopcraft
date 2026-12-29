@@ -926,8 +926,8 @@ fn write(s: &mut Session, dir: &Path, (i, pad): (usize, usize), out: AudioBuffer
         plugin.sample.clone_from(&path);
     }
     // (An input the new file no longer has, once it is mono, would play silence.)
-    plugin.part =
-        plugin.part.map(|(first, count)| if usize::from(first) + usize::from(count) <= channels { (first, count) } else { (0, channels.min(2) as u16) });
+    let has = |(first, count): (u16, u16)| usize::from(first) + usize::from(count) <= channels;
+    plugin.part = plugin.part.map(|part| if has(part) { part } else { (0, channels.min(2) as u16) });
     let fraction = |frame: usize| frame as f32 / left as f32;
     let regions: Vec<(usize, f32)> = match looped {
         // Where the regions were is not where they would be now: back to the whole file.
@@ -1441,7 +1441,7 @@ mod tests {
         s.execute("audio.op", &json!({"op": "reverse"})).unwrap();
         s.editing.most_frames = 500;
         assert!(matches!(s.execute("audio.envelope", &json!({"points": [[0, -6.0]]})), Err(Error::BadParam(_))));
-        // One that is there all the same (its channel plays another file since) stays in the editor.
+        // One that is there all the same stays in the editor.
         assert!(s.execute("audio.commit", &json!({})).is_err() && s.keep_editor_edits().is_err());
         assert!(s.editor_pending() && sample(&s, i) == "vocal.wav" && !dir.join("recordings").exists());
     }

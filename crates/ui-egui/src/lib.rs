@@ -2171,7 +2171,7 @@ impl eframe::App for LoopcraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.updates.start_pending_update();
         // The window closed mid-take: the recording is still written to disk.
-        self.end_take();
+        dialogs::end_last_take(self);
         // Work that was offered and not answered stays, and so does another window's.
         if self.recovery {
             dialogs::settle_recovery(self);
@@ -4997,6 +4997,31 @@ mod tests {
         assert!(rig.has("confirm.save") && status.contains("locked") && status.contains("Unfinished take 1.wav"), "{status}");
         assert!(!dir.join("recordings").join("Take 1.wav").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// In a process of its own, whose terminal is read: the hint bar is gone with the window.
+    #[test]
+    fn an_exit_says_where_a_take_that_no_track_takes_is() {
+        const CHILD: &str = "LOOPCRAFT_TEST_LOCKED_TAKE";
+        if std::env::var_os(CHILD).is_some() {
+            let dir = rig::sandbox("locked-take-exit");
+            let mut rig = with_plugin_editor(&dir);
+            for track in 0..rig.app().session.project.tracks.len() {
+                rig.run("playlist.track", json!({"track": track, "locked": true}));
+            }
+            begin_take(&mut rig);
+            eframe::App::on_exit(rig.h.state_mut());
+            rig.run("file.discardRecovery", json!({}));
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", "tests::an_exit_says_where_a_take_that_no_track_takes_is"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&child.stderr);
+        assert!(child.status.success() && said.contains("locked") && said.contains("Unfinished take 1.wav"), "{said}");
     }
 
     /// Its envelope can't be applied, whatever folder there is: a save would bring the question back
