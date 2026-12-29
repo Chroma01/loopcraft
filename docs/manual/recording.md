@@ -21,7 +21,7 @@ recording was checked against a scripted clock; what needs a device was not.
   letter on it. Keys with <kbd>Ctrl</kbd>, <kbd>Shift</kbd> or <kbd>Alt</kbd> held stay
   shortcuts, and typing in a text field plays nothing. A note lasts until its key comes up, even
   with one of those down or in a text field by then. It also ends when you go to another window or
-  switch the typing keyboard off.
+  switch the typing keyboard off. A sustain pedal that is down holds it on.
 - **Touch controller** (**View ▸ Touch controller**): sixteen pads and a two-octave keyboard to
   click. On the keys, lower on the key is harder.
 
