@@ -214,8 +214,7 @@ pad's. Its edits form a chain of their own: `audio.op` adds one, nothing is writ
 `view.audio_editor.edits` and `.undone` list the chain. `audio.commit`, or `audio.edit {open:
 false}`, or opening it on another sample, writes the chain under the gain envelope as one new
 `<name> edit <n>.wav` and points the channel at it: one project undo step. Frames are those of the
-audio as the chain has left it. Of a file whose sampler has a `part`, it has the channels played, and the
-new file holds no others; an edit that moves audio keeps `start` and `end` on the sound they were on.
+audio as the chain has left it.
 
 | Command | Parameters |
 |---|---|

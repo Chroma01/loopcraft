@@ -570,7 +570,7 @@ impl TakeFile {
 
 /// `frame` of a file of `of` frames as a fraction of it, as a sampler's region is told: rounded
 /// `up` (a start) or down (an end), so the region never reaches a frame outside them.
-pub(crate) fn fraction(frame: u64, of: u64, up: bool) -> f32 {
+fn fraction(frame: u64, of: u64, up: bool) -> f32 {
     let (want, of) = (frame as f64, of.max(1) as f64);
     let mut x = (want / of).clamp(0.0, 1.0) as f32;
     if up && f64::from(x) * of < want {

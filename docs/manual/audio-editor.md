@@ -10,10 +10,6 @@ on a pad in a Drum Pads window, or with **Edit sample…** in an audio clip's me
 
 ![The audio editor with part of the demo song selected and two markers](images/audio-editor.png)
 
-A take played from the unfinished file it was recorded into, because there was no room for one of its
-own ([recording](recording.md)), shows only the inputs its clip plays, over the whole of that file, and
-an edit writes those alone. Its sampler's **Start** and **End** stay on the take when an edit moves it.
-
 ## Selecting, listening and looking
 
 - Drag over the waveform to select part of it. A click puts the cursor there and clears the
@@ -91,8 +87,7 @@ through them; <kbd>Ctrl</kbd>+<kbd>X</kbd>, <kbd>C</kbd> and <kbd>V</kbd> cut, c
 as one new WAV named after the sample with "edit 1", "edit 2" and so on, into a `recordings` folder
 beside the project (in the user data folder for a project never saved), and points the channel at
 it. That is one step of the project's undo, which points the channel back at the file before. An
-edit that moves sound in time puts the Sampler's start, end and loop back to the whole file (the start and end of a take that
-plays part of its file stay on the take).
+edit that moves sound in time puts the Sampler's start, end and loop back to the whole file.
 
 ## Processing a folder
 

@@ -12,7 +12,6 @@
 //! shortcut: an edit needs a folder to write into, so the web app (no file system) cannot apply
 //! edits; keep them in the sample bank and in the project package when the web build wants them.
 
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -26,9 +25,8 @@ use loopcraft_project::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::audiochain::{BatchJob, EffectJob, Inputs, MAX_BATCH, Marks, Op, Regions, Shift, Unapplied, Work};
+use crate::audiochain::{BatchJob, EffectJob, MAX_BATCH, Marks, Op, Unapplied, Work};
 use crate::commands::{Command, cmd, flag, index, missing, need, need_index, no_history, num, set_f32, text, tick, whole};
-use crate::recording::fraction;
 use crate::{Error, Result, Session, jobs};
 
 pub const COMMANDS: &[Command] = &[
@@ -394,12 +392,7 @@ fn shown(s: &Session, i: usize, pad: usize) -> bool {
 
 /// Whether `w` holds the edits of pad `pad` of channel `i` as it is now.
 fn holds(w: &Work, s: &Session, i: usize, pad: usize) -> bool {
-    s.project.channels.get(i).is_some_and(|c| c.id == w.channel && is_of(w, &c.plugin)) && w.pad == pad
-}
-
-/// Whether `w` holds edits of what `plugin` plays: that file, and those inputs of it.
-fn is_of(w: &Work, plugin: &Plugin) -> bool {
-    file_of(plugin, w.pad) == Some(w.file.as_str()) && plugin.part == w.inputs
+    s.project.channels.get(i).is_some_and(|c| c.id == w.channel) && w.pad == pad && file_at(s, i, pad) == Some(w.file.as_str())
 }
 
 /// The audio of pad `pad` of channel `i` as the editor has it: with its edits, when it is open on it.
@@ -407,33 +400,8 @@ fn audio(s: &Session, i: usize, pad: usize) -> Result<Arc<AudioBuffer>> {
     if let Some(w) = s.editing.work.as_ref().filter(|w| holds(w, s, i, pad)) {
         return Ok(w.current());
     }
-    file_audio(s, i, pad)
-}
-
-/// The audio of the file of pad `pad` of channel `i` without edits: of a sampler that plays only
-/// some inputs of it, those alone.
-fn file_audio(s: &Session, i: usize, pad: usize) -> Result<Arc<AudioBuffer>> {
-    let channel = s.project.channels.get(i).ok_or_else(|| missing("channel", i))?;
-    let file = file_of(&channel.plugin, pad).ok_or_else(|| Error::NotFound(format!("sampler channel {i}")))?;
-    let whole = s.sample(file).ok_or_else(|| Error::NotFound(format!("channel {i} has no sample loaded")))?;
-    Ok(inputs_played(&channel.plugin, whole).map_or_else(|| whole.clone(), |played| s.editing.inputs.of(whole, played)))
-}
-
-/// The channels of `file` that `plugin` plays, when it leaves some of them out.
-fn inputs_played(plugin: &Plugin, file: &AudioBuffer) -> Option<Range<usize>> {
-    let (first, count) = plugin.part.map(|(first, count)| (usize::from(first), usize::from(count.clamp(1, 2))))?;
-    let has = file.channels.len();
-    (count < has && first + count <= has).then_some(first..first + count)
-}
-
-/// What the edits `w` of the file of pad `pad` of channel `i` do to its sampler's regions.
-fn regions_after(s: &Session, (i, pad): (usize, usize), w: &Work) -> Regions {
-    let plugin = s.project.channels.get(i).map(|c| &c.plugin).filter(|plugin| plugin.part.is_some());
-    let played = plugin.zip(file_audio(s, i, pad).ok()).map(|(plugin, file)| {
-        let ((lo, hi), frames) = (sampler::regions(plugin).0, file.frames() as f64);
-        w.follow(((f64::from(lo) * frames).floor() as usize, (f64::from(hi) * frames).ceil() as usize))
-    });
-    Regions { played, ..w.regions() }
+    let file = file_at(s, i, pad).ok_or_else(|| Error::NotFound(format!("sampler channel {i}")))?;
+    s.sample(file).cloned().ok_or_else(|| Error::NotFound(format!("channel {i} has no sample loaded")))
 }
 
 /// [`audio`] as it is heard: under the editor's gain envelope, when it is open on it. What applying would write.
@@ -446,9 +414,9 @@ fn heard(s: &Session, i: usize, pad: usize, buf: Arc<AudioBuffer>) -> Arc<AudioB
 fn new_work(s: &Session, i: usize, pad: usize) -> Result<Work> {
     let channel = s.project.channels.get(i).ok_or_else(|| missing("channel", i))?;
     let file = file_of(&channel.plugin, pad).ok_or_else(|| Error::NotFound(format!("sampler channel {i}")))?;
-    let base = file_audio(s, i, pad)?;
+    let base = s.sample(file).cloned().ok_or_else(|| Error::NotFound(format!("channel {i} has no sample loaded")))?;
     let mut work = Work::new(channel.id, pad, file.to_string(), base, s.editing.budget);
-    (work.inputs, work.most_frames) = (channel.plugin.part, s.editing.most_frames);
+    work.most_frames = s.editing.most_frames;
     Ok(work)
 }
 
@@ -485,16 +453,17 @@ fn mirror(s: &mut Session) {
     (s.view.audio_editor.edits, s.view.audio_editor.undone) = (edits, undone);
 }
 
-/// Drops the edits of a sample the editor is no longer open on, or whose channel now plays
-/// another file (an undo, a project opened): run after every command.
+/// Drops the edits and the gain envelope of a sample the editor is no longer open on, or whose
+/// channel now plays another file (an undo, a project opened): run after every command.
 pub(crate) fn check(s: &mut Session) {
     let editor = &s.view.audio_editor;
     let stale = s.editing.work.as_ref().is_some_and(|w| {
         let channel = s.project.channels.iter().find(|c| c.id == w.channel);
-        editor.channel != Some(w.channel) || editor.pad != w.pad || !channel.is_some_and(|c| is_of(w, &c.plugin))
+        editor.channel != Some(w.channel) || editor.pad != w.pad || channel.and_then(|c| file_of(&c.plugin, w.pad)) != Some(w.file.as_str())
     });
     if stale {
         s.editing.work = None;
+        s.view.audio_editor.envelope.clear();
         mirror(s);
     }
 }
@@ -533,11 +502,18 @@ impl Session {
         audio(self, i, editor.pad).ok()
     }
 
-    /// Whether the editor has edits or a gain envelope not yet applied. (An envelope over no audio,
-    /// once an undo took the sample back, is none.)
+    /// Whether the editor has edits or a gain envelope not yet applied. (An envelope over a sample
+    /// its channel no longer plays, once an undo took it back, is none.)
     pub fn editor_pending(&self) -> bool {
-        let envelope = !self.view.audio_editor.envelope.is_empty() && self.editor_audio().is_some();
+        let envelope = !self.view.audio_editor.envelope.is_empty() && self.envelope_is_over_its_sample();
         envelope || self.editing.work.as_ref().is_some_and(Work::has_edits)
+    }
+
+    /// Whether the editor still shows the sample its gain envelope was drawn over, which its work tells.
+    fn envelope_is_over_its_sample(&self) -> bool {
+        let editor = &self.view.audio_editor;
+        let shown = self.project.channels.iter().position(|c| Some(c.id) == editor.channel);
+        shown.zip(self.editing.work.as_ref()).is_some_and(|(i, w)| holds(w, self, i, editor.pad))
     }
 
     /// Puts the gain envelope `points` over the sample the editor shows, unless the file it would make
@@ -545,6 +521,11 @@ impl Session {
     pub fn draw_envelope(&mut self, points: Vec<(usize, f32)>) -> Result<()> {
         if let Some(audio) = self.editor_audio().filter(|_| !points.is_empty()) {
             fits_file(&audio, self.editing.most_frames)?;
+            if !self.envelope_is_over_its_sample() {
+                let editor = &self.view.audio_editor;
+                let shown = self.project.channels.iter().position(|c| Some(c.id) == editor.channel);
+                self.editing.work = shown.map(|i| new_work(self, i, editor.pad)).transpose()?;
+            }
         }
         self.view.audio_editor.envelope = points;
         Ok(())
@@ -581,7 +562,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     if flag(p, "open")? == Some(false) {
         let applied = commit(s)?;
         s.view.audio_editor.channel = None;
-        (s.editing.work, s.editing.inputs) = (None, Inputs::default());
+        s.editing.work = None;
         mirror(s);
         s.with_renderer(|r| r.preview(None));
         return Ok(json!({"open": false, "applied": applied}));
@@ -820,14 +801,14 @@ fn effect_slots(s: &Session, p: &Value) -> Result<(Vec<EffectSlot>, String)> {
     Ok((vec![EffectSlot { plugin, ..EffectSlot::default() }], name))
 }
 
-/// Moves the editor's markers and envelope along with what a step did.
-fn follow(state: &mut State, shift: &Shift) {
+/// Moves the editor's markers and envelope along with what `op` did to `before`.
+fn follow(state: &mut State, op: &Op, before: &AudioBuffer, after: usize) {
     for at in &mut state.markers {
-        *at = shift.place(*at);
+        *at = op.moves(*at, before, after);
     }
     state.markers.dedup();
     for (at, _) in &mut state.envelope {
-        *at = shift.place(*at);
+        *at = op.moves(*at, before, after);
     }
 }
 
@@ -855,7 +836,7 @@ fn op(s: &mut Session, p: &Value) -> Result<Value> {
     let Some(w) = s.editing.work.as_mut() else { return Err(Error::NotFound("the editor's edits".into())) };
     let (after, moved) = w.push(label, made.clone(), marks)?;
     let editor = &mut s.view.audio_editor;
-    follow(editor, &Shift::new(&made, &buf, after.frames()));
+    follow(editor, &made, &buf, after.frames());
     if moved {
         // What was selected is somewhere else now, or gone.
         let at = match made {
@@ -913,13 +894,13 @@ fn commit_in(s: &mut Session, dir: &Path) -> Result<Option<Value>> {
     let editor = &s.view.audio_editor;
     let Some(i) = s.project.channels.iter().position(|c| Some(c.id) == editor.channel) else { return Ok(None) };
     let pad = editor.pad;
-    let work = s.editing.work.as_ref().filter(|w| holds(w, s, i, pad) && w.has_edits());
-    if work.is_none() && editor.envelope.is_empty() {
+    let Some(work) = s.editing.work.as_ref().filter(|w| holds(w, s, i, pad)) else { return Ok(None) };
+    if !work.has_edits() && editor.envelope.is_empty() {
         return Ok(None);
     }
     let out = edit::envelope(&*audio(s, i, pad)?, &editor.envelope);
-    let regions = work.map(|w| regions_after(s, (i, pad), w)).unwrap_or_default();
-    let written = write(s, dir, (i, pad), out, regions)?;
+    let regions = work.regions();
+    let written = write(s, dir, (i, pad), out, regions.moved, regions.looped)?;
     s.editing.work = None;
     s.view.audio_editor.envelope.clear();
     mirror(s);
@@ -927,8 +908,9 @@ fn commit_in(s: &mut Session, dir: &Path) -> Result<Option<Value>> {
 }
 
 /// Writes `out` in the folder `dir` as the next edit file of pad `pad` of channel `i` and points it
-/// there. With audio `moved` in time, the sampler's regions go back to the whole file, or to what it `played` of it.
-fn write(s: &mut Session, dir: &Path, (i, pad): (usize, usize), out: AudioBuffer, Regions { moved, looped, played }: Regions) -> Result<Value> {
+/// there. `moved`: audio moved in time, so the sampler's regions go back to the whole file;
+/// `looped`: the loop a loop edit made, in frames of `out`.
+fn write(s: &mut Session, dir: &Path, (i, pad): (usize, usize), out: AudioBuffer, moved: bool, looped: Option<(usize, usize)>) -> Result<Value> {
     let (left, channels) = (out.frames(), out.channels.len());
     if left == 0 {
         return Err(Error::BadParam("that would leave no audio at all".into()));
@@ -943,13 +925,9 @@ fn write(s: &mut Session, dir: &Path, (i, pad): (usize, usize), out: AudioBuffer
     if !kit {
         plugin.sample.clone_from(&path);
     }
-    // The new file has the inputs that were played, and no others.
-    plugin.part = plugin.part.map(|_| (0, channels.min(2) as u16));
-    let (start, end) = played.map_or((0.0, 1.0), |(from, to)| {
-        let start = fraction(from as u64, left as u64, true);
-        // (Nothing left of it plays nothing, rather than what else is in the file.)
-        (start, if from < to { fraction(to as u64, left as u64, false) } else { start })
-    });
+    // (An input the new file no longer has, once it is mono, would play silence.)
+    plugin.part =
+        plugin.part.map(|(first, count)| if usize::from(first) + usize::from(count) <= channels { (first, count) } else { (0, channels.min(2) as u16) });
     let fraction = |frame: usize| frame as f32 / left as f32;
     let regions: Vec<(usize, f32)> = match looped {
         // Where the regions were is not where they would be now: back to the whole file.
@@ -957,10 +935,10 @@ fn write(s: &mut Session, dir: &Path, (i, pad): (usize, usize), out: AudioBuffer
         // (A pad plays its region once: there is no loop to set.)
         _ if kit => Vec::new(),
         Some((from, to)) => {
-            let whole = if moved { vec![(sampler::START, start), (sampler::END, end)] } else { Vec::new() };
+            let whole = if moved { vec![(sampler::START, 0.0), (sampler::END, 1.0)] } else { Vec::new() };
             whole.into_iter().chain([(sampler::LOOP, 1.0), (sampler::LOOP_START, fraction(from)), (sampler::LOOP_END, fraction(to))]).collect()
         }
-        None if moved => vec![(sampler::START, start), (sampler::END, end), (sampler::LOOP_START, 0.0), (sampler::LOOP_END, 1.0)],
+        None if moved => vec![(sampler::START, 0.0), (sampler::END, 1.0), (sampler::LOOP_START, 0.0), (sampler::LOOP_END, 1.0)],
         None => Vec::new(),
     };
     for (param, value) in regions {
@@ -1003,8 +981,8 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         Err(answer) => return Ok(answer),
     };
     work.push(label, made, Marks::default())?;
-    let regions = regions_after(s, (i, pad), &work);
-    let mut out = write(s, &s.recordings_dir()?, (i, pad), (*work.current()).clone(), regions)?;
+    let regions = work.regions();
+    let mut out = write(s, &s.recordings_dir()?, (i, pad), (*work.current()).clone(), regions.moved, regions.looped)?;
     (out["from"], out["to"]) = (json!(from), json!(to));
     Ok(out)
 }
@@ -1042,33 +1020,16 @@ fn marker(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"markers": editor.markers}))
 }
 
-/// The file of pad `pad` of channel `i`, for pads that play it: one of its own for a sampler that
-/// plays only some inputs of its file, since a pad plays the first ones.
-fn file_for_pads(s: &mut Session, i: usize, pad: usize) -> Result<String> {
-    let file = file_at(s, i, pad).ok_or_else(|| missing("channel", i))?.to_string();
-    let played = file_audio(s, i, pad)?;
-    if s.sample(&file).is_some_and(|whole| whole.channels.len() == played.channels.len()) {
-        return Ok(file);
-    }
-    if let Some(why) = float_wav_unfit(played.frames(), played.channels.len(), 0) {
-        return Err(Error::BadParam(why));
-    }
-    let stem = edit_stem(&file).to_string();
-    let path = s.keep_marked_wav(&played, &[], WavFormat::Float32, |n| format!("{stem} pads {n}.wav"))?;
-    s.add_sample(&path, Arc::unwrap_or_clone(played));
-    Ok(path)
-}
-
 fn markers_to_pads(s: &mut Session, _: &Value) -> Result<Value> {
     let editor = &s.view.audio_editor;
     let i = s.project.channels.iter().position(|c| Some(c.id) == editor.channel).ok_or_else(|| Error::BadParam("the audio editor is not open".into()))?;
     if editor.markers.is_empty() {
         return Err(Error::BadParam("mark the sample first: each stretch between two markers becomes a pad".into()));
     }
-    crate::commands::room_in_rack(s, 1)?;
     // The pads play the sample as it is heard in the editor: its edits are applied first.
     commit(s)?;
-    let file = file_for_pads(s, i, s.view.audio_editor.pad)?;
+    let pad = s.view.audio_editor.pad;
+    let file = file_at(s, i, pad).ok_or_else(|| missing("channel", i))?.to_string();
     let frames = s.sample(&file).map_or(0, |buf| buf.frames()).max(1);
     let mut cuts: Vec<usize> = std::iter::once(0).chain(s.view.audio_editor.markers.iter().copied()).chain([frames]).filter(|at| *at <= frames).collect();
     cuts.dedup();
@@ -1083,6 +1044,7 @@ fn markers_to_pads(s: &mut Session, _: &Value) -> Result<Value> {
             pads += 1;
         }
     }
+    crate::commands::room_in_rack(s, 1)?;
     let channel = s.edit().add_channel(Channel { name, plugin, ..Channel::default() }).ok_or_else(crate::commands::rack_full)?;
     s.channel = channel;
     Ok(json!({"channel": channel, "pads": pads}))
@@ -1496,6 +1458,55 @@ mod tests {
         assert!(unmade(s.execute("audio.commit", &json!({})).map(|_| ())) && unmade(s.keep_editor_edits()));
         assert!(s.editor_pending() && sample(&s, i) == "vocal.wav" && s.history().0.is_empty());
         assert_eq!(std::fs::read_dir(dir.join("recordings")).map_or(0, Iterator::count), 0, "no file is left behind");
+    }
+
+    /// The gain envelope goes with the sample it was drawn over, as the edits do: never onto another.
+    #[test]
+    fn an_envelope_is_not_applied_to_a_sample_loaded_after_it_was_drawn() {
+        let (mut s, dir, i) = session("envelope-sample");
+        let other = dir.join("other.wav");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&other, loopcraft_audiofile::encode_wav(&AudioBuffer { sample_rate: 8000, channels: vec![vec![0.5; 1000]] }, WavFormat::Pcm24)).unwrap();
+        s.execute("audio.edit", &json!({"channel": i})).unwrap();
+        let envelope = json!({"points": [[0, -6.0]]});
+        for loaded in ["channel.sample", "edit.undo"] {
+            s.execute("audio.envelope", &envelope).unwrap();
+            assert!(s.editor_pending());
+            s.execute(loaded, &json!({"channel": i, "path": other})).unwrap();
+            let playing = sample(&s, i).to_string();
+            assert!(!s.editor_pending() && s.view.audio_editor.envelope.is_empty(), "{loaded}");
+            s.keep_editor_edits().unwrap();
+            assert_eq!(s.execute("audio.commit", &json!({})).unwrap()["path"], json!(null));
+            assert_eq!(sample(&s, i), playing, "{loaded}");
+        }
+        // Drawn again, it goes onto the sample that is there now.
+        s.execute("audio.envelope", &envelope).unwrap();
+        assert!(s.execute("audio.commit", &json!({})).unwrap()["path"].is_string() && s.view.audio_editor.envelope.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A take that plays one input of its file plays on when an edit leaves the file fewer channels.
+    #[test]
+    fn a_take_of_one_input_is_heard_once_its_file_is_mono() {
+        for by_exit in [false, true] {
+            let (mut s, dir, _) = session(&format!("part-mono-{by_exit}"));
+            let i = s.execute("record.import", &json!({"path": "vocal.wav", "channel": 1, "channels": 1})).unwrap()["channel"].as_u64().unwrap() as usize;
+            assert_eq!(s.project.channels[i].plugin.part, Some((1, 1)));
+            s.execute("audio.edit", &json!({"channel": i})).unwrap();
+            for (op, part) in [("reverse", (1, 1)), ("mono", (0, 1))] {
+                s.execute("audio.op", &json!({"op": op})).unwrap();
+                if by_exit {
+                    s.keep_editor_edits().unwrap();
+                    std::fs::remove_file(sample(&s, i)).unwrap();
+                } else {
+                    s.execute("audio.commit", &json!({})).unwrap();
+                }
+                assert_eq!(s.project.channels[i].plugin.part, Some(part), "{op}");
+                let sound = loopcraft_audio::render_offline(s.project.clone(), s.bank(), 8000, loopcraft_audio::PlayMode::Song, 0.0).channels;
+                assert!(sound.iter().all(|side| side.iter().any(|x| x.abs() > 0.05)), "{op}: both sides are heard");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
