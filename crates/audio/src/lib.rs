@@ -4044,20 +4044,76 @@ fn tempo_run(project: &Project, start: f64, end: f64) -> TempoRun<'_> {
 }
 
 /// Visit the audible placements of `target` in song order, including gaps with no clip.
-pub fn automation_runs<'a>(project: &'a Project, target: &'a Target, mut start: f64, end: f64) -> impl Iterator<Item = AutomationRun<'a>> {
+pub fn automation_runs<'a>(project: &'a Project, target: &Target, start: f64, end: f64) -> Vec<AutomationRun<'a>> {
+    if !start.is_finite() || !end.is_finite() || start >= end {
+        return Vec::new();
+    }
+    let mut segments: Vec<((bool, usize), f64, f64, (&'a Clip, &'a AutomationClip))> = Vec::new();
+    let mut events = vec![start, end];
+    for (i, clip) in project.clips.iter().enumerate() {
+        let ClipSource::Automation { index } = clip.source else { continue };
+        let (from, to) = (f64::from(clip.start), f64::from(clip.end()));
+        if clip.muted || to <= start || from >= end || !project.track_audible(clip.track) {
+            continue;
+        }
+        let Some(auto) = project.automation.get(index).filter(|a| &a.target == target && !a.points.is_empty()) else {
+            continue;
+        };
+        let tail = (to - f64::from(STEP) < end).then(|| clip.automation_tail_start(project)).flatten().map_or(to, f64::from);
+        for (prio, seg_from, seg_to) in [((true, i), from, tail), ((false, i), tail, to)] {
+            let (a, b) = (seg_from.max(start), seg_to.min(end));
+            if a < b {
+                segments.push((prio, a, b, (clip, auto)));
+                events.push(a);
+                events.push(b);
+            }
+        }
+    }
+    segments.sort_by(|a, b| a.1.total_cmp(&b.1));
+    events.sort_by(f64::total_cmp);
+    events.dedup();
+
+    let mut active: std::collections::BinaryHeap<((bool, usize), usize)> = std::collections::BinaryHeap::new();
+    let mut next_seg = 0usize;
+    let mut runs: Vec<AutomationRun<'a>> = Vec::new();
+    let mut last_owner: Option<(bool, usize)> = None;
+    for pair in events.windows(2) {
+        let [a, b] = pair else { continue };
+        let (a, b) = (*a, *b);
+        if a >= b {
+            continue;
+        }
+        while let Some(seg) = segments.get(next_seg).filter(|s| s.1 <= a) {
+            active.push((seg.0, next_seg));
+            next_seg += 1;
+        }
+        while active.peek().is_some_and(|&(_, idx)| segments.get(idx).is_none_or(|s| s.2 <= a)) {
+            active.pop();
+        }
+        let top = active.peek().and_then(|&(prio, idx)| Some((prio, segments.get(idx)?.3)));
+        let owner = top.map(|(prio, _)| prio);
+        let placement = top.map(|(_, p)| p);
+        if let Some(prev) = runs.last_mut().filter(|_| owner == last_owner) {
+            prev.end = b;
+        } else {
+            runs.push(AutomationRun { start: a, end: b, placement });
+            last_owner = owner;
+        }
+    }
+    runs
+}
+
+/// Visit the audible tempo placements in song order, including gaps at the stored tempo.
+/// Allocates nothing so the real-time audio thread can call it.
+pub fn tempo_runs(project: &Project, mut start: f64, end: f64) -> impl Iterator<Item = TempoRun<'_>> {
     std::iter::from_fn(move || {
         if !start.is_finite() || start >= end || !end.is_finite() {
             return None;
         }
-        let run = automation_run(project, target, start, end);
+        let run = tempo_run(project, start, end);
         start = run.end;
         Some(run)
     })
-}
-
-/// Visit the audible tempo placements in song order, including gaps at the stored tempo.
-pub fn tempo_runs(project: &Project, start: f64, end: f64) -> impl Iterator<Item = TempoRun<'_>> {
-    automation_runs(project, &Target::Tempo, start, end)
 }
 
 fn tick_rounding(tick: f64) -> f64 {
@@ -4065,6 +4121,10 @@ fn tick_rounding(tick: f64) -> f64 {
 }
 
 impl AutomationRun<'_> {
+    /// End of this run, exclusive.
+    pub fn end(&self) -> f64 {
+        self.end
+    }
     /// Continuous ramps keep their block cadence. Stepped stretches and the plateau past
     /// a clip's last point switch at their edges, and so does every placement where it takes
     /// over, even before the first point of its curve.
