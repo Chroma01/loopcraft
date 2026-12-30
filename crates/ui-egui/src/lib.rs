@@ -701,7 +701,7 @@ impl LoopcraftApp {
         // The running platform's services: in the browser it answers none and lists no monitors.
         #[cfg(target_arch = "wasm32")]
         let windows: Arc<dyn craft::window::system::WindowSystem> = Arc::new(craft::window::system::SystemWindows);
-        self.install_with(&cc.egui_ctx, windows, system, None)
+        self.install_with(&cc.egui_ctx, windows, system, craft::host::target::Backend::default(), None)
     }
 
     /// Install the same window policy the native host used to choose its decorations.
@@ -711,17 +711,18 @@ impl LoopcraftApp {
         mut self,
         cc: &eframe::CreationContext<'_>,
         system: SystemReader,
+        backend: craft::host::target::Backend,
         decision: craft::window::policy::Decision,
     ) -> Result<Self, craft::ui::InstallError> {
         self.chrome = matches!(decision.frame, craft::window::policy::Frame::Integrated(_));
-        self.install_with(&cc.egui_ctx, embed::listed_monitors(cc), system, Some(decision))
+        self.install_with(&cc.egui_ctx, embed::listed_monitors(cc), system, backend, Some(decision))
     }
 
     /// The install body on a bare context with no system to follow (the perf rig, the install
     /// test): every machine draws them alike.
     #[cfg(test)]
     pub(crate) fn install_on(self, ctx: &egui::Context, windows: Arc<dyn craft::window::system::WindowSystem>) -> Result<Self, craft::ui::InstallError> {
-        self.install_with(ctx, windows, SystemReader::unwatched(), None)
+        self.install_with(ctx, windows, SystemReader::unwatched(), craft::host::target::Backend::default(), None)
     }
 
     /// Runs `embed::install` with the app's spec and fonts on `ctx`, then registers the glyphs
@@ -732,11 +733,13 @@ impl LoopcraftApp {
         ctx: &egui::Context,
         windows: Arc<dyn craft::window::system::WindowSystem>,
         system: SystemReader,
+        backend: craft::host::target::Backend,
         decision: Option<craft::window::policy::Decision>,
     ) -> Result<Self, craft::ui::InstallError> {
         // The install waits up to a second for the reader's first answer, so the first frame is
         // drawn in the system's contrast, motion and text scale.
-        let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::current(), windows).app_id(APP_ID).system(system).looks(looks::looks());
+        let shell = craft::host::target::ShellInfo::current().backend(backend);
+        let spec = craft::ui::InstallSpec::new(shell, windows).app_id(APP_ID).system(system).looks(looks::looks());
         let spec = if let Some(decision) = decision { spec.frame(decision) } else { spec };
         // In the browser the page opens links itself.
         #[cfg(not(target_arch = "wasm32"))]
@@ -5409,6 +5412,29 @@ mod tests {
         assert!(!output.textures_delta.set.is_empty());
         // No renderer to hand the font atlas to.
         output.textures_delta.clear();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn install_passes_the_display_backend_so_wayland_keeps_floating_panels_in_app() {
+        use craft::host::target::Backend;
+        use craft::ui::runtime::windows::WindowHost;
+
+        let wayland = egui::Context::default();
+        let _app = LoopcraftApp::new(Session::default())
+            .install_with(&wayland, Arc::new(craft::window::system::NoWindows), SystemReader::unwatched(), Backend::Wayland, None)
+            .expect("the runtime installs on a bare context");
+        let host = WindowHost::of(&wayland);
+        assert_eq!(host.shell().backend, Backend::Wayland);
+        assert!(!host.positions_reported(), "Wayland keeps floating dock panels inside the main window");
+
+        let x11 = egui::Context::default();
+        let _app = LoopcraftApp::new(Session::default())
+            .install_with(&x11, Arc::new(craft::window::system::NoWindows), SystemReader::unwatched(), Backend::X11, None)
+            .expect("the runtime installs on a bare context");
+        let host = WindowHost::of(&x11);
+        assert_eq!(host.shell().backend, Backend::X11);
+        assert!(host.positions_reported());
     }
 }
 
