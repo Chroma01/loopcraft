@@ -3,6 +3,8 @@
 //! A platform can keep a key-up to itself, or send one while the key is still down. So the keys that
 //! are down are recorded here, from every event of the window in its order, whatever has the focus.
 
+use std::collections::HashMap;
+
 use eframe::egui::{self, Event, ImeEvent, Key, Modifiers};
 
 /// How long a key counts as down without a sign of it, once its key-up may not come: longer than the
@@ -24,8 +26,6 @@ pub struct TypingKeys {
     /// Whether this frame's events were read and no pass got them. Another pass of a frame gets none.
     is_read: bool,
     focused: bool,
-    /// Whether Ctrl (Cmd on a Mac) is down: X, C and V then give no key events.
-    command: bool,
     /// Whether an input method composes text: it keeps the keys to itself.
     composing: bool,
 }
@@ -36,6 +36,8 @@ struct Held {
     note: Option<u8>,
     /// When the key counts as up if it gives no sign before, as its key-up may not come. None while it will.
     up_by: Option<f64>,
+    /// Whether its press may come in a later pass: the framework kept it from the pass of its frame.
+    may_come: bool,
 }
 
 impl Held {
@@ -50,6 +52,8 @@ pub struct Pass<'a> {
     /// The last events of the window, which wait for the next pass.
     pub waiting: &'a [Event],
     pub focused: bool,
+    /// Whether a text field has the focus, which takes the presses it types from the pass.
+    pub in_field: bool,
 }
 
 impl Pass<'_> {
@@ -59,7 +63,7 @@ impl Pass<'_> {
 }
 
 /// How an event names a key: by what the layout makes of it, and by its place on a US keyboard.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Name {
     key: Key,
     place: Option<Key>,
@@ -82,7 +86,7 @@ impl Name {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct KeyEvent {
     name: Name,
     pressed: bool,
@@ -101,6 +105,7 @@ impl KeyEvent {
 }
 
 /// What an event means for the keys.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Step {
     Key(KeyEvent),
     /// The key-up for an auto-repeat that egui-winit made a Cut, Copy or Paste of. The key is still down, and no
@@ -109,7 +114,6 @@ enum Step {
     /// The Cut, Copy or Paste of a letter.
     Clipboard(Key),
     Composing(bool),
-    Command(bool),
     /// The window loses the focus, and the keys come up in the other one.
     Leaves,
     /// It loses it to a menu that the framework shows in a window of its own. The keys come back with the focus.
@@ -123,27 +127,24 @@ struct Arrived {
     at: f64,
     /// Whether it was the auto-repeat of a key that was down. None until it is followed once.
     is_repeat: Option<bool>,
-    /// Whether a pass left it out: the framework holds it back for the next one, or took it for itself.
-    left_out: bool,
 }
 
 impl Arrived {
     fn new(step: Step, at: f64) -> Self {
-        Self { step, at, is_repeat: None, left_out: false }
+        Self { step, at, is_repeat: None }
     }
 
     fn shows(&self, name: Name) -> bool {
         match self.step {
             Step::Clipboard(letter) => name.types(letter),
-            _ => self.key().is_some_and(|event| event.name.is(name)),
+            Step::Key(event) | Step::ClipboardUp(event) => event.name.is(name),
+            _ => false,
         }
     }
 
-    fn key(&self) -> Option<KeyEvent> {
-        match self.step {
-            Step::Key(event) | Step::ClipboardUp(event) => Some(event),
-            _ => None,
-        }
+    /// The step as a pass gives it: without the Cut, Copy or Paste that says what a key-up stands for.
+    fn delivered(&self) -> Step {
+        if let Step::ClipboardUp(event) = self.step { Step::Key(event) } else { self.step }
     }
 }
 
@@ -152,6 +153,8 @@ impl Arrived {
 enum Press {
     /// Not known until a pass gets it.
     Waits,
+    /// No pass: the framework took it, or gives it later.
+    Framework,
     Piano,
     Other,
 }
@@ -179,29 +182,31 @@ impl TypingKeys {
         if !std::mem::take(&mut self.is_read) {
             return changes;
         }
-        let delivered = key_events(pass.events);
-        let to_piano = matches(&delivered, &key_events(unclaimed));
-        let press = |at: usize| if on && to_piano[at].is_some() { Press::Piano } else { Press::Other };
+        let delivered = steps(pass.events);
+        let mut to_piano = vec![false; delivered.len()];
+        for pair in side_by_side(&delivered, &steps(unclaimed)) {
+            if let (Some(at), Some(_)) = pair {
+                to_piano[at] = on;
+            }
+        }
 
         let mut pending = std::mem::take(&mut self.pending);
-        self.pending = pending.split_off(pending.len().saturating_sub(steps(pass.waiting)));
-        let places = places_among(&pending, &delivered);
-        let mut held_back = pending.split_off(first_held_back(&pending, &places));
-        held_back.iter_mut().for_each(|arrived| arrived.left_out = true);
-        self.pending.splice(0..0, held_back);
+        self.pending = pending.split_off(pending.len().saturating_sub(steps(pass.waiting).len()));
         let keeps_focus = !pass.loses_focus();
-        let mut next = 0;
-        for (arrived, place) in pending.iter_mut().zip(places) {
-            if let Some(place) = place {
-                self.follow_late(&delivered[next..place], |at| press(next + at), now, &mut changes);
-                next = place + 1;
+        let own: Vec<_> = pending.iter().map(Arrived::delivered).collect();
+        for (own, place) in side_by_side(&own, &delivered) {
+            let missing = if pass.in_field { Press::Other } else { Press::Framework };
+            let press = place.map_or(missing, |at| if to_piano[at] { Press::Piano } else { Press::Other });
+            if let Some(arrived) = own.map(|at| &mut pending[at]) {
+                if keeps_focus && matches!(arrived.step, Step::Leaves) {
+                    arrived.step = Step::LeavesForItsMenu;
+                }
+                self.follow(arrived, press, &mut changes);
+            } else if let Some(place) = place {
+                // The key-ups the framework asked macOS for, the control channel's keys, and what it held back.
+                self.follow(&mut Arrived::new(delivered[place], now), press, &mut changes);
             }
-            if keeps_focus && matches!(arrived.step, Step::Leaves) {
-                arrived.step = Step::LeavesForItsMenu;
-            }
-            self.follow(arrived, place.map_or(Press::Other, press), &mut changes);
         }
-        self.follow_late(&delivered[next..], |at| press(next + at), now, &mut changes);
         let to_come = std::mem::take(&mut self.pending);
         self.end_silent_keys(now, |held| to_come.iter().any(|arrived| arrived.shows(held.name)), &mut changes);
         self.pending = to_come;
@@ -219,26 +224,9 @@ impl TypingKeys {
         changes
     }
 
-    /// Whether events wait for the next pass.
-    pub fn waits(&self) -> bool {
-        !self.pending.is_empty()
-    }
-
     /// When to look at the keys again if no event comes before.
     pub fn next_look(&self) -> Option<f64> {
-        self.held.iter().filter(|held| held.note.is_some() || self.hears_keys()).filter_map(|held| held.up_by).reduce(f64::min)
-    }
-
-    /// Whether a key that is down shows itself by its auto-repeat.
-    fn hears_keys(&self) -> bool {
-        !self.command && !self.composing
-    }
-
-    /// Follows key events that only the framework gives: the key-ups it asked macOS for, and the control channel's.
-    fn follow_late(&mut self, events: &[KeyEvent], press: impl Fn(usize) -> Press, now: f64, changes: &mut Vec<Change>) {
-        for (at, event) in events.iter().enumerate() {
-            self.follow(&mut Arrived::new(Step::Key(*event), now), press(at), changes);
-        }
+        self.held.iter().filter(|held| held.note.is_some() || !self.composing).filter_map(|held| held.up_by).reduce(f64::min)
     }
 
     fn follow(&mut self, arrived: &mut Arrived, press: Press, changes: &mut Vec<Change>) {
@@ -256,11 +244,8 @@ impl TypingKeys {
             }
             Step::Composing(false) => {
                 self.composing = false;
-                self.hear_keys_again(at);
-            }
-            Step::Command(down) => {
-                self.command = down;
-                self.hear_keys_again(at);
+                // A key that is still down repeats as a key again.
+                self.expect_a_sign(at, |held| held.up_by.is_some() && held.note.is_none());
             }
             Step::Leaves => self.leave(changes),
             Step::LeavesForItsMenu => self.expect_a_sign(at, |_| true),
@@ -276,17 +261,23 @@ impl TypingKeys {
             self.let_go(|held| held.name.is(name) && held.is_silent(arrived.at), changes);
         }
         let is_down = self.held.iter().any(|held| held.name.is(name));
-        let is_repeat = arrived.is_repeat.unwrap_or(is_down);
+        let was_held_back = press == Press::Piano && self.held.iter().any(|held| held.name.is(name) && held.may_come);
+        let is_repeat = arrived.is_repeat.unwrap_or(is_down) && !was_held_back;
+        let may_come = press == Press::Framework;
         if !is_repeat && press != Press::Waits {
             self.let_go(|held| held.name.is(name), changes);
-            let note = (press == Press::Piano && !event.modifiers.any()).then_some(loopcraft_project::ROOT_KEY + note);
-            self.held.push(Held { name, note, up_by: None });
+            let plays = press == Press::Piano && !event.modifiers.any();
+            let note = plays.then_some(loopcraft_project::ROOT_KEY + note);
+            self.held.push(Held { name, note, up_by: None, may_come });
             changes.extend(note.map(|note| (note, true)));
         } else if !is_down {
-            self.held.push(Held { name, note: None, up_by: None });
+            self.held.push(Held { name, note: None, up_by: None, may_come });
         } else if is_repeat {
-            // Its key-up will come.
-            self.held.iter_mut().filter(|held| held.name.is(name)).for_each(|held| held.up_by = None);
+            for held in self.held.iter_mut().filter(|held| held.name.is(name)) {
+                // Its key-up will come.
+                held.up_by = None;
+                held.may_come &= matches!(press, Press::Waits | Press::Framework);
+            }
         }
         is_repeat
     }
@@ -308,17 +299,10 @@ impl TypingKeys {
         }
     }
 
-    /// A key that is still down when Ctrl comes up or a composition ends repeats as a key again.
-    fn hear_keys_again(&mut self, at: f64) {
-        if self.hears_keys() {
-            self.expect_a_sign(at, |held| held.up_by.is_some() && held.note.is_none());
-        }
-    }
-
     /// Counts the keys without a sign for long as up, but not one that `shows` itself in an event to come.
     fn end_silent_keys(&mut self, now: f64, shows: impl Fn(&Held) -> bool, changes: &mut Vec<Change>) {
         let is_up = |held: &Held| held.is_silent(now) && !shows(held);
-        if self.hears_keys() {
+        if !self.composing {
             self.let_go(is_up, changes);
         } else {
             let ends = self.held.iter_mut().filter(|held| is_up(held)).filter_map(|held| held.note.take());
@@ -334,12 +318,13 @@ impl TypingKeys {
     /// Lets every key go: they come up in the other window.
     fn leave(&mut self, changes: &mut Vec<Change>) {
         self.let_go(|_| true, changes);
-        (self.command, self.composing) = (false, false);
+        self.composing = false;
     }
 
     /// Ends every note, if `condition`. The keys stay down, so their auto-repeat starts none.
     fn end_all_if(&mut self, condition: bool, changes: &mut Vec<Change>) {
         if condition {
+            self.held.iter_mut().for_each(|held| held.may_come = false);
             changes.extend(self.held.iter_mut().filter_map(|held| held.note.take()).map(|note| (note, false)));
         }
     }
@@ -354,7 +339,6 @@ fn step(before: Option<&Event>, event: &Event, late_paste: bool) -> Option<Step>
         }
         Event::Ime(ImeEvent::Preedit { text, .. }) => Step::Composing(!text.is_empty()),
         Event::Ime(ImeEvent::Commit(_)) => Step::Composing(false),
-        Event::ModifiersChanged(modifiers) => Step::Command(modifiers.command),
         Event::WindowFocused(false) => Step::Leaves,
         _ => Step::Clipboard(clipboard_letter(event)?),
     };
@@ -376,72 +360,34 @@ fn stands_for_a_repeat(before: Option<&Event>, key: KeyEvent, late_paste: bool) 
     !key.pressed && key.modifiers.command && (has_its_event || late_paste && key.name.types(Key::V))
 }
 
-fn key_events(events: &[Event]) -> Vec<KeyEvent> {
-    events.iter().filter_map(KeyEvent::of).collect()
+/// What `events` mean for the keys, as a pass gives them.
+fn steps(events: &[Event]) -> Vec<Step> {
+    events.iter().filter_map(|event| step(None, event, false)).collect()
 }
 
-/// How many of `events` mean something for the keys.
-fn steps(events: &[Event]) -> usize {
-    events.iter().filter(|event| step(None, event, false).is_some()).count()
-}
-
-/// For each of the `pending` events, its place among the `delivered` key events. Those that the last pass left out
-/// come first, if the framework gives them at all.
-fn places_among(pending: &[Arrived], delivered: &[KeyEvent]) -> Vec<Option<usize>> {
-    let (left_out, others) = pending.split_at(pending.iter().position(|arrived| !arrived.left_out).unwrap_or(pending.len()));
-    let keys = |events: &[Arrived]| events.iter().filter_map(Arrived::key).collect::<Vec<_>>();
-    let others = matches(&keys(others), delivered);
-    let first = others.iter().flatten().next().map_or(delivered.len(), |first| *first);
-    let mut places = matches(&keys(left_out), &delivered[..first]).into_iter().chain(others);
-    pending.iter().map(|arrived| arrived.key().and_then(|_| places.next().flatten())).collect()
-}
-
-/// The place of the first pending event that the framework may hold back for a frame: a press after the last event that
-/// the pass got.
-fn first_held_back(pending: &[Arrived], places: &[Option<usize>]) -> usize {
-    let after = places.iter().rposition(Option::is_some).map_or(0, |last| last + 1);
-    let may_come = |arrived: &Arrived| arrived.key().is_some_and(|key| key.pressed) && !arrived.left_out;
-    pending[after..].iter().position(may_come).map_or(pending.len(), |at| after + at)
-}
-
-/// For each key event of `some`, the place of the same one in `others`: the most of them that keep their order. Where
-/// some look alike, the first of `some` and the last of `others`.
-fn matches(some: &[KeyEvent], others: &[KeyEvent]) -> Vec<Option<usize>> {
-    // Much can have come to a window while it was hidden. So the start and the end that both share are not compared.
-    let start = shared(some.iter(), others.iter());
-    let (middle, other_middle) = (&some[start..], &others[start..]);
-    let end = shared(middle.iter().rev(), other_middle.iter().rev());
-    let (middle, other_middle) = (&middle[..middle.len() - end], &other_middle[..other_middle.len() - end]);
-    let middle = matches_in(middle, other_middle).into_iter().map(|place| place.map(|place| start + place));
-    (0..start).map(Some).chain(middle).chain((others.len() - end..others.len()).map(Some)).collect()
-}
-
-/// How many events two lists share from their start, less a few that may look like the next ones.
-fn shared<'a>(some: impl Iterator<Item = &'a KeyEvent>, others: impl Iterator<Item = &'a KeyEvent>) -> usize {
-    some.zip(others).take_while(|(one, other)| one == other).count().saturating_sub(32)
-}
-
-fn matches_in(some: &[KeyEvent], others: &[KeyEvent]) -> Vec<Option<usize>> {
-    // How many match among the first `i` and the first `j`.
-    let mut most = vec![vec![0_usize; others.len() + 1]; some.len() + 1];
-    for (i, one) in some.iter().enumerate() {
-        for (j, other) in others.iter().enumerate() {
-            most[i + 1][j + 1] = if one == other { most[i][j] + 1 } else { most[i][j + 1].max(most[i + 1][j]) };
+/// Two lists of steps as one, in the order of both: for each step its place in `some`, in `others`, or in both.
+/// Much can have come to a window while it was hidden, so this counts the steps instead of comparing them all.
+fn side_by_side(some: &[Step], others: &[Step]) -> Vec<(Option<usize>, Option<usize>)> {
+    // How many of each step are left in either list.
+    let mut left: HashMap<Step, [usize; 2]> = HashMap::new();
+    some.iter().for_each(|step| left.entry(*step).or_default()[0] += 1);
+    others.iter().for_each(|step| left.entry(*step).or_default()[1] += 1);
+    let mut pairs = Vec::with_capacity(some.len().max(others.len()));
+    let (mut i, mut j) = (0, 0);
+    while i < some.len() || j < others.len() {
+        let is_added = others.get(j).is_some_and(|step| left[step][1] > left[step][0]);
+        let (takes_one, takes_other) = if is_added { (false, true) } else { (i < some.len(), some.get(i) == others.get(j)) };
+        pairs.push((takes_one.then_some(i), takes_other.then_some(j)));
+        if takes_one {
+            left.entry(some[i]).or_default()[0] -= 1;
+            i += 1;
+        }
+        if takes_other {
+            left.entry(others[j]).or_default()[1] -= 1;
+            j += 1;
         }
     }
-    let mut places = vec![None; some.len()];
-    let (mut i, mut j) = (some.len(), others.len());
-    while i > 0 && j > 0 {
-        if most[i - 1][j] == most[i][j] {
-            i -= 1;
-        } else if some[i - 1] == others[j - 1] {
-            (i, j) = (i - 1, j - 1);
-            places[i] = Some(j);
-        } else {
-            j -= 1;
-        }
-    }
-    places
+    pairs
 }
 
 /// The semitone above C5 that a key of the typing keyboard plays: `key` is the name the layout
@@ -507,8 +453,10 @@ mod tests {
         Field(bool),
         /// A mouse button: what comes after it waits for the next frame.
         Click,
-        /// Tab: the framework holds it back for a frame with what comes after, if other keys came before.
+        /// Tab: it waits for the next frame with what comes after, if other events came before.
         Tab,
+        /// The framework holds back what comes after for a frame, and doesn't tell.
+        HoldBack,
     }
 
     /// What the platforms do differently.
@@ -517,8 +465,8 @@ mod tests {
         name: &'static str,
         /// Whether a key-up reaches the window while an input method composes text.
         key_up_while_composing: bool,
-        /// Whether Ctrl+V gives its Paste at once. On Wayland it comes later, or not at all.
-        paste: bool,
+        /// Whether the Paste of Ctrl+V comes in a later frame, as on Wayland.
+        late_paste: bool,
         /// Whether the keys keep their key events with Ctrl, and all get a key-up when it comes up.
         browser: bool,
     }
@@ -543,8 +491,11 @@ mod tests {
         typing: TypingKeys,
         now: f64,
         batch: Vec<Event>,
-        /// The events that no pass got yet.
+        /// A Paste on its way.
+        pasting: Option<Event>,
+        /// The events that no pass got yet, and those of them that the framework holds back.
         kept: Vec<Event>,
+        held_back: Vec<Event>,
         in_field: bool,
         down: Vec<Key>,
         repeating: Option<Key>,
@@ -561,8 +512,8 @@ mod tests {
         may_start: usize,
         /// Whether a note lasted longer than it may after its key.
         late: bool,
-        /// The keys that came up without a key-up.
-        unseen: HashSet<Key>,
+        /// The keys that came up without a key-up, and since when nothing says that they may be down.
+        unseen: HashMap<Key, f64>,
         /// The notes that started and ended, and those that should have.
         log: Vec<Change>,
         expected_log: Vec<Change>,
@@ -582,6 +533,11 @@ mod tests {
         matches!(event, Event::Key { key: Key::Tab, .. })
     }
 
+    /// Stands for what makes the framework hold back the events after it, such as a request of a screen reader.
+    fn holds_back(event: &Event) -> bool {
+        matches!(event, Event::PointerGone)
+    }
+
     fn modifiers(ctrl: bool) -> Modifiers {
         if ctrl { Modifiers::COMMAND | Modifiers::CTRL } else { Modifiers::NONE }
     }
@@ -595,7 +551,9 @@ mod tests {
                 typing: TypingKeys::default(),
                 now: 0.0,
                 batch: Vec::new(),
+                pasting: None,
                 kept: Vec::new(),
+                held_back: Vec::new(),
                 in_field: false,
                 down: Vec::new(),
                 repeating: None,
@@ -608,7 +566,7 @@ mod tests {
                 may_play: Vec::new(),
                 may_start: 0,
                 late: false,
-                unseen: HashSet::new(),
+                unseen: HashMap::new(),
                 log: Vec::new(),
                 expected_log: Vec::new(),
                 sounding: HashMap::new(),
@@ -620,6 +578,11 @@ mod tests {
 
         /// Whether a person can do `act` now.
         fn can(&self, act: Act) -> bool {
+            // What else comes in the frame of a press held back can end its note too soon.
+            let only_keys = !self.held_back.is_empty() || self.batch.iter().chain(&self.kept).any(holds_back);
+            if only_keys && matches!(act, Act::Repeat | Act::Ctrl(_) | Act::Compose(_) | Act::Focus(_)) {
+                return false;
+            }
             match act {
                 Act::Press(key) => self.focused && !self.down.contains(&key),
                 Act::Release(key) => self.down.contains(&key),
@@ -628,16 +591,15 @@ mod tests {
                 Act::Compose(starts) => self.focused && self.composing != starts,
                 Act::Focus(back) => self.focused != back,
                 Act::Field(focus) => self.focused && self.in_field != focus,
-                Act::Wait | Act::Click => true,
-                // Not twice before the first one reaches a pass.
-                Act::Tab => !self.batch.iter().chain(&self.kept).any(is_tab),
+                Act::Wait | Act::Click | Act::Tab => true,
+                Act::HoldBack => !self.frames.iter().any(|then| matches!(then, Then::Hidden)),
             }
         }
 
         fn act(&mut self, act: Act) {
             match act {
                 Act::Press(key) => {
-                    if self.unseen.remove(&key) {
+                    if self.unseen.remove(&key).is_some_and(|since| self.now - since < SIGN_SECS) {
                         self.wait(false);
                     }
                     self.down.push(key);
@@ -673,15 +635,18 @@ mod tests {
                     if starts {
                         self.expected.clear();
                         self.may_play.clear();
+                    } else {
+                        self.unseen.values_mut().for_each(|since| *since = self.now);
                     }
                 }
                 Act::Focus(back) => {
                     self.focused = back;
                     if !back {
                         (self.ctrl, self.composing, self.repeating) = (false, false, None);
-                        for keys in [&mut self.sent, &mut self.clipped, &mut self.untold, &mut self.unseen] {
+                        for keys in [&mut self.sent, &mut self.clipped, &mut self.untold] {
                             keys.clear();
                         }
+                        self.unseen.clear();
                         self.down.clear();
                         self.expected.clear();
                         self.may_play.clear();
@@ -699,6 +664,7 @@ mod tests {
                     self.batch.push(Event::PointerButton { pos, button, pressed: true, modifiers: modifiers(self.ctrl) });
                 }
                 Act::Tab => self.key(Key::Tab, true),
+                Act::HoldBack => self.batch.push(Event::PointerGone),
             }
             match self.frames[self.acts % self.frames.len()] {
                 Then::Next => {}
@@ -744,7 +710,9 @@ mod tests {
                 self.sent.insert(key);
                 return self.key(key, true);
             };
-            if self.platform.paste || key != Key::V {
+            if self.platform.late_paste && key == Key::V {
+                self.pasting = Some(clip);
+            } else {
                 self.batch.push(clip);
             }
             if self.sent.remove(&key) {
@@ -756,31 +724,32 @@ mod tests {
         fn send_release(&mut self, key: Key) {
             self.untold.remove(&key);
             if self.composing && !self.platform.key_up_while_composing {
-                self.unseen.insert(key);
+                self.unseen.insert(key, self.now);
                 return;
             }
             let clipped = self.clipped.remove(&key);
             if self.sent.remove(&key) || self.platform.browser {
                 self.key(key, false);
                 // It looks the same as the first repeat of Ctrl+V when the Paste comes later.
-                if self.ctrl && key == Key::V && !self.platform.paste {
-                    self.unseen.insert(key);
+                if self.ctrl && key == Key::V && self.platform.late_paste {
+                    self.unseen.insert(key, self.now);
                 }
             } else if clipped {
-                self.unseen.insert(key);
+                self.unseen.insert(key, self.now);
             }
         }
 
         fn frame(&mut self, hidden: bool) {
             self.now += 1.0 / 60.0;
-            self.typing.read(&self.batch, self.focused, !self.platform.paste, self.now);
+            self.typing.read(&self.batch, self.focused, self.platform.late_paste, self.now);
             self.kept.append(&mut self.batch);
+            self.batch.extend(self.pasting.take());
             let changes = if hidden {
                 self.typing.without_a_pass(true, self.now)
             } else {
                 let (delivered, waiting) = self.deliver();
                 let unclaimed = if self.in_field { &[][..] } else { &delivered };
-                let pass = Pass { events: &delivered, waiting: &waiting, focused: self.focused };
+                let pass = Pass { events: &delivered, waiting: &waiting, focused: self.focused, in_field: self.in_field };
                 let changes = self.typing.play(true, &pass, unclaimed, self.now);
                 let again = Pass { events: &[], ..pass };
                 assert_eq!(self.typing.play(true, &again, &[], self.now), [], "another pass of the frame");
@@ -795,7 +764,8 @@ mod tests {
                     self.starts += 1;
                 }
             }
-            assert!(self.typing.waits() || self.typing.next_look().is_none_or(|at| at > self.now), "a look at the keys that finds nothing");
+            let waits = !self.kept.is_empty() || !self.held_back.is_empty();
+            assert!(waits || self.typing.next_look().is_none_or(|at| at > self.now), "a look at the keys that finds nothing");
             let in_time = self.now - SIGN_SECS - 0.1;
             for (on, since) in &mut self.sounding {
                 let has_its_key = self.expected.iter().chain(&self.may_play).any(|key| note(*key) == *on);
@@ -804,30 +774,39 @@ mod tests {
             }
         }
 
-        /// The events of a pass, and those after a click, which wait for the next one.
+        /// The events of a pass, and those that wait for the next one: after a click, and from a Tab on.
         fn deliver(&mut self) -> (Vec<Event>, Vec<Event>) {
-            let after_click = self.kept.iter().position(|event| matches!(event, Event::PointerButton { .. })).map(|at| at + 1);
-            let later = after_click.map_or(Vec::new(), |at| self.kept.split_off(at));
+            let click = self.kept.iter().position(|event| matches!(event, Event::PointerButton { .. })).map(|at| at + 1);
             let tab = self.kept.iter().skip(1).position(is_tab).map(|at| at + 1);
-            let held_back = tab.map_or(Vec::new(), |at| self.kept.split_off(at));
-            let mut delivered = std::mem::replace(&mut self.kept, held_back.into_iter().chain(later.iter().cloned()).collect());
+            let waiting = click.into_iter().chain(tab).min().map_or(Vec::new(), |at| self.kept.split_off(at));
+            let mut delivered = std::mem::take(&mut self.held_back);
+            delivered.append(&mut self.kept);
+            self.kept.clone_from(&waiting);
+            if let Some(at) = delivered.iter().position(holds_back) {
+                self.held_back = delivered.split_off(at + 1);
+            }
+            // The framework reads what an input method composes from them itself.
+            delivered.retain(|event| !matches!(event, Event::Ime(_)));
             if self.in_field {
                 // Its editor takes the presses from the pass, and sometimes the key-ups.
                 let takes_key_ups = self.acts.is_multiple_of(2);
                 delivered.retain(|event| !matches!(event, Event::Key { pressed, .. } if *pressed || takes_key_ups));
             }
-            (delivered, later)
+            (delivered, waiting)
         }
 
         /// Lets a second go by. A note can end then with its key down, if its key-up won't come and it doesn't repeat.
         fn wait(&mut self, hidden: bool) {
             self.frame(hidden);
+            while !hidden && !(self.kept.is_empty() && self.held_back.is_empty()) {
+                self.frame(false);
+            }
             for _ in 0..10 {
                 self.now += 0.08;
                 self.repeating.into_iter().for_each(|key| self.send_press(key));
                 self.frame(hidden);
             }
-            let shows = |key: &Key| !self.clipped.contains(key) || self.repeating == Some(*key) && (self.platform.paste || *key != Key::V);
+            let shows = |key: &Key| !self.clipped.contains(key) || self.repeating == Some(*key);
             let (sure, unsure): (Vec<Key>, Vec<Key>) = self.expected.iter().partition(|key| shows(key));
             self.expected = sure;
             self.may_play.extend(unsure);
@@ -863,10 +842,10 @@ mod tests {
         }
     }
 
-    const LINUX: Platform = Platform { name: "Linux", key_up_while_composing: true, paste: true, browser: false };
-    const WAYLAND: Platform = Platform { name: "Wayland", key_up_while_composing: true, paste: false, browser: false };
-    const MACOS: Platform = Platform { name: "macOS", key_up_while_composing: false, paste: true, browser: false };
-    const BROWSER: Platform = Platform { name: "a browser", key_up_while_composing: true, paste: true, browser: true };
+    const LINUX: Platform = Platform { name: "Linux", key_up_while_composing: true, late_paste: false, browser: false };
+    const WAYLAND: Platform = Platform { name: "Wayland", key_up_while_composing: true, late_paste: true, browser: false };
+    const MACOS: Platform = Platform { name: "macOS", key_up_while_composing: false, late_paste: false, browser: false };
+    const BROWSER: Platform = Platform { name: "a browser", key_up_while_composing: true, late_paste: false, browser: true };
 
     /// Checks every order of `length` of the acts `all`, on every platform and with the events cut into frames in
     /// several ways. Gives how many there were.
@@ -895,20 +874,25 @@ mod tests {
 
     #[test]
     fn a_note_starts_and_ends_once_with_its_key_in_every_order_of_events() {
-        use Act::{Click, Compose, Ctrl, Field, Focus, Press, Release, Repeat, Tab, Wait};
+        use Act::{Click, Compose, Ctrl, Field, Focus, HoldBack, Press, Release, Repeat, Tab, Wait};
         for clip in [Key::X, Key::V] {
             let keys = [Press(Key::Z), Release(Key::Z), Press(clip), Release(clip), Repeat, Ctrl(true), Ctrl(false)];
             let others = [Compose(true), Compose(false), Focus(false), Focus(true), Wait];
             assert!(check_every_order(&[&keys[..], &others].concat(), 5) > 100_000);
-            assert!(check_every_order(&[&keys[..], &others, &[Field(true), Field(false), Click, Tab]].concat(), 4) > 50_000);
+            assert!(check_every_order(&[&keys[..], &others, &[Field(true), Field(false), Click, Tab, HoldBack]].concat(), 4) > 50_000);
         }
     }
 
     #[test]
     fn a_note_starts_and_ends_once_with_its_key_in_long_orders_of_events() {
-        use Act::{Compose, Ctrl, Focus, Press, Release, Repeat, Wait};
-        let (z, v) = (Key::Z, Key::V);
-        let orders: [(Platform, &[Then], &[Act]); 4] = [
+        use Act::{Compose, Ctrl, Focus, HoldBack, Press, Release, Repeat, Tab, Wait};
+        let (z, x, v) = (Key::Z, Key::X, Key::V);
+        let orders: [(Platform, &[Then], &[Act]); 7] = [
+            // X comes up unseen, long before Ctrl does.
+            (LINUX, &[Then::Pass], &[Press(x), Ctrl(true), Repeat, Release(x), Wait, Ctrl(false), Press(x)]),
+            // The framework splits a batch twice.
+            (LINUX, &[Then::Next], &[Press(z), Release(z), Tab, Press(x), Release(x), Tab, Press(v)]),
+            (LINUX, &[Then::Next], &[Press(z), Release(z), HoldBack, Press(x), Release(x), HoldBack, Press(v)]),
             // The window gets a key again that it took for one still down.
             (LINUX, &[Then::Hidden], &[Press(v), Ctrl(true), Release(v), Ctrl(false), Press(v), Ctrl(true), Release(v)]),
             (MACOS, &[Then::Hidden], &[Press(z), Compose(true), Release(z), Compose(false), Press(z), Focus(false)]),
@@ -942,7 +926,7 @@ mod tests {
     }
 
     fn all_of(events: &[Event]) -> Pass<'_> {
-        Pass { events, waiting: &[], focused: true }
+        Pass { events, waiting: &[], focused: true, in_field: false }
     }
 
     /// Runs a pass for each of `frames`, whose events all reach it, and gives the notes of each.
@@ -997,17 +981,6 @@ mod tests {
     }
 
     #[test]
-    fn a_repeat_that_comes_with_a_press_held_back_leaves_it_its_note() {
-        let [tab, x] = [Key::Tab, Key::X].map(|name| key(name, name, true, Modifiers::NONE));
-        let mut typing = TypingKeys::default();
-        typing.read(&[tab.clone(), x.clone()], true, false, 0.1);
-        assert_eq!(typing.play(true, &all_of(&[tab]), &[], 0.1), []);
-        typing.read(std::slice::from_ref(&x), true, false, 0.2);
-        let both = [x.clone(), x];
-        assert_eq!(typing.play(true, &all_of(&both), &both, 0.2), [(note(Key::X), true)]);
-    }
-
-    #[test]
     fn a_note_lasts_while_the_framework_shows_a_menu_in_a_window_of_its_own() {
         let [down, up] = [true, false].map(|pressed| key(Key::Z, Key::Z, pressed, Modifiers::NONE));
         // The pass doesn't hear that the window lost the focus.
@@ -1018,7 +991,7 @@ mod tests {
                 let focused = events != [Event::WindowFocused(false)];
                 typing.read(&events, focused, false, now);
                 let events = if focused || !hidden { events } else { Vec::new() };
-                changes.extend(typing.play(true, &Pass { events: &events, waiting: &[], focused: focused || hidden }, &events, now));
+                changes.extend(typing.play(true, &Pass { events: &events, waiting: &[], focused: focused || hidden, in_field: false }, &events, now));
             }
             if hidden {
                 typing.read(std::slice::from_ref(&down), true, false, 0.4);
@@ -1046,14 +1019,30 @@ mod tests {
     }
 
     #[test]
+    fn a_press_held_back_plays_however_often_its_key_repeats_meanwhile() {
+        let x = key(Key::X, Key::X, true, Modifiers::NONE);
+        for repeats in [0, 1, 32, 33, 1000] {
+            let mut typing = TypingKeys::default();
+            typing.read(std::slice::from_ref(&x), true, false, 0.1);
+            assert_eq!(typing.play(true, &all_of(&[]), &[], 0.1), []);
+            typing.read(&vec![x.clone(); repeats], true, false, 0.2);
+            let all = vec![x.clone(); repeats + 1];
+            assert_eq!(typing.play(true, &all_of(&all), &all, 0.2), [(note(Key::X), true)], "{repeats} repeats");
+        }
+    }
+
+    #[test]
     fn the_events_of_a_long_time_are_matched_fast() {
-        let event = |at: usize| KeyEvent { name: Name { key: Key::ALL[at % 7], place: None }, pressed: true, modifiers: Modifiers::NONE };
-        let some: Vec<_> = (0..200_000).map(event).collect();
-        // The framework took one.
-        let mut others = some.clone();
-        others.remove(100_000);
-        let places = matches(&some, &others);
-        assert_eq!((places[99_999], places[100_000], places[100_001]), (Some(99_999), None, Some(100_000)));
-        assert_eq!(places.iter().flatten().count(), others.len());
+        let event = |at: usize| Event::Key { key: Key::ALL[at % 7], physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let own: Vec<_> = (0..200_000).map(event).collect();
+        // The framework took two, far apart, and added a key-up.
+        let mut delivered = own.clone();
+        delivered.remove(199_899);
+        delivered.remove(100);
+        delivered.insert(0, key(Key::Z, Key::Z, false, Modifiers::NONE));
+        let pairs = side_by_side(&steps(&own), &steps(&delivered));
+        assert_eq!((pairs[0], pairs[100], pairs.len()), ((None, Some(0)), (Some(99), Some(100)), own.len() + 1));
+        assert_eq!(pairs.iter().filter(|(own, place)| own.is_some() && place.is_some()).count(), own.len() - 2);
+        assert!(pairs.is_sorted_by_key(|(own, _)| own.unwrap_or(0)));
     }
 }

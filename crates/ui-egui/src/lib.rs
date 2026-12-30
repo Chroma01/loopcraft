@@ -296,6 +296,20 @@ pub(crate) struct Transport {
     pub tick: f64,
 }
 
+/// Where the first pass of `events` ends if they need more than one: after a pointer button, and before a Tab that comes
+/// after other keys, as it moves the focus.
+fn end_of_pass(events: &[egui::Event]) -> Option<usize> {
+    let mut has_keys = false;
+    events.iter().enumerate().find_map(|(at, event)| match event {
+        egui::Event::PointerButton { .. } => Some(at + 1),
+        egui::Event::Key { key: egui::Key::Tab, pressed: true, .. } if has_keys => Some(at),
+        _ => {
+            has_keys |= matches!(event, egui::Event::Key { .. } | egui::Event::Text(_));
+            None
+        }
+    })
+}
+
 /// The binding a shortcut as the preferences spell it (`Ctrl+Shift+K`, see
 /// [`control::parse_shortcut`]) stands for on `platform`; `None` for no shortcut, or one the
 /// keymap has no key for.
@@ -772,7 +786,7 @@ impl LoopcraftApp {
     /// Give each pointer press and release its own pass. Craft already defers
     /// events after the first press. Keep that tail here too, so the editors
     /// know while input waits and a release cannot share a pass with the next
-    /// press. Moves and modifier changes stay in their original order.
+    /// press. A Tab after other keys waits too, as Craft would hold it back. Moves and modifier changes stay in their original order.
     pub fn pace_input(&mut self, events: Vec<egui::Event>) -> Vec<egui::Event> {
         self.late_input = self.input_waits();
         let mut taken = std::mem::take(&mut self.waiting_input);
@@ -790,8 +804,8 @@ impl LoopcraftApp {
             self.waiting_input = taken.split_off(1);
             return taken;
         }
-        if let Some(button) = taken.iter().position(|e| matches!(e, egui::Event::PointerButton { .. })) {
-            self.waiting_input = taken.split_off(button + 1);
+        if let Some(end) = end_of_pass(&taken) {
+            self.waiting_input = taken.split_off(end);
         } else if let [
             ..,
             egui::Event::MouseWheel {
@@ -1965,13 +1979,14 @@ impl LoopcraftApp {
     /// first pass, so a pass run again plays no key twice.
     fn typing_keyboard(&mut self, ctx: &egui::Context) {
         self.unpassed_input.clear();
-        let unclaimed = if ctx.text_edit_focused() { Vec::new() } else { craft::ui::runtime::keys::unclaimed_events(ctx) };
+        let in_field = ctx.text_edit_focused();
+        let unclaimed = if in_field { Vec::new() } else { craft::ui::runtime::keys::unclaimed_events(ctx) };
         let on = self.session.typing_keyboard;
         let changes = ctx.input(|i| {
-            let pass = typing::Pass { events: &i.raw.events, waiting: &self.waiting_input, focused: i.raw.focused };
+            let pass = typing::Pass { events: &i.raw.events, waiting: &self.waiting_input, focused: i.raw.focused, in_field };
             self.typing.play(on, &pass, &unclaimed, self.now)
         });
-        if self.typing.waits() || self.input_waits() {
+        if self.input_waits() {
             ctx.request_repaint();
         }
         self.play_typed(ctx, changes);
@@ -2677,24 +2692,35 @@ mod tests {
                 }
                 assert!(rig.app().held.is_empty(), "{case}: the note stays on");
                 assert_eq!(written_notes(&rig).len(), 1, "{case}: one note is recorded");
+                in_one_frame(&mut rig, [E::ModifiersChanged(M::NONE)]);
+                in_one_frame(&mut rig, [typed_key(key, Some(key), true, M::NONE)]);
+                assert_eq!(rig.app().held.len(), 1, "{case}: the key plays again right after Ctrl");
             }
         }
     }
 
     #[test]
-    fn a_typed_key_that_the_framework_holds_back_for_a_frame_plays_then() {
+    fn typed_keys_play_in_their_order_when_tabs_spread_their_frame_over_more() {
         use egui::{Key as K, Modifiers as M};
-        for key_up_with_it in [false, true] {
+        // Tab moves the focus once the keys before it are done, and what follows waits.
+        let tab = [(K::Tab, true), (K::Tab, false)];
+        let [z, x] = [K::Z, K::X].map(|key| [(key, true), (key, false)]);
+        let cases = [
+            ([&z[..], &tab, &x[..1]].concat(), vec![(0, 60), (24, 62)], 1),
+            ([&z[..], &tab, &x].concat(), vec![(0, 60), (24, 62)], 0),
+            ([&z[..], &tab, &x, &tab, &[(K::C, true)]].concat(), vec![(0, 60), (24, 62), (48, 64)], 1),
+            // Z is still down when X goes down, so they share a step.
+            ([&z[..1], &tab, &x[..1], &z[1..]].concat(), vec![(0, 60), (0, 62)], 1),
+        ];
+        for (keys, notes, held) in cases {
             let mut rig = rig::Rig::with(Session::default(), 1.0 / 60.0);
             rig.run("options.stepEdit", json!({"on": true}));
             rig.run("transport.record", json!({}));
-            // Tab moves the focus once the keys before it are done, and what follows waits.
-            let keys = [(K::Z, true), (K::Z, false), (K::Tab, true), (K::X, true)].into_iter().chain(key_up_with_it.then_some((K::X, false)));
-            in_one_frame(&mut rig, keys.map(|(key, pressed)| typed_key(key, Some(key), pressed, M::NONE)));
-            rig.frames(2);
-            let written: Vec<_> = written_notes(&rig).iter().map(|note| note.key).collect();
-            assert_eq!(written, [60, 62], "with its key-up {key_up_with_it}");
-            assert_eq!(rig.app().held.len(), usize::from(!key_up_with_it), "with its key-up {key_up_with_it}");
+            in_one_frame(&mut rig, keys.iter().map(|(key, pressed)| typed_key(*key, Some(*key), *pressed, M::NONE)));
+            rig.frames(4);
+            let mut written: Vec<_> = written_notes(&rig).iter().map(|note| (note.start, note.key)).collect();
+            written.sort_unstable();
+            assert_eq!((written, rig.app().held.len()), (notes, held), "{keys:?}");
         }
     }
 
