@@ -3897,6 +3897,12 @@ pub fn tempo_after(project: &Project, pos: f64) -> f32 {
     tempo_run(project, pos, pos.next_up()).tempo_after(pos, project.tempo)
 }
 
+/// The curve level governing `target` immediately after song position `pos`, if an audible
+/// automation clip covers it.
+pub fn automation_after(project: &Project, target: &Target, pos: f64) -> Option<f32> {
+    automation_run(project, target, pos, pos.next_up()).value_after(pos, project.tempo)
+}
+
 /// The placement controlling tempo and its level, in the same order as all automation.
 pub fn tempo_clip_at(project: &Project, pos: f64) -> Option<(&Clip, f32)> {
     automation_clip_at(project, pos, &Target::Tempo)
@@ -3993,16 +3999,19 @@ pub fn song_secs(project: &Project, tick: f64) -> f64 {
     timed_chunks(project, tick).map(|(_, secs)| secs).sum()
 }
 
-/// A stretch over which the same placement governs the tempo, in the order of [`automation_of`].
+/// A stretch over which the same placement governs a target, in the order of [`automation_of`].
 #[derive(Clone, Copy)]
-pub struct TempoRun<'a> {
+pub struct AutomationRun<'a> {
     start: f64,
     end: f64,
     pub placement: Option<(&'a Clip, &'a AutomationClip)>,
 }
 
-fn tempo_run(project: &Project, start: f64, end: f64) -> TempoRun<'_> {
-    // Each audible tempo placement as (priority, from, to, placement): the step added after a
+/// A stretch over which the same placement governs the tempo, in the order of [`automation_of`].
+pub type TempoRun<'a> = AutomationRun<'a>;
+
+fn automation_run<'a>(project: &'a Project, target: &Target, start: f64, end: f64) -> AutomationRun<'a> {
+    // Each audible placement as (priority, from, to, placement): the step added after a
     // final jump yields to every other placement, and otherwise the later one wins.
     let segments = || {
         project
@@ -4013,7 +4022,7 @@ fn tempo_run(project: &Project, start: f64, end: f64) -> TempoRun<'_> {
                 let ClipSource::Automation { index } = clip.source else { return [None, None] };
                 let (from, to) = (f64::from(clip.start), f64::from(clip.end()));
                 let audible = !clip.muted && to > start && from < end && project.track_audible(clip.track);
-                let Some(auto) = project.automation.get(index).filter(|a| audible && a.target == Target::Tempo && !a.points.is_empty()) else {
+                let Some(auto) = project.automation.get(index).filter(|a| audible && &a.target == target && !a.points.is_empty()) else {
                     return [None, None];
                 };
                 // (The tail lies within the last step: one past `end` changes nothing here.)
@@ -4027,26 +4036,35 @@ fn tempo_run(project: &Project, start: f64, end: f64) -> TempoRun<'_> {
     let priority = governing.map(|(priority, ..)| priority);
     let until = governing.map_or(end, |(_, _, to, _)| to.min(end));
     let end = segments().filter(|&(p, from, ..)| from > start && Some(p) > priority).fold(until, |e, (_, from, ..)| e.min(from));
-    TempoRun { start, end, placement: governing.map(|(.., placement)| placement) }
+    AutomationRun { start, end, placement: governing.map(|(.., placement)| placement) }
 }
 
-/// Visit the audible tempo placements in song order, including gaps at the stored tempo.
-pub fn tempo_runs(project: &Project, mut start: f64, end: f64) -> impl Iterator<Item = TempoRun<'_>> {
+fn tempo_run(project: &Project, start: f64, end: f64) -> TempoRun<'_> {
+    automation_run(project, &Target::Tempo, start, end)
+}
+
+/// Visit the audible placements of `target` in song order, including gaps with no clip.
+pub fn automation_runs<'a>(project: &'a Project, target: &'a Target, mut start: f64, end: f64) -> impl Iterator<Item = AutomationRun<'a>> {
     std::iter::from_fn(move || {
         if !start.is_finite() || start >= end || !end.is_finite() {
             return None;
         }
-        let run = tempo_run(project, start, end);
+        let run = automation_run(project, target, start, end);
         start = run.end;
         Some(run)
     })
+}
+
+/// Visit the audible tempo placements in song order, including gaps at the stored tempo.
+pub fn tempo_runs(project: &Project, start: f64, end: f64) -> impl Iterator<Item = TempoRun<'_>> {
+    automation_runs(project, &Target::Tempo, start, end)
 }
 
 fn tick_rounding(tick: f64) -> f64 {
     8.0 * f64::EPSILON * tick.abs().max(1.0)
 }
 
-impl TempoRun<'_> {
+impl AutomationRun<'_> {
     /// Continuous ramps keep their block cadence. Stepped stretches and the plateau past
     /// a clip's last point switch at their edges, and so does every placement where it takes
     /// over, even before the first point of its curve.
@@ -4115,10 +4133,14 @@ impl TempoRun<'_> {
         self.intervals(grid).map(|(a, b)| interval_time(a, b, |at| self.tempo_after(at, tempo)) * 60.0 / f64::from(PPQ)).sum()
     }
 
+    /// The curve level right after `pos`, as [`placed_after`] reads it.
+    pub fn value_after(&self, pos: f64, tempo: f32) -> Option<f32> {
+        self.placement.and_then(|(clip, auto)| placed_after(clip, auto, pos, tempo))
+    }
+
     /// The tempo right after `pos` (`tempo` is the stored one), as [`placed_after`] reads it.
     fn tempo_after(&self, pos: f64, tempo: f32) -> f32 {
-        let value = self.placement.and_then(|(clip, auto)| placed_after(clip, auto, pos, tempo));
-        sane_tempo(value.map_or(tempo, Target::tempo))
+        sane_tempo(self.value_after(pos, tempo).map_or(tempo, Target::tempo))
     }
 }
 

@@ -19,11 +19,15 @@
 //! **Export** (`file.exportMidi`) writes the song (the playlist's pattern clips, as they play: a
 //! clip plays the notes that start inside it, once; muted clips and tracks are left out), one
 //! pattern, or one channel of a pattern (the score of a piano roll), a track per channel, with
-//! the tempo map of the tempo automation, the time signature and the markers. `expand` writes what is heard instead of what is written: arpeggios, echoes
-//! and layers played out, swing and the channel's time shift applied, silent channels left out.
-//! Cut groups, mono and polyphony limits end sounds, not notes, and are not written. Muted notes
-//! and slide notes are never written; a note's own pan and fine pitch are dropped (a pan would be
-//! a controller for the whole MIDI channel, not for the note) and counted.
+//! the tempo map of the tempo automation, the time signature and the markers. In song mode it also
+//! writes each channel's volume (CC 7), pan (CC 10), modulation (CC 1, for instruments with a
+//! modulation parameter) and pitch (pitch bend, with RPN 0 bend range when beyond ±2 semitones)
+//! automation curves, stopping at the song's end marker. `expand` writes what is heard instead of
+//! what is written: arpeggios, echoes and layers played out, swing and the channel's time shift
+//! applied, silent channels left out. Cut groups, mono and polyphony limits end sounds, not notes,
+//! and are not written. Muted notes and slide notes are never written; a note's own pan and fine
+//! pitch are dropped (a pan would be a controller for the whole MIDI channel, not for the note) and
+//! counted.
 //!
 //! Songs and patterns use General MIDI percussion keys on channel 10 for drums. A piano-roll
 //! score keeps each drum note at its written pitch on a pitched MIDI channel.
@@ -87,6 +91,11 @@ const MAX_NAME: usize = 64;
 const TEMPO_GRID: u32 = 12;
 const MAX_TEMPO_READINGS: u32 = 1 << 15;
 pub const TEMPO_TOLERANCE: f64 = 0.05;
+/// How far apart a bending controller or pitch curve is read for the file, in ticks; how many
+/// readings one clip gets at most; and the null registered parameter number that closes RPN entry.
+const CONTROLLER_GRID: u32 = 6;
+const MAX_CONTROLLER_READINGS: u32 = 1 << 14;
+const RPN_NULL: u8 = 127;
 
 /// What the file becomes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1927,6 +1936,191 @@ fn tempo_map(project: &Project, song: bool) -> Result<Vec<midi::Tempo>> {
     Ok(map)
 }
 
+fn cc_byte(unit: f32) -> i16 {
+    if !unit.is_finite() {
+        return 0;
+    }
+    (unit * 127.0).round().clamp(0.0, 127.0) as i16
+}
+
+fn pan_byte(pan: f32) -> i16 {
+    if !pan.is_finite() {
+        return 64;
+    }
+    (64.0 + pan * 63.0).round().clamp(0.0, 127.0) as i16
+}
+
+fn bend_value(semitones: f32, range: u8) -> i16 {
+    if !semitones.is_finite() {
+        return 0;
+    }
+    let norm = (semitones / f32::from(range.max(1))).clamp(-1.0, 1.0);
+    let full = if norm < 0.0 { 8192.0 } else { 8191.0 };
+    (norm * full).round().clamp(-8192.0, 8191.0) as i16
+}
+
+fn audible_end(project: &Project, target: &Target, end: Option<u32>) -> Option<u32> {
+    project
+        .clips
+        .iter()
+        .filter(|c| plays(project, c) && c.len > 0 && end.is_none_or(|e| c.start < e))
+        .filter_map(|c| {
+            let ClipSource::Automation { index } = c.source else { return None };
+            let auto = project.automation.get(index)?;
+            (&auto.target == target && !auto.points.is_empty()).then_some(c.end().min(MAX_TICK))
+        })
+        .max()
+        .map(|to| end.map_or(to, |e| to.min(e)))
+}
+
+fn visit_target(
+    project: &Project,
+    target: &Target,
+    horizon: u32,
+    fallback: f32,
+    map: impl Fn(f32) -> f32,
+    mut emit: impl FnMut(u32, f32) -> Result<()>,
+) -> Result<()> {
+    let first = loopcraft_audio::automation_after(project, target, 0.0).map(&map).unwrap_or(fallback);
+    emit(0, first)?;
+    let mut last_tick = 0;
+    for run in loopcraft_audio::automation_runs(project, target, 0.0, f64::from(horizon)) {
+        let grid = run.placement.and_then(|(clip, auto)| {
+            let bends = auto.lfo.on || auto.points.windows(2).any(|w| matches!(w, [a, b] if !a.mode.held() && !a.mode.stepped() && a.value != b.value));
+            bends.then_some((CONTROLLER_GRID.max(clip.len / MAX_CONTROLLER_READINGS), usize::MAX))
+        });
+        for (at, _) in run.intervals(grid) {
+            let tick = (at.max(0.0).ceil() as u32).min(MAX_TICK);
+            if tick == last_tick || tick >= horizon {
+                continue;
+            }
+            last_tick = tick;
+            let value = loopcraft_audio::automation_after(project, target, f64::from(tick)).map(&map).unwrap_or(fallback);
+            emit(tick, value)?;
+        }
+    }
+    Ok(())
+}
+
+struct ChangeOut<'a> {
+    changes: Vec<midi::Change>,
+    channel: u8,
+    remaining: &'a mut usize,
+}
+
+impl ChangeOut<'_> {
+    fn push(&mut self, tick: u32, what: What, value: i16) -> Result<()> {
+        if *self.remaining == 0 {
+            return Err(Error::BadParam(format!("MIDI export exceeds the limit of {} events", midi::MAX_EVENTS)));
+        }
+        *self.remaining -= 1;
+        self.changes.push(midi::Change { tick, channel: self.channel, what, value });
+        Ok(())
+    }
+
+    fn emit_cc(&mut self, project: &Project, target: &Target, controller: u8, horizon: u32, fallback: f32, quantize: impl Fn(f32) -> i16) -> Result<()> {
+        let mut last: Option<i16> = None;
+        visit_target(
+            project,
+            target,
+            horizon,
+            fallback,
+            |v| v,
+            |tick, value| {
+                let byte = quantize(value);
+                if last == Some(byte) {
+                    return Ok(());
+                }
+                last = Some(byte);
+                self.push(tick, What::Control(controller), byte)
+            },
+        )
+    }
+}
+
+fn track_changes(project: &Project, ch: &Channel, on: u8, song: bool, song_end: u32, end: Option<u32>, remaining: &mut usize) -> Result<Vec<midi::Change>> {
+    let mut out = ChangeOut { changes: Vec::new(), channel: on, remaining };
+    if let Some(program) = program_of(ch.plugin.kind) {
+        out.push(0, What::Program, i16::from(program))?;
+    }
+    if !song {
+        out.push(0, What::Control(cc::VOLUME), cc_byte(ch.volume))?;
+        out.push(0, What::Control(cc::PAN), pan_byte(ch.pan))?;
+        return Ok(out.changes);
+    }
+
+    let vol_target = Target::ChannelVolume { channel: ch.id };
+    if let Some(clip_to) = audible_end(project, &vol_target, end) {
+        out.emit_cc(project, &vol_target, cc::VOLUME, song_end.max(clip_to), ch.volume, cc_byte)?;
+    } else {
+        out.push(0, What::Control(cc::VOLUME), cc_byte(ch.volume))?;
+    }
+
+    let pan_target = Target::ChannelPan { channel: ch.id };
+    let pan_scale = Scale::linear(-1.0, 1.0);
+    if let Some(clip_to) = audible_end(project, &pan_target, end) {
+        out.emit_cc(project, &pan_target, cc::PAN, song_end.max(clip_to), pan_scale.level(ch.pan), |v| pan_byte(pan_scale.units(v)))?;
+    } else {
+        out.push(0, What::Control(cc::PAN), pan_byte(ch.pan))?;
+    }
+
+    if let Some(param) = modulation_param(ch.plugin.kind) {
+        let mod_target = Target::ChannelParam { channel: ch.id, param };
+        if let (Some(clip_to), Some(scale)) = (audible_end(project, &mod_target, end), project.automation_scale(&mod_target)) {
+            out.emit_cc(project, &mod_target, cc::MODULATION, song_end.max(clip_to), scale.level(ch.plugin.get(param)), cc_byte)?;
+        }
+    }
+
+    let pitch_target = Target::ChannelPitch { channel: ch.id };
+    let pitch_scale = Scale::linear(-PITCH_RANGE, PITCH_RANGE);
+    let stored = if ch.pitch.is_finite() { ch.pitch.clamp(-PITCH_RANGE, PITCH_RANGE) } else { 0.0 };
+    let mut bends = Vec::new();
+    let mut max_abs = 0.0f32;
+    if let Some(clip_to) = audible_end(project, &pitch_target, end) {
+        let mut last_semi: Option<f32> = None;
+        visit_target(
+            project,
+            &pitch_target,
+            song_end.max(clip_to),
+            stored,
+            |v| pitch_scale.units(v),
+            |tick, semi| {
+                let semi = if semi.is_finite() { semi.clamp(-PITCH_RANGE, PITCH_RANGE) } else { 0.0 };
+                max_abs = max_abs.max(semi.abs());
+                if last_semi != Some(semi) {
+                    last_semi = Some(semi);
+                    bends.push((tick, semi));
+                }
+                Ok(())
+            },
+        )?;
+    } else if stored != 0.0 {
+        max_abs = stored.abs();
+        bends.push((0, stored));
+    }
+    if max_abs > 0.0 {
+        let range = max_abs.ceil().clamp(2.0, PITCH_RANGE) as u8;
+        if range > 2 {
+            for (ctrl, val) in
+                [(RPN, 0), (RPN_FINE, 0), (DATA_ENTRY, i16::from(range)), (DATA_ENTRY_FINE, 0), (RPN, i16::from(RPN_NULL)), (RPN_FINE, i16::from(RPN_NULL))]
+            {
+                out.push(0, What::Control(ctrl), val)?;
+            }
+        }
+        let mut last_wheel = 0i16;
+        for (tick, semi) in bends {
+            let wheel = bend_value(semi, range);
+            if wheel != last_wheel {
+                last_wheel = wheel;
+                out.push(tick, What::Bend, wheel)?;
+            }
+        }
+    }
+
+    out.changes.sort_by_key(|c| c.tick);
+    Ok(out.changes)
+}
+
 /// The file of the song (or of pattern `pattern`, or of its channel `only`): see the module documentation for what is in it.
 fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, single: bool, expand: bool, r: &mut Report) -> Result<midi::Smf> {
     // (pattern, first tick taken, one past the last tick taken, shift into song time, clip)
@@ -2118,15 +2312,15 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
             }
         }
     }
-    let tracks = (project.channels.iter().zip(notes).zip(&midi_channels).filter(|((_, notes), _)| !notes.is_empty()))
-        .map(|((ch, mut notes), on)| {
-            notes.sort_by_key(|n| (n.start, n.key));
-            let set = |what: What, value: f32| midi::Change { tick: 0, channel: *on, what, value: value.round().clamp(0.0, 127.0) as i16 };
-            let program = program_of(ch.plugin.kind).map(|program| set(What::Program, f32::from(program)));
-            let level = [set(What::Control(cc::VOLUME), ch.volume * 127.0), set(What::Control(cc::PAN), 64.0 + ch.pan * 63.0)];
-            midi::Track { name: ch.name.clone(), notes, changes: program.into_iter().chain(level).collect(), ..midi::Track::default() }
-        })
-        .collect();
+    let total_notes: usize = notes.iter().map(Vec::len).sum();
+    let song_end = notes.iter().flat_map(|ns| ns.iter()).map(|n| n.start.saturating_add(n.len)).max().unwrap_or(0);
+    let mut remaining = midi::MAX_EVENTS.saturating_sub(total_notes);
+    let mut tracks = Vec::new();
+    for ((ch, mut notes), on) in project.channels.iter().zip(notes).zip(&midi_channels).filter(|((_, notes), _)| !notes.is_empty()) {
+        notes.sort_by_key(|n| (n.start, n.key));
+        let changes = track_changes(project, ch, *on, song, song_end, end, &mut remaining)?;
+        tracks.push(midi::Track { name: ch.name.clone(), notes, changes, ..midi::Track::default() });
+    }
     // A pattern is in the project's own signature; the song has every change of it, which is no marker of the file's.
     let bars = project.bars();
     let sections: Vec<_> = if song { bars.sections().collect() } else { vec![&bars.base] };
