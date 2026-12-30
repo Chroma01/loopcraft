@@ -61,12 +61,14 @@ impl Loader for Loads {
     }
 }
 
-/// A session whose first channel plays the plugin, loaded, under the uid `uid`.
+/// A session whose first channel plays the plugin, loaded, kept under the uid `uid` in the project
+/// it opened (the session gives it one of its own).
 fn playing(uid: u64) -> Session {
     let mut project = Project::default();
     project.channels[0].plugin = Plugin::of_hosted(Hosted { id: "synth".into(), name: "Synth".into(), uid, ..Hosted::default() }, true);
     let mut s = Session::new(project);
     s.execute("channel.select", &json!({"channel": 0})).unwrap();
+    let uid = s.project.hosted().next().map_or(0, |h| h.uid);
     let loaded = (0..500).any(|_| {
         let loaded = s.with_renderer(|r| r.hosts().get(uid).is_some());
         if !loaded {
