@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use craft::host::target::Backend;
 use craft::keymap::{Binding, Chord, CommandDef, CommandRef, Key, Keymap, ModalRule, Mods, Overrides, Platform, Scope, Scopes};
 use craft::ui::contract::Tracked;
 use craft::ui::runtime::commands::{
@@ -15,6 +16,7 @@ use craft::ui::runtime::commands::{
 };
 use craft::ui::runtime::env::{RootEnv, WindowKey};
 use craft::ui::runtime::frame::FrameInput;
+use craft::ui::runtime::windows::WindowHost;
 use craft::ui::shell::{AppShell, Slot, SlotSize, embed, slots};
 use loopcraft_engine::pianoroll::{InputKeys, InputSource};
 use loopcraft_engine::views::Layout;
@@ -408,6 +410,8 @@ struct HeldKey(u8, HeldChannel, Option<f64>, Option<f32>, MidiSource, u64);
 
 pub struct LoopcraftApp {
     waiting_input: Vec<egui::Event>,
+    /// The events of the last frame, if it ran no pass: they come again before the new ones.
+    unpassed_input: Vec<egui::Event>,
     late_input: bool,
     refresh_clip_hits: bool,
     /// Escape in the part of the input queue shown this frame, before key dispatch.
@@ -608,6 +612,7 @@ impl LoopcraftApp {
             piano: piano::View::default(),
             playlist: playlist::View::default(),
             waiting_input: Vec::new(),
+            unpassed_input: Vec::new(),
             late_input: false,
             refresh_clip_hits: false,
             gesture_escape: false,
@@ -703,7 +708,7 @@ impl LoopcraftApp {
         // The running platform's services: in the browser it answers none and lists no monitors.
         #[cfg(target_arch = "wasm32")]
         let windows: Arc<dyn craft::window::system::WindowSystem> = Arc::new(craft::window::system::SystemWindows);
-        self.install_with(&cc.egui_ctx, windows, system, craft::host::target::Backend::default(), None)
+        self.install_with(&cc.egui_ctx, windows, system, Backend::default(), None)
     }
 
     /// Install the same window policy the native host used to choose its decorations.
@@ -713,7 +718,7 @@ impl LoopcraftApp {
         mut self,
         cc: &eframe::CreationContext<'_>,
         system: SystemReader,
-        backend: craft::host::target::Backend,
+        backend: Backend,
         decision: craft::window::policy::Decision,
     ) -> Result<Self, craft::ui::InstallError> {
         self.chrome = matches!(decision.frame, craft::window::policy::Frame::Integrated(_));
@@ -724,7 +729,7 @@ impl LoopcraftApp {
     /// test): every machine draws them alike.
     #[cfg(test)]
     pub(crate) fn install_on(self, ctx: &egui::Context, windows: Arc<dyn craft::window::system::WindowSystem>) -> Result<Self, craft::ui::InstallError> {
-        self.install_with(ctx, windows, SystemReader::unwatched(), craft::host::target::Backend::default(), None)
+        self.install_with(ctx, windows, SystemReader::unwatched(), Backend::default(), None)
     }
 
     /// Runs `embed::install` with the app's spec and fonts on `ctx`, then registers the glyphs
@@ -735,7 +740,7 @@ impl LoopcraftApp {
         ctx: &egui::Context,
         windows: Arc<dyn craft::window::system::WindowSystem>,
         system: SystemReader,
-        backend: craft::host::target::Backend,
+        backend: Backend,
         decision: Option<craft::window::policy::Decision>,
     ) -> Result<Self, craft::ui::InstallError> {
         // The install waits up to a second for the reader's first answer, so the first frame is
@@ -751,6 +756,17 @@ impl LoopcraftApp {
         let wake = ctx.clone();
         self.session.set_hosts_ready_waker(move || wake.request_repaint());
         Ok(self)
+    }
+
+    /// Puts the events that come again, as no pass ran for them, before those that wait. Gives the new ones.
+    fn take_back_unpassed_input(&mut self, mut events: Vec<egui::Event>) -> Vec<egui::Event> {
+        let unpassed = std::mem::take(&mut self.unpassed_input);
+        if !events.starts_with(&unpassed) {
+            return events;
+        }
+        let new = events.split_off(unpassed.len());
+        self.waiting_input.splice(0..0, events);
+        new
     }
 
     /// Give each pointer press and release its own pass. Craft already defers
@@ -862,8 +878,9 @@ impl LoopcraftApp {
         self.now = raw.time.unwrap_or(self.now);
         // Pace native batches before egui receives them. The framework already schedules
         // synthetic control-channel gestures across frames through the window host.
-        let waited = self.waiting_input.len();
-        raw.events = self.pace_input(std::mem::take(&mut raw.events));
+        let new = self.take_back_unpassed_input(std::mem::take(&mut raw.events));
+        self.typing.read(&new, raw.focused, WindowHost::of(ctx).shell().backend == Backend::Wayland, self.now);
+        raw.events = self.pace_input(new);
         // A press queued behind a release belongs to this window's loss of
         // focus too. Let the editors cancel it with this batch, before the
         // next frame can deliver it as a fresh press to a refocused window.
@@ -871,7 +888,6 @@ impl LoopcraftApp {
             raw.events.append(&mut self.waiting_input);
         }
         self.piano.read_stretch_key(&raw.events);
-        self.typing.read(&raw.events, waited, raw.focused);
         let recording = self.session.view.settings == Some(prefs::Tab::Keyboard) && self.settings.recording_shortcut();
         // Craft delivers a shared chord to the first capture. Over the roll its colour
         // command comes before Quantize even if the playlist still has keyboard focus.
@@ -885,6 +901,7 @@ impl LoopcraftApp {
         if self.input_waits() {
             ctx.request_repaint();
         }
+        self.unpassed_input.clone_from(&raw.events);
         self.take_control_input(ctx);
     }
 
@@ -1945,8 +1962,10 @@ impl LoopcraftApp {
     /// one gives a piano key up, see [`Self::before_input`]). A frame's key events reach only its
     /// first pass, so a pass run again plays no key twice.
     fn typing_keyboard(&mut self, ctx: &egui::Context) {
+        self.unpassed_input.clear();
         let unclaimed = if ctx.text_edit_focused() { Vec::new() } else { craft::ui::runtime::keys::unclaimed_events(ctx) };
-        let changes = ctx.input(|i| self.typing.play(self.session.typing_keyboard, unclaimed, &i.raw.events, self.now));
+        let on = self.session.typing_keyboard;
+        let changes = ctx.input(|i| self.typing.play(on, &i.raw.events, &unclaimed, &self.waiting_input, self.now));
         self.play_typed(ctx, changes);
     }
 
@@ -2623,8 +2642,7 @@ mod tests {
     fn a_typed_note_lasts_while_ctrl_makes_cut_copy_or_paste_of_its_repeats() {
         use egui::{Event as E, Key as K, Modifiers as M};
         let ctrl = M::CTRL | M::COMMAND;
-        // On Wayland a Paste comes later or not at all.
-        for (key, clip) in [(K::X, Some(E::Cut)), (K::C, Some(E::Copy)), (K::V, Some(E::Paste("text".into()))), (K::V, None)] {
+        for (key, clip) in [(K::X, E::Cut), (K::C, E::Copy), (K::V, E::Paste("text".into()))] {
             for ctrl_comes_up_first in [true, false] {
                 let case = format!("{key:?}, {clip:?}, Ctrl up first {ctrl_comes_up_first}");
                 let mut rig = rig::Rig::with(Session::default(), 1.0 / 60.0);
@@ -2634,9 +2652,9 @@ mod tests {
                 in_one_frame(&mut rig, [typed_key(key, Some(key), true, M::NONE)]);
                 in_one_frame(&mut rig, [E::ModifiersChanged(ctrl)]);
                 // What egui-winit makes of the first repeat, and of the next ones.
-                in_one_frame(&mut rig, clip.clone().into_iter().chain([typed_key(key, Some(key), false, ctrl)]));
+                in_one_frame(&mut rig, [clip.clone(), typed_key(key, Some(key), false, ctrl)]);
                 for _ in 0..5 {
-                    in_one_frame(&mut rig, clip.clone());
+                    in_one_frame(&mut rig, [clip.clone()]);
                     rig.frames(3);
                     assert_eq!(rig.app().held.len(), 1, "{case}: the note ends with its key down");
                 }
@@ -2675,8 +2693,8 @@ mod tests {
     #[test]
     fn a_typed_key_that_comes_up_under_another_name_ends_its_own_note() {
         use egui::{Key as K, Modifiers as M};
-        // A QWERTZ Y whose release a browser sends by its letter alone, after Ctrl; and a key pressed
-        // by name, let go by its place.
+        // A QWERTZ Y whose release a browser sends by its letter alone, after Ctrl: the key may still be
+        // down, so its note lasts until it no longer repeats. And a key pressed by name, let go by its place.
         for (down, up) in [((K::Y, Some(K::Z)), (K::Y, None)), ((K::Z, None), (K::Z, Some(K::Z)))] {
             let mut rig = rig::Rig::with(Session::default(), 1.0 / 60.0);
             rig.frames(3);
@@ -2688,7 +2706,7 @@ mod tests {
             rig.frames(2);
             assert_eq!(rig.app().held.len(), 1, "{down:?} lasts");
             rig.h.event(typed_key(up.0, up.1, false, M::NONE));
-            rig.frames(2);
+            rig.frames(if up.1.is_none() { 40 } else { 2 });
             assert!(rig.app().held.is_empty(), "{down:?} let go as {up:?} stays on");
         }
     }
@@ -4986,9 +5004,6 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn install_passes_the_display_backend_so_wayland_keeps_floating_panels_in_app() {
-        use craft::host::target::Backend;
-        use craft::ui::runtime::windows::WindowHost;
-
         let wayland = egui::Context::default();
         let _app = LoopcraftApp::new(Session::default())
             .install_with(&wayland, Arc::new(craft::window::system::NoWindows), SystemReader::unwatched(), Backend::Wayland, None)
