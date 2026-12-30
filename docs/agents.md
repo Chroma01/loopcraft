@@ -22,6 +22,9 @@ Use an explicit path to save. Run scripts in the headless session so that each c
 checked against the same grants. The bridge cannot enforce those checks inside an app script.
 A preset named over the bridge is looked up by the app, which holds the files it reads to the read
 roots; an app too old to do so refuses the command.
+Clicks and keys sent over the bridge are held to the write roots too when they save the project or
+apply audio edits, and recovered work is left for the user to recover or discard; an app too old to
+do so refuses them. While they play, the same holds for what the user does.
 
 To drive the real window, start the app with a control port and bridge to it:
 

@@ -79,6 +79,8 @@ mod tests_agent;
 #[cfg(test)]
 mod tests_extras;
 #[cfg(test)]
+mod tests_grants;
+#[cfg(test)]
 mod tests_journeys;
 #[cfg(test)]
 mod tests_journeys2;

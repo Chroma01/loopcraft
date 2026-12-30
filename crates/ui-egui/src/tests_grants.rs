@@ -1,0 +1,307 @@
+//! What an agent held to file grants can do by clicks and keys, through the wrapper the MCP bridge
+//! puts around it ([`Scoped`]).
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use craft_mcp::roots::Roots;
+use egui_kittest::kittest::Queryable as _;
+use loopcraft_automation::Backend;
+use loopcraft_automation::access::Scoped;
+use loopcraft_engine::{Session, autosave};
+use serde_json::{Value, json};
+
+use crate::rig::{Rig, sandbox};
+
+/// The running app, as the bridge reaches it.
+struct App(Rc<RefCell<Rig>>);
+
+impl Backend for App {
+    fn call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
+        let reply = self.0.borrow_mut().request(method, params.clone());
+        if reply["ok"] == true { Ok(reply["result"].clone()) } else { Err(reply["error"].to_string()) }
+    }
+}
+
+/// The app, and an agent that may read and write only in `folder`.
+fn agent(session: Session, folder: &Path) -> (Rc<RefCell<Rig>>, Scoped) {
+    let rig = Rc::new(RefCell::new(Rig::hosted(session, 1.0 / 60.0, |app| app.with_recovery())));
+    let folder = [folder.to_path_buf()];
+    let roots = Roots::required(&folder, &folder).unwrap();
+    let agent = Scoped::new(Box::new(App(rig.clone())), roots, &folder, &folder).unwrap();
+    (rig, agent)
+}
+
+/// Every file in `dir` with what is in it.
+fn contents(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let paths = std::fs::read_dir(dir).unwrap().map(|file| file.unwrap().path());
+    let mut files: Vec<_> = paths.flat_map(|path| if path.is_dir() { contents(&path) } else { vec![(path.clone(), std::fs::read(path).unwrap())] }).collect();
+    files.sort();
+    files
+}
+
+/// A sampler, saved to `song` and changed since; with an edit of its sample not applied, if `edited`.
+fn changed(song: &Path, edited: bool) -> Session {
+    let mut session = Session::default();
+    session.view.browser = false;
+    session.add_sample("pad.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![vec![0.5; 800]] });
+    let channel = session.execute("channel.add", &json!({"kind": "sampler", "sample": "pad.wav"})).unwrap()["channel"].clone();
+    session.execute("file.save", &json!({"path": song})).unwrap();
+    session.execute("transport.tempo", &json!({"bpm": 133})).unwrap();
+    if edited {
+        session.execute("audio.edit", &json!({"channel": channel})).unwrap();
+        session.execute("audio.op", &json!({"op": "reverse"})).unwrap();
+        assert!(session.editor_pending());
+    }
+    session
+}
+
+fn execute(agent: &mut Scoped, command: &str, params: Value) {
+    agent.call("engine.execute", &json!({"command": command, "params": params})).unwrap();
+}
+
+/// Presses the control keyed `id` where it is on screen.
+fn press_at(agent: &mut Scoped, id: &str) {
+    let widgets = agent.call("ui.widgets", &json!({"prefix": id})).unwrap();
+    let place = |side: &str, size: &str| widgets[0][side].as_f64().unwrap() + widgets[0][size].as_f64().unwrap() / 2.0;
+    agent.call("ui.click", &json!({"x": place("x", "w"), "y": place("y", "h")})).unwrap();
+}
+
+#[test]
+fn a_project_outside_the_write_root_is_not_saved_by_clicks_or_keys() {
+    type Way = (&'static str, fn(&mut Scoped));
+    let ask = |agent: &mut Scoped| execute(agent, "file.exit", json!({}));
+    let ways: [Way; 6] = [
+        ("Save, by its id", |agent| _ = agent.call("ui.click", &json!({"id": "confirm.save"})).unwrap()),
+        ("Save, by its place", |agent| press_at(agent, "confirm.save")),
+        ("Enter", |agent| _ = agent.call("ui.key", &json!({"key": "Enter"})).unwrap()),
+        ("Save, held and let go", |agent| {
+            agent.call("ui.click", &json!({"id": "confirm.save", "hold": true})).unwrap();
+            agent.call("ui.release", &json!({"button": "left"})).unwrap();
+        }),
+        ("Ctrl+S, with no question", |agent| {
+            agent.call("ui.key", &json!({"key": "Escape"})).unwrap();
+            agent.call("ui.key", &json!({"key": "S", "ctrl": true})).unwrap();
+        }),
+        // The press is all there is to play, and what it runs comes after that.
+        ("Ctrl+S, held down", |agent| {
+            agent.call("ui.key", &json!({"key": "Escape"})).unwrap();
+            agent.call("ui.key", &json!({"key": "S", "ctrl": true, "hold": true})).unwrap();
+        }),
+    ];
+    for (way, save) in ways {
+        for edited in [false, true] {
+            for granted in [false, true] {
+                let case = format!("{way}, edited: {edited}, granted: {granted}");
+                let dir = sandbox("grants-save");
+                let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+                std::fs::create_dir_all(&inside).unwrap();
+                std::fs::create_dir_all(&outside).unwrap();
+                let folder = if granted { &inside } else { &outside };
+                let (rig, mut agent) = agent(changed(&folder.join("song.loopproj"), edited), &inside);
+                let before = contents(folder);
+                ask(&mut agent);
+                assert!(rig.borrow().has("confirm.save"), "{case}");
+                save(&mut agent);
+                let mut rig = rig.borrow_mut();
+                assert_eq!(contents(folder) == before, !granted, "{case}: {}", rig.app().status);
+                assert_eq!(rig.app().session.dirty, !granted, "{case}");
+                if !granted {
+                    assert!(rig.app().status.contains("outside the write root"), "{case}: {}", rig.app().status);
+                    assert_eq!(rig.app().session.editor_pending(), edited, "{case}: the edits stay in the editor");
+                    // The user can.
+                    rig.run("file.exit", json!({}));
+                    rig.click("confirm.save");
+                    assert!(!rig.app().session.dirty && contents(folder) != before, "{case}: {}", rig.app().status);
+                }
+                drop(rig);
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+}
+
+/// The audio editor writes a sample as it is heard with its edits.
+#[test]
+fn edited_audio_is_not_written_outside_the_write_root_by_keys() {
+    for granted in [false, true] {
+        let dir = sandbox("grants-clip");
+        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let folder = if granted { &inside } else { &outside };
+        let (rig, mut agent) = agent(changed(&folder.join("song.loopproj"), true), &inside);
+        let before = contents(folder);
+        execute(&mut agent, "options.shortcut", json!({"command": "audio.toPlaylist", "shortcut": "Ctrl+Alt+K"}));
+        agent.call("ui.key", &json!({"key": "K", "ctrl": true, "alt": true})).unwrap();
+        assert_eq!(contents(folder) == before, !granted, "granted: {granted}: {}", rig.borrow().app().status);
+        assert_eq!(rig.borrow().app().status.contains("outside the write root"), !granted, "{}", rig.borrow().app().status);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// The chooser of a project never saved can have an answer waiting for it.
+#[test]
+fn a_file_chosen_outside_the_write_root_is_not_written_for_an_agent() {
+    let dir = sandbox("grants-chooser");
+    let (inside, song) = (dir.join("inside"), dir.join("song.loopproj"));
+    std::fs::create_dir_all(&inside).unwrap();
+    let mut session = Session::default();
+    session.execute("transport.tempo", &json!({"bpm": 133})).unwrap();
+    let (rig, mut agent) = agent(session, &inside);
+    for file in [song.clone(), inside.join("song.loopproj")] {
+        rig.borrow_mut().send("ui.pick", json!({"save": file}));
+        execute(&mut agent, "file.exit", json!({}));
+        agent.call("ui.click", &json!({"id": "confirm.save"})).unwrap();
+        assert_eq!(file.exists(), file != song, "{}", rig.borrow().app().status);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn work_to_recover_is_not_answered_for_by_clicks_or_keys() {
+    fn centre(rig: &Rc<RefCell<Rig>>, label: &str) -> Value {
+        let at = rig.borrow().h.get_by_label(label).rect().center();
+        json!({"x": at.x, "y": at.y})
+    }
+    let dir = sandbox("grants-recovery");
+    std::fs::create_dir_all(&dir).unwrap();
+    let kept = || autosave::recovery().map(|project| project.tempo);
+    for answer in ["Recover", "Discard", "Enter"] {
+        let mut crashed = Session::default();
+        crashed.execute("transport.tempo", &json!({"bpm": 133})).unwrap();
+        assert!(crashed.autosave().unwrap());
+        // The user data folder is within the grant: a copy is still not the agent's to answer for.
+        let (rig, mut agent) = agent(Session::default(), &dir);
+        if answer == "Enter" {
+            agent.call("ui.key", &json!({"key": "Enter"})).unwrap();
+        } else {
+            agent.call("ui.click", &centre(&rig, answer)).unwrap();
+        }
+        assert_eq!((kept(), rig.borrow().app().session.dirty), (Some(133.0), false), "{answer}");
+        assert!(rig.borrow().app().status.contains("only the user"), "{answer}: {}", rig.borrow().app().status);
+        assert!(rig.borrow().app().dialogs.shows_modal(), "{answer}: it is still asked");
+        // A shortcut of the agent's own runs the commands just as little.
+        agent.call("ui.key", &json!({"key": "Escape"})).unwrap();
+        for command in ["file.recover", "file.discardRecovery"] {
+            execute(&mut agent, "options.shortcut", json!({"command": command, "shortcut": "Ctrl+Alt+K"}));
+            agent.call("ui.key", &json!({"key": "K", "ctrl": true, "alt": true})).unwrap();
+            assert!(kept() == Some(133.0) && rig.borrow().app().status.contains("only the user"), "{command}: {}", rig.borrow().app().status);
+            execute(&mut agent, "options.shortcut", json!({"command": command}));
+        }
+        drop(agent);
+        drop(rig);
+        // The user can.
+        let rig = Rc::new(RefCell::new(Rig::hosted(Session::default(), 1.0 / 60.0, |app| app.with_recovery())));
+        let discard = rig.borrow().h.get_by_label("Discard").rect().center();
+        rig.borrow_mut().click_at(discard, json!({}));
+        assert_eq!(kept(), None, "{answer}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Requests that come together: each is held to the folders it came with, and to no others.
+#[test]
+fn write_roots_hold_only_the_request_they_came_with() {
+    let dir = sandbox("grants-order");
+    let (inside, song) = (dir.join("inside"), dir.join("song.loopproj"));
+    std::fs::create_dir_all(&inside).unwrap();
+    let mut rig = Rig::hosted(changed(&song, false), 1.0 / 60.0, |app| app);
+    let within = |folder: &Path| json!({"method": "ui.key", "params": {"key": "S", "ctrl": true}, "write_roots": [folder]});
+    let tempo_saved = || serde_json::from_slice::<Value>(&std::fs::read(&song).unwrap()).unwrap()["tempo"].as_f64();
+    let before = tempo_saved();
+
+    // A key of the agent's, between two of a client that is held to nothing.
+    let replies = [rig.post("ui.move", json!({"x": 5, "y": 5})), rig.post("ui.actWithin", within(&inside)), rig.post("engine.inspect", json!({}))];
+    rig.frames(30);
+    assert!(replies.iter().all(|reply| reply.try_recv().unwrap()["ok"] == true));
+    assert!(rig.app().session.dirty && tempo_saved() == before && rig.app().session.write_roots().is_none());
+    let replies = [rig.post("ui.actWithin", within(&inside)), rig.post("ui.key", json!({"key": "S", "ctrl": true}))];
+    rig.frames(30);
+    assert!(replies.iter().all(|reply| reply.try_recv().unwrap()["ok"] == true));
+    assert!(!rig.app().session.dirty && tempo_saved() == Some(133.0), "{}", rig.app().status);
+
+    // Two agents, each with a folder of its own: the project is saved for one of them, and then changed.
+    for (order, saved) in [([&inside, &dir], false), ([&dir, &inside], true)] {
+        rig.run("transport.tempo", json!({"bpm": 140}));
+        let first = rig.post("ui.actWithin", within(order[0]));
+        let second = rig.post("ui.actWithin", within(order[1]));
+        while first.try_recv().is_err() {
+            rig.frames(1);
+        }
+        assert!(rig.app().session.dirty != saved && second.try_recv().is_err(), "{order:?}: {}", rig.app().status);
+        rig.h.state_mut().session.execute("transport.tempo", &json!({"bpm": 150})).unwrap();
+        rig.frames(30);
+        assert_eq!((second.try_recv().unwrap()["ok"].clone(), rig.app().session.dirty), (json!(true), saved), "{order:?}: {}", rig.app().status);
+    }
+
+    // An answer that was not given by the agent whose key comes right after it.
+    rig.run("transport.tempo", json!({"bpm": 160}));
+    rig.run("file.exit", json!({}));
+    let replies = [rig.post("ui.dialog.confirm", json!({"dialog": "top", "choice": "save"})), rig.post("ui.actWithin", within(&inside))];
+    rig.frames(30);
+    assert!(replies.iter().all(|reply| reply.try_recv().unwrap()["ok"] == true));
+    assert!(!rig.app().session.dirty && tempo_saved() == Some(160.0), "{}", rig.app().status);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_request_with_write_roots_that_cannot_be_read_does_nothing() {
+    let dir = sandbox("grants-malformed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut rig = Rig::hosted(changed(&dir.join("song.loopproj"), false), 1.0 / 60.0, |app| app);
+    let save = json!({"key": "S", "ctrl": true});
+    for request in [
+        json!({"method": "ui.key", "params": save}),
+        json!({"method": "ui.key", "params": save, "write_roots": "."}),
+        json!({"method": "ui.key", "params": save, "write_roots": [1]}),
+        json!({"method": "ui.key", "params": save, "write_roots": [dir.join("not there")]}),
+        json!({"params": save, "write_roots": [dir]}),
+        // Its answer would wait for the next chooser, also of the user's.
+        json!({"method": "ui.pick", "params": {"save": dir.join("other.loopproj")}, "write_roots": [dir]}),
+        json!({"method": "engine.execute", "params": {"command": "file.save"}, "write_roots": [dir]}),
+        json!({"method": "ui.actWithin", "params": {"method": "ui.key", "params": save, "write_roots": [dir]}, "write_roots": [dir]}),
+    ] {
+        assert_eq!(rig.request("ui.actWithin", request.clone())["ok"], false, "{request}");
+        assert!(rig.app().session.dirty, "{request}");
+    }
+    // With no folder at all, nothing can be written.
+    rig.send("ui.actWithin", json!({"method": "ui.key", "params": save, "write_roots": []}));
+    assert!(rig.app().session.dirty && rig.app().status.contains("no write root"), "{}", rig.app().status);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A hidden window plays no input. What needs none is answered all the same, and what was asked for
+/// before the window shows is held to the folders it came with.
+#[test]
+fn input_that_waits_for_a_hidden_window_keeps_nothing_else_waiting() {
+    let dir = sandbox("grants-hidden");
+    let (inside, song) = (dir.join("inside"), dir.join("song.loopproj"));
+    std::fs::create_dir_all(&inside).unwrap();
+    let mut rig = Rig::hosted(changed(&song, false), 1.0 / 60.0, |app| app);
+    rig.run("file.exit", json!({}));
+    let before = std::fs::read(&song).unwrap();
+    let hidden = |rig: &mut Rig| {
+        let ctx = rig.h.ctx.clone();
+        (0..10).for_each(|_| rig.h.state_mut().serve_control(&ctx));
+    };
+    let answer = rig.post("ui.actWithin", json!({"method": "ui.dialog.confirm", "params": {"dialog": "top", "choice": "save"}, "write_roots": [inside]}));
+    let (state, other) = (rig.post("engine.inspect", json!({})), rig.post("ui.key", json!({"key": "S", "ctrl": true})));
+    hidden(&mut rig);
+    assert!(state.try_recv().unwrap()["ok"] == true && other.try_recv().is_err());
+    // A command of a client that is held to nothing.
+    let copy = dir.join("copy.loopproj");
+    rig.h.state_mut().session.execute("transport.tempo", &json!({"bpm": 150})).unwrap();
+    assert!(answer.try_recv().unwrap()["ok"] == true);
+    rig.frames(2);
+    assert!(rig.app().session.dirty && std::fs::read(&song).unwrap() == before, "{}", rig.app().status);
+    rig.frames(30);
+    assert!(other.try_recv().unwrap()["ok"] == true && !rig.app().session.dirty, "{}", rig.app().status);
+    let saved = rig.post("engine.execute", json!({"command": "file.save", "params": {"path": copy}}));
+    let _key = rig.post("ui.actWithin", json!({"method": "ui.key", "params": {"key": "K"}, "write_roots": [inside]}));
+    hidden(&mut rig);
+    assert!(saved.try_recv().unwrap()["ok"] == true && copy.exists());
+    rig.frames(30);
+    std::fs::remove_dir_all(dir).unwrap();
+}

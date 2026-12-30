@@ -879,7 +879,14 @@ fn commit(s: &mut Session) -> Result<Option<Value>> {
     if !s.editor_pending() {
         return Ok(None);
     }
-    commit_in(s, &s.recordings_dir()?)
+    commit_in(s, &edits_dir(s)?)
+}
+
+/// Where commands write edits: beside the project's takes.
+fn edits_dir(s: &Session) -> Result<PathBuf> {
+    let dir = s.recordings_dir()?;
+    s.may_write(&dir)?;
+    Ok(dir)
 }
 
 /// [`commit`], with the edit file in the folder `dir`.
@@ -975,7 +982,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     };
     work.push(label, made, Marks::default())?;
     let regions = work.regions();
-    let mut out = write(s, &s.recordings_dir()?, (i, pad), (*work.current()).clone(), regions.moved, regions.looped)?;
+    let mut out = write(s, &edits_dir(s)?, (i, pad), (*work.current()).clone(), regions.moved, regions.looped)?;
     (out["from"], out["to"]) = (json!(from), json!(to));
     Ok(out)
 }

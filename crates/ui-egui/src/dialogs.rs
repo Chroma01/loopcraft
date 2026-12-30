@@ -510,11 +510,15 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
         }
     }
     if let Some(result) = app.dialogs.take::<RecoveryDialog>() {
-        match result.ok().map(|choice| choice.answer) {
-            Some(RecoveryAnswer::Recover) => drop(app.exec("file.recover", json!({}))),
-            Some(RecoveryAnswer::Discard) => drop(app.exec("file.discardRecovery", json!({}))),
+        let command = match result.ok().map(|choice| choice.answer) {
+            Some(RecoveryAnswer::Recover) => "file.recover",
+            Some(RecoveryAnswer::Discard) => "file.discardRecovery",
             // Dismissed: the copy stays, and is offered again at the next start.
-            _ => {}
+            _ => return,
+        };
+        // An answer that is not the agent's to give leaves the question to the user.
+        if app.exec(command, json!({})).is_none() {
+            offer_recovery(app);
         }
     }
 }

@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use craft_mcp::roots::Roots;
+use craft_mcp::roots::{Access, Roots};
 use loopcraft_audio::{PlayMode, Renderer, SampleBank};
 pub use loopcraft_audio::{SPECTRUM_BINS, Snapshot};
 use loopcraft_dsp::{AudioBuffer, SoundFont};
@@ -434,6 +434,8 @@ pub struct Session {
     /// The folders an agent may read from, for the files a command finds by a name (a preset and
     /// what it plays) instead of being given: they are checked where they are opened.
     pub(crate) read_roots: Option<Roots>,
+    /// The folders an agent may write to, while the app takes in clicks and keys it sent.
+    write_roots: Option<Roots>,
     pub project: Arc<Project>,
     /// Earlier states, oldest first, each with the label of the command that left it and whether
     /// that step put playlist tracks elsewhere: an undo or redo of such a step disarms the armed
@@ -564,6 +566,7 @@ impl Session {
         let mut s = Session {
             command_guard: None,
             read_roots: None,
+            write_roots: None,
             renderer: Arc::new(Mutex::new(Renderer::new(project.clone(), bank.clone(), DEFAULT_SAMPLE_RATE))),
             project,
             pattern_ids: Arc::default(),
@@ -990,6 +993,31 @@ impl Session {
     pub fn with_command_guard(mut self, guard: impl Fn(&str, &Value) -> Result<()> + Send + Sync + 'static) -> Self {
         self.command_guard = Some(Box::new(guard));
         self
+    }
+
+    /// Holds a project that is saved, and audio edits that are applied, to the write roots of
+    /// `roots`, and leaves recovery copies to the user, until it is called again.
+    pub fn hold_writes_to(&mut self, roots: Option<Roots>) {
+        self.write_roots = roots;
+    }
+
+    /// The roots given to [`Self::hold_writes_to`].
+    pub fn write_roots(&self) -> Option<&Roots> {
+        self.write_roots.as_ref()
+    }
+
+    /// An error where [`Self::hold_writes_to`] keeps commands from writing to `path`.
+    pub(crate) fn may_write(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
+        let Some(roots) = &self.write_roots else { return Ok(()) };
+        roots.check(path.as_ref(), Access::Write).map(drop).map_err(|e| Error::BadParam(e.to_string()))
+    }
+
+    /// An error where [`Self::hold_writes_to`] leaves recovery copies to the user.
+    pub(crate) fn may_answer_recovery(&self) -> Result<()> {
+        match self.write_roots {
+            Some(_) => Err(Error::BadParam("recovery copies are outside the agent's file grants: only the user can recover or discard one".into())),
+            None => Ok(()),
+        }
     }
 
     /// Holds the files a named preset reads to `roots`.

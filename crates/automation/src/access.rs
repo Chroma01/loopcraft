@@ -1,14 +1,29 @@
 //! Check explicit file requests before either the local session or the UI bridge sees them.
+use crate::Backend;
 use craft_mcp::roots::{Access, Roots};
-use loopcraft_automation::Backend;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-pub(crate) struct Scoped {
-    pub(crate) backend: Box<dyn Backend>,
-    pub(crate) roots: Roots,
-    /// The read roots as they were given, made absolute: a path may name one through a link.
-    pub(crate) read: Vec<PathBuf>,
+pub struct Scoped {
+    backend: Box<dyn Backend>,
+    roots: Roots,
+    /// The roots as they were given, made absolute: a path may name one through a link.
+    read: Vec<PathBuf>,
+    write: Vec<PathBuf>,
+}
+
+impl Scoped {
+    /// `backend` held to `roots`, which were made from the folders `read` and `write`.
+    pub fn new(backend: Box<dyn Backend>, roots: Roots, read: &[PathBuf], write: &[PathBuf]) -> std::io::Result<Self> {
+        let absolute = |folders: &[PathBuf]| folders.iter().map(std::path::absolute).collect::<std::io::Result<_>>();
+        Ok(Scoped { backend, roots, read: absolute(read)?, write: absolute(write)? })
+    }
+}
+
+/// `folders` as a request to the running app gives them.
+fn listed(folders: &[PathBuf]) -> Result<Value, String> {
+    let folders: Option<Vec<&str>> = folders.iter().map(|folder| folder.to_str()).collect();
+    Ok(json!(folders.ok_or("A root that is not valid Unicode cannot be sent to the running app.")?))
 }
 
 impl Backend for Scoped {
@@ -24,16 +39,22 @@ impl Backend for Scoped {
         // A preset is named, not given as a path, and the running app looks it up in a data folder of
         // its own: the app holds the files it reads to the read roots, which go with the request.
         if method == "engine.execute" && (id == "preset.apply" || params["preset"].is_string()) {
-            let roots: Option<Vec<&str>> = self.read.iter().map(|root| root.to_str()).collect();
             let mut held = request.clone();
-            held["read_roots"] = json!(roots.ok_or("A read root that is not valid Unicode cannot be sent to the running app.")?);
+            held["read_roots"] = listed(&self.read)?;
             return self.backend.call("engine.executeWithin", &held);
+        }
+        // What a click or a key does is known only to the running app: it holds the files that are
+        // written for it to the write roots.
+        if method.starts_with("ui.") && !matches!(method, "ui.widgets" | "ui.screenshot") {
+            let held = json!({"method": method, "params": request, "write_roots": listed(&self.write)?});
+            return self.backend.call("ui.actWithin", &held);
         }
         self.backend.call(method, request)
     }
 }
 
-pub(crate) fn check(roots: &Roots, id: &str, params: &Value) -> Result<(), String> {
+/// Whether an agent held to `roots` may run command `id` with `params`.
+pub fn check(roots: &Roots, id: &str, params: &Value) -> Result<(), String> {
     let write =
         id.starts_with("file.export") || matches!(id, "file.save" | "file.saveAs" | "ui.screenshot" | "preset.save" | "channel.saveState" | "mixer.saveState");
     if matches!(id, "file.save" | "file.saveAs") && !params["path"].is_string() {
@@ -75,14 +96,14 @@ pub(crate) fn check(roots: &Roots, id: &str, params: &Value) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use loopcraft_automation::Headless;
+    use crate::Headless;
     use loopcraft_engine::Session;
 
     /// They act on files in the user's data folder, for which there is no grant.
     #[test]
     fn work_to_recover_is_left_to_the_user() {
         loopcraft_engine::scope::isolate();
-        let dir = std::env::temp_dir().join(format!("loopcraft-cli-{}-recovery-grants", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("loopcraft-automation-{}-recovery-grants", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (granted, data) = (dir.join("granted"), dir.join("data"));
         std::fs::create_dir_all(&granted).unwrap();
@@ -94,7 +115,7 @@ mod tests {
         let roots = Roots::required(std::slice::from_ref(&granted), std::slice::from_ref(&granted)).unwrap();
         let guard = roots.clone();
         let mut backends: [Box<dyn Backend>; 2] = [
-            Box::new(Scoped { backend: Box::new(Headless(Session::default())), roots, read: vec![granted] }),
+            Box::new(Scoped::new(Box::new(Headless(Session::default())), roots, &[granted], &[]).unwrap()),
             Box::new(Headless(Session::default().with_command_guard(move |id, params| check(&guard, id, params).map_err(loopcraft_engine::Error::BadParam)))),
         ];
         for backend in &mut backends {
@@ -108,10 +129,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An app too old to hold clicks and keys to the write roots would run them unchecked: it must
+    /// be sent nothing that it knows.
+    #[test]
+    fn clicks_and_keys_go_with_the_write_roots() {
+        struct App;
+        impl Backend for App {
+            fn call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
+                Ok(json!([method, params]))
+            }
+        }
+        let folder = [std::env::temp_dir()];
+        let mut scoped = Scoped::new(Box::new(App), Roots::required(&folder, &folder).unwrap(), &folder, &folder).unwrap();
+        let params = json!({"id": "confirm.save"});
+        for tool in crate::tools().iter().filter(|tool| tool.method.starts_with("ui.")) {
+            let sent = scoped.call(tool.method, &params).unwrap();
+            let looks = matches!(tool.name, "ui_widgets" | "ui_screenshot");
+            let held = json!(["ui.actWithin", {"method": tool.method, "params": params, "write_roots": folder}]);
+            assert_eq!(sent, if looks { json!([tool.method, params]) } else { held }, "{}", tool.name);
+        }
+    }
+
     #[test]
     fn a_preset_is_held_to_the_read_roots() {
         loopcraft_engine::scope::isolate();
-        let dir = std::env::temp_dir().join(format!("loopcraft-cli-{}-preset-grants", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("loopcraft-automation-{}-preset-grants", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (read, other) = (dir.join("read"), dir.join("other"));
         std::fs::create_dir_all(&read).unwrap();
@@ -142,7 +184,7 @@ mod tests {
         let bridge = |folder: &PathBuf| {
             let mut app = Session::default();
             app.execute("channel.add", &json!({"kind": "sampler", "sample": read.join("a.wav")})).unwrap();
-            Scoped { backend: Box::new(Headless(app)), roots: grants(folder), read: vec![folder.clone()] }
+            Scoped::new(Box::new(Headless(app)), grants(folder), std::slice::from_ref(folder), &[]).unwrap()
         };
         let run = |backend: &mut Scoped, command: &str, params: Value| backend.call("engine.execute", &json!({"command": command, "params": params}));
         let (mut near, mut elsewhere) = (bridge(&read), bridge(&other));

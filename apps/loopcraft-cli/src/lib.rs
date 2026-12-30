@@ -12,7 +12,6 @@ macro_rules! outln {
     };
 }
 
-mod access;
 mod args;
 mod craft;
 mod error;
@@ -24,7 +23,7 @@ use std::path::Path;
 
 use clap::CommandFactory;
 use loopcraft_audiofile::{WavFormat, decode, encode_wav};
-use loopcraft_automation::{Backend, Bridge, Headless, serve};
+use loopcraft_automation::{Backend, Bridge, Headless, access, serve};
 use loopcraft_engine::package::{Format, Range, RenderOptions, Split, Tail};
 use loopcraft_engine::{COMMANDS, Session};
 use serde_json::{Value, json};
@@ -302,15 +301,13 @@ fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
         roots.check(path, craft_mcp::roots::Access::Read).map_err(|e| CliError::Remote(e.to_string()))?;
     }
     let mut backend: Box<dyn Backend> = match args.bridge {
-        Some(port) => Box::new(access::Scoped {
-            read: args.automation_read_root.iter().map(std::path::absolute).collect::<Result<_, _>>().map_err(|e| CliError::Remote(e.to_string()))?,
-            roots,
-            backend: Box::new(
-                Bridge::connect(port, &args.auth.token()?)
-                    .map_err(|source| CliError::Connect { port, source: std::io::Error::other(source) })
-                    .inspect_err(|_| outln!(err, "start it with `loopcraft --control {port}`"))?,
-            ),
-        }),
+        Some(port) => {
+            let bridge = Bridge::connect(port, &args.auth.token()?)
+                .map_err(|source| CliError::Connect { port, source: std::io::Error::other(source) })
+                .inspect_err(|_| outln!(err, "start it with `loopcraft --control {port}`"))?;
+            let scoped = access::Scoped::new(Box::new(bridge), roots, &args.automation_read_root, &args.automation_write_root);
+            Box::new(scoped.map_err(|e| CliError::Remote(e.to_string()))?)
+        }
         None => {
             let session = open(&args.source, err)?.with_read_roots(roots.clone());
             Box::new(Headless(session.with_command_guard(move |id, params| access::check(&roots, id, params).map_err(loopcraft_engine::Error::BadParam))))

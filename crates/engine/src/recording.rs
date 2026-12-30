@@ -1040,6 +1040,7 @@ impl Session {
     /// [`Session::keep_wav`] in `format`, with a cue point at each of `markers` (frames) in the
     /// file. Audio the encoder makes nothing of is an error, and no file.
     pub(crate) fn keep_marked_wav(&self, audio: &AudioBuffer, markers: &[usize], format: WavFormat, name: impl Fn(u32) -> String) -> Result<String> {
+        self.may_write(self.recordings_dir()?)?;
         let wav = mark_wav(try_encode_wav(audio, format).map_err(unmade)?, markers).map_err(unmade)?;
         self.keep_bytes(&wav, name)
     }

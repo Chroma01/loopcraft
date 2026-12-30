@@ -556,11 +556,17 @@ fn file_open(s: &mut Session, p: &Value) -> Result<Value> {
     // Saving over a newer file would lose what this version left out of it: it opens untitled, so
     // a save asks where to.
     let newer = project.version > loopcraft_project::VERSION || project.read_in_part.is_some();
-    let mut warnings = s.replace_project(project, (!newer).then(|| path.to_string()));
+    // So does a recovery copy, which goes once its work is recovered or discarded.
+    let recovery = crate::autosave::is_recovery_file(path);
+    let mut warnings = if recovery { s.open_recovery_file(project) } else { s.replace_project(project, (!newer).then(|| path.to_string())) };
     if newer {
         warnings.push("it opens untitled, so that saving does not replace the newer file".into());
     }
-    prefs::remember(s, path);
+    if recovery {
+        warnings.push("it is a recovery copy and opens untitled: save it to a file of its own".into());
+    } else {
+        prefs::remember(s, path);
+    }
     Ok(json!({"warnings": warnings}))
 }
 
@@ -580,6 +586,10 @@ fn save_path(s: &Session, p: &Value) -> Result<String> {
     if std::path::Path::new(&path).extension().is_none() {
         path = format!("{path}.{PROJECT_EXTENSION}");
     }
+    if crate::autosave::is_recovery_file(&path) {
+        return Err(Error::BadParam(format!("{path} is kept for a recovery copy, which goes once its work is recovered or discarded: choose another name")));
+    }
+    s.may_write(&path)?;
     Ok(path)
 }
 
@@ -1449,6 +1459,7 @@ fn file_new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
 /// `song.loopproj` → `song_2.loopproj` → `song_3.loopproj`.
 fn file_save_new_version(s: &mut Session, _: &Value) -> Result<Value> {
     let path = s.path.clone().ok_or_else(|| Error::BadParam("save the project once before saving a new version".into()))?;
+    s.may_write(&path)?;
     let path = std::path::Path::new(&path);
     let stem = path.file_stem().and_then(|s| s.to_str()).ok_or_else(|| Error::BadParam("the project path needs a file name".into()))?;
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or(PROJECT_EXTENSION);
