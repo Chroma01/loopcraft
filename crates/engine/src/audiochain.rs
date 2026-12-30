@@ -275,8 +275,8 @@ pub struct Editing {
     pub(crate) clipboard: Option<Arc<AudioBuffer>>,
     /// [`BUDGET`], but for tests.
     pub(crate) budget: usize,
-    /// The edits that could not be applied.
-    pub(crate) unapplied: Option<Unapplied>,
+    /// The edits last counted as unsaved work.
+    pub(crate) counted: Option<Counted>,
     /// The most frames an edited sample may have: what a file is loaded with, but for tests.
     pub(crate) most_frames: usize,
 }
@@ -284,7 +284,7 @@ pub struct Editing {
 /// What tells the edits of the audio editor from others: the sample they are on, the version of the
 /// work and the gain envelope.
 #[derive(PartialEq)]
-pub(crate) struct Unapplied {
+pub(crate) struct Counted {
     pub(crate) channel: Option<u32>,
     pub(crate) pad: usize,
     pub(crate) file: Option<String>,
@@ -294,7 +294,7 @@ pub(crate) struct Unapplied {
 
 impl Default for Editing {
     fn default() -> Self {
-        Editing { work: None, clipboard: None, budget: BUDGET, unapplied: None, most_frames: loopcraft_audiofile::MAX_FRAMES }
+        Editing { work: None, clipboard: None, budget: BUDGET, counted: None, most_frames: loopcraft_audiofile::MAX_FRAMES }
     }
 }
 

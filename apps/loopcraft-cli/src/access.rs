@@ -45,6 +45,7 @@ pub(crate) fn check(roots: &Roots, id: &str, params: &Value) -> Result<(), Strin
             | "file.revert"
             | "file.saveAsTemplate"
             | "file.recover"
+            | "file.discardRecovery"
             | "file.backups"
             | "browser.search"
             | "preset.save"
@@ -76,6 +77,36 @@ mod tests {
     use super::*;
     use loopcraft_automation::Headless;
     use loopcraft_engine::Session;
+
+    /// They act on files in the user's data folder, for which there is no grant.
+    #[test]
+    fn work_to_recover_is_left_to_the_user() {
+        loopcraft_engine::scope::isolate();
+        let dir = std::env::temp_dir().join(format!("loopcraft-cli-{}-recovery-grants", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (granted, data) = (dir.join("granted"), dir.join("data"));
+        std::fs::create_dir_all(&granted).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        loopcraft_engine::autosave::set_data_dir(data.clone());
+        // One that an earlier LoopCraft left would be moved as well.
+        let copy = data.join("autosave.loopproj");
+        std::fs::write(&copy, serde_json::to_vec(&*Session::default().project).unwrap()).unwrap();
+        let roots = Roots::required(std::slice::from_ref(&granted), std::slice::from_ref(&granted)).unwrap();
+        let guard = roots.clone();
+        let mut backends: [Box<dyn Backend>; 2] = [
+            Box::new(Scoped { backend: Box::new(Headless(Session::default())), roots, read: vec![granted] }),
+            Box::new(Headless(Session::default().with_command_guard(move |id, params| check(&guard, id, params).map_err(loopcraft_engine::Error::BadParam)))),
+        ];
+        for backend in &mut backends {
+            for command in ["file.recover", "file.discardRecovery"] {
+                let refused = backend.call("engine.execute", &json!({"command": command, "params": {}})).unwrap_err();
+                assert!(refused.contains("grants"), "{command}: {refused}");
+            }
+        }
+        let left: Vec<_> = std::fs::read_dir(&data).unwrap().map(|file| file.unwrap().path()).collect();
+        assert!(left == [copy] && loopcraft_engine::autosave::recovery().is_some(), "{left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_preset_is_held_to_the_read_roots() {

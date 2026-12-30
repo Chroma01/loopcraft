@@ -1523,7 +1523,8 @@ impl LoopcraftApp {
     }
 
     /// Finishes what the project has only once it ends: takes of audio, of a performance and of
-    /// notes, and the edits of the audio editor.
+    /// notes. The edits of the audio editor only count as unsaved work: they are applied, which
+    /// writes a file, once the user answers Save.
     fn finish_work_under_way(&mut self) {
         let taking = self.take.is_some();
         self.end_take();
@@ -1535,8 +1536,8 @@ impl LoopcraftApp {
         if self.notes_to_finish() {
             self.end_note_take();
         }
-        if self.session.editor_pending() && self.exec("audio.commit", json!({})).is_none() {
-            self.session.editor_edits_unapplied();
+        if self.session.editor_pending() {
+            self.session.count_editor_edits();
         }
         if !told.is_empty() {
             self.status = told;
@@ -4675,10 +4676,11 @@ mod tests {
         ("an audio take", begin_take, |project| project.clips.iter().any(|clip| matches!(clip.source, loopcraft_project::ClipSource::Audio { .. }))),
         ("a note still held", hold_note, |project| project.patterns[0].notes.values().flatten().any(|note| note.key == 60)),
         ("a performance", perform, |project| project.clips.len() == 2),
-        ("an edit of a sample, not applied", edit_sample, has_sample_edit),
+        (SAMPLE_EDIT, edit_sample, has_sample_edit),
         (UNWRITABLE, edit_unwritable_sample, has_sample_edit),
     ];
 
+    const SAMPLE_EDIT: &str = "an edit of a sample, not applied";
     const UNWRITABLE: &str = "an edit of a sample, not applied, that its folder does not take";
 
     /// Whether the edited sample is in the project, and its file is there.
@@ -4689,7 +4691,7 @@ mod tests {
 
     /// Whether the project has it only once it ends, so that a save alone does not keep it.
     fn is_under_way(kind: &str) -> bool {
-        !["an edit", "a plugin's own editor"].contains(&kind)
+        !["an edit", "a plugin's own editor", SAMPLE_EDIT, UNWRITABLE].contains(&kind)
     }
 
     /// Every kind of unsaved work, in every order with the question about it. Work that came after
@@ -4907,6 +4909,48 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The files in `dir` and its folders.
+    fn files_in(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let paths = std::fs::read_dir(dir).unwrap().map(|file| file.unwrap().path());
+        let mut files: Vec<_> = paths.flat_map(|path| if path.is_dir() { files_in(&path) } else { vec![path] }).collect();
+        files.sort();
+        files
+    }
+
+    /// Only Save may write: whoever asks to leave, an agent without a write grant for the project's
+    /// folder too, writes nothing by it.
+    #[test]
+    fn edits_of_a_sample_are_written_only_once_save_is_chosen() {
+        type Leave = fn(&mut rig::Rig);
+        let ways: [(&str, Leave); 3] = [
+            ("Exit over the control channel", |rig| _ = rig.send("engine.execute", json!({"command": "file.exit", "params": {}}))),
+            ("New", |rig| rig.h.state_mut().invoke("file.new")),
+            ("the window's close button", |rig| assert!(dialogs::close_requested(rig.h.state_mut()) == craft::ui::shell::embed::CloseDecision::Hold)),
+        ];
+        let edits: [(&str, Leave); 2] = [("edits", edit_sample), ("a gain envelope", |rig| draw_envelope(rig, rig.app().session.project.channels.len() - 1))];
+        for (way, leave) in ways {
+            for (kind, edit) in edits {
+                for (answer, written) in [("confirm.cancel", 0), ("confirm.dontSave", 0), ("confirm.save", 1)] {
+                    let case = format!("{way}, {kind}, {answer}");
+                    let dir = rig::sandbox("only-save-writes");
+                    let mut rig = with_plugin_editor(&dir);
+                    edit(&mut rig);
+                    let (before, project) = (files_in(&dir), rig.app().session.project.clone());
+                    leave(&mut rig);
+                    rig.frames(3);
+                    assert!(rig.has(answer) && files_in(&dir) == before, "{case}: nothing is written while it is asked");
+                    assert!(rig.app().session.editor_pending() && rig.app().session.project == project, "{case}: nor applied");
+                    rig.click(answer);
+                    rig.frames(3);
+                    let edits = files_in(&dir).into_iter().filter(|file| file.extension().is_some_and(|ext| ext == "wav")).count();
+                    assert_eq!(edits, written, "{case}");
+                    assert!(answer != "confirm.cancel" || rig.app().session.editor_pending(), "{case}: the edits stay in the editor");
+                    std::fs::remove_dir_all(&dir).unwrap();
+                }
+            }
+        }
+    }
+
     /// Edits that can't be written are asked about, and stay in the editor when that is cancelled.
     #[test]
     fn an_edit_of_a_sample_that_cannot_be_applied_is_asked_about() {
@@ -4980,7 +5024,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// And where it is stays to be read, though the edits of a sample are applied after it.
+    /// And where it is stays to be read, though the note still held is written after it.
     #[test]
     fn a_take_that_no_track_takes_is_asked_about() {
         let dir = rig::sandbox("locked-take");
@@ -4989,8 +5033,10 @@ mod tests {
             rig.run("playlist.track", json!({"track": track, "locked": true}));
         }
         rig.run("file.save", json!({}));
-        edit_sample(&mut rig);
         begin_take(&mut rig);
+        rig.h.state_mut().play(60, true, None);
+        play_on(&mut rig);
+        assert!(rig.app().notes_to_finish());
         rig.h.state_mut().invoke("file.new");
         rig.frames(3);
         let status = &rig.app().status;
@@ -5210,6 +5256,10 @@ mod tests {
                     rig.frames(3);
                     assert_eq!(rig.has("confirm.save"), asked, "{case}: {}", rig.app().status);
                     assert!(!asked || rig.app().session.dirty && rig.app().take.is_none(), "{case}: nothing is lost");
+                    // A save that fails leaves the project open, and says why.
+                    if kind == UNWRITABLE && !asked {
+                        assert!(rig.app().session.editor_pending() && rig.app().session.dirty && rig.app().status.contains("recordings"), "{case}");
+                    }
                 }
             }
         }

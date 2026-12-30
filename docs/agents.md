@@ -212,7 +212,7 @@ worker copy.
 The editor (`view.audio_editor` in `engine.inspect`) is open on a sampler's sample or a Drum Pads
 pad's. Its edits form a chain of their own: `audio.op` adds one, nothing is written, and
 `view.audio_editor.edits` and `.undone` list the chain. `audio.commit`, or `audio.edit {open:
-false}`, or opening it on another sample, writes the chain under the gain envelope as one new
+false}`, or opening it on another sample, or **Save** in the question about unsaved work, writes the chain under the gain envelope as one new
 `<name> edit <n>.wav` and points the channel at it: one project undo step. Frames are those of the
 audio as the chain has left it.
 

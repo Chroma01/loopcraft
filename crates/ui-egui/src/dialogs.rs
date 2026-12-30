@@ -295,8 +295,7 @@ pub(crate) fn settle_recovery(app: &mut LoopcraftApp) {
     }
 }
 
-/// Writes the recovery copy, with the audio editor's edits even if they could not be applied: the
-/// editor goes with the window.
+/// Writes the recovery copy, with the audio editor's edits applied: the editor goes with the window.
 fn keep_unsaved_work(app: &mut LoopcraftApp) {
     let edits = if app.session.editor_pending() { app.session.keep_editor_edits() } else { Ok(()) };
     // Without a new copy, an earlier timed one stays.
@@ -462,18 +461,7 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
     if let Some(result) = app.dialogs.take::<HostedUnsavedChangesDialog>() {
         let then = app.pending.unsaved.take();
         match (result.ok().map(|answer| answer.answer), then) {
-            (Some(CloseAnswer::Save), Some((id, params))) => {
-                // What the save says, and only that, is in the hint bar once it has run.
-                app.status.clear();
-                app.pending.plugins_asked_at = None;
-                app.invoke("file.save");
-                // A save that asks for its path goes on once the pick has saved; a failed save stays put.
-                if app.session.dirty {
-                    app.pending.after_save = Some((id, params));
-                } else {
-                    after_saved(app, &id, params);
-                }
-            }
+            (Some(CloseAnswer::Save), Some((id, params))) => save_first(app, id, params),
             (Some(CloseAnswer::DontSave), Some((id, params))) => go_on(app, &id, params, app.pending.asked_at),
             _ => {}
         }
@@ -614,6 +602,24 @@ fn answer_pick(app: &mut LoopcraftApp, ui: &Ui) {
         }
     } else if !waiting {
         app.pending.after_save = None;
+    }
+}
+
+/// Applies the audio editor's edits and saves, then runs `id`. Where either fails, the project stays
+/// open with the reason in the hint bar.
+fn save_first(app: &mut LoopcraftApp, id: String, params: Value) {
+    // What the save says, and only that, is in the hint bar once it has run.
+    app.status.clear();
+    app.pending.plugins_asked_at = None;
+    if app.exec("audio.commit", json!({})).is_none() {
+        return;
+    }
+    app.invoke("file.save");
+    // A save that asks for its path goes on once the pick has saved.
+    if app.session.dirty {
+        app.pending.after_save = Some((id, params));
+    } else {
+        after_saved(app, &id, params);
     }
 }
 
