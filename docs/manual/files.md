@@ -68,7 +68,8 @@ goes into the user data folder instead, so save early.
   own editor is asked about and kept too, but the copy has it only once LoopCraft closes, or after the
   next change to the project. A plugin whose editor was opened and that can't give its settings is asked
   about once, and **Save** then says that they are not in the file. The copy kept when macOS quits
-  LoopCraft has the last settings the plugin gave.
+  LoopCraft has the last settings the plugin gave. Edits in the audio editor that are not applied yet
+  are in the copy only once LoopCraft closes.
 
 ## Demo songs
 

@@ -252,7 +252,7 @@ impl Session {
         self.write_copy()
     }
 
-    /// Work was done that the project does not have: it counts as unsaved all the same.
+    /// The project could not take in work that was done: it counts as unsaved all the same.
     pub fn work_left_out(&mut self) {
         self.revision += 1;
         self.dirty = true;

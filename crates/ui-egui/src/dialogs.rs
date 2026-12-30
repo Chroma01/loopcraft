@@ -23,7 +23,7 @@ use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::shell::embed::CloseDecision;
 use craft::ui::text::TextField;
 use egui::{Context, Ui};
-use loopcraft_engine::{CHANNEL_STATE_EXTENSION, LINKS, MIXER_STATE_EXTENSION, PROJECT_EXTENSION};
+use loopcraft_engine::{CHANNEL_STATE_EXTENSION, LINKS, MIXER_STATE_EXTENSION, PROJECT_EXTENSION, PendingEdits};
 use serde_json::{Value, json};
 
 use crate::{LoopcraftApp, export};
@@ -115,9 +115,9 @@ impl FileDialog {
 pub(crate) enum Then {
     /// Sets `params["path"]` and runs the command again through `invoke_with`, so the dirty guard
     /// and the commands that ask more (`file.importMidi`) run as for a path given at once. The
-    /// revision is the one the user let go or saved before the pick, if that was asked: it is not
+    /// work is what the user let go or saved before the pick, if that was asked: it is not
     /// asked about twice, and any other is.
-    Run(&'static str, Value, Option<u64>),
+    Run(&'static str, Value, Option<Work>),
     /// Sets the named field of the parameters (a command that names its file otherwise than
     /// `path`: `mixer.effect`'s `sample`) to the picked file and runs the command.
     Set(&'static str, Value, &'static str),
@@ -129,16 +129,23 @@ pub(crate) enum Then {
     SoundFont(Value),
 }
 
+/// The work there was at one moment ([`LoopcraftApp::work`]): equal as long as nothing was done since.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct Work {
+    pub(crate) revision: u64,
+    pub(crate) edits: Option<PendingEdits>,
+}
+
 /// What the open dialogs go on to run, and the chosen exit. The dialogs themselves are on
 /// `app.dialogs`; one of each kind is open at a time, so each holds one continuation.
 #[derive(Default)]
 pub(crate) struct Pending {
     /// The command (with its parameters) that unsaved work stands in the way of.
     unsaved: Option<(String, Value)>,
-    /// The revision that question is about.
-    asked_at: u64,
+    /// The work that question is about.
+    asked_at: Work,
     /// The last one plugins alone changed since the user let the rest go.
-    pub(crate) plugins_asked_at: Option<u64>,
+    pub(crate) plugins_asked_at: Option<Work>,
     /// The command that waits for Save to leave the project clean: a save that asks for its path
     /// finishes in a later pass.
     after_save: Option<(String, Value)>,
@@ -158,8 +165,8 @@ pub(crate) struct Pending {
     exit: bool,
     /// The close the app sent itself, which the close guard lets through.
     leaving: bool,
-    /// The revision whose unsaved work the user let go by that exit (`work_let_go`).
-    let_go: Option<u64>,
+    /// The unsaved work the user let go by that exit (`work_let_go`).
+    let_go: Option<Work>,
 }
 
 /// An import behind a question must still be the one shown in its dialog.
@@ -184,9 +191,9 @@ impl Pending {
         std::mem::take(&mut self.confirmed)
     }
 
-    /// File ▸ Exit ran: the window closes at the end of the pass. `let_go`: the revision the user
+    /// File ▸ Exit ran: the window closes at the end of the pass. `let_go`: the work the user
     /// answered Don't Save for, if that was asked.
-    pub(crate) fn request_exit(&mut self, let_go: Option<u64>) {
+    pub(crate) fn request_exit(&mut self, let_go: Option<Work>) {
         (self.exit, self.let_go) = (true, let_go);
     }
 
@@ -229,7 +236,7 @@ pub(crate) fn ask_unsaved(app: &mut LoopcraftApp, id: &str, params: Value) {
     let name = project_name(app);
     let question = UnsavedChangesDialog::new(scope, name).message("This project has changes that are not saved.").automation_key("confirm");
     app.dialogs.open(HostedUnsavedChangesDialog::new(question));
-    (app.pending.unsaved, app.pending.asked_at) = (Some((id.to_owned(), params)), app.session.revision);
+    (app.pending.unsaved, app.pending.asked_at) = (Some((id.to_owned(), params)), app.work());
 }
 
 /// Offers the work left behind by a session that crashed or was closed without asking.
@@ -259,7 +266,7 @@ pub(crate) fn autosave(app: &mut LoopcraftApp, ctx: &Context) {
 /// Whether the user agreed to leave with the project as it is now. A quit by macOS (⌘Q, the Dock,
 /// logging out) reaches `on_exit` without asking.
 fn work_let_go(app: &LoopcraftApp) -> bool {
-    app.pending.let_go == Some(app.session.revision)
+    app.pending.let_go == Some(app.work())
 }
 
 /// Ends a running take at exit, and says on the terminal what the hint bar can't any more: why it
@@ -275,9 +282,9 @@ pub(crate) fn end_last_take(app: &mut LoopcraftApp) {
 /// The recovery copy at exit: kept for the next start, with the last changes to the project, while
 /// there is unsaved work the user did not let go, else removed.
 pub(crate) fn settle_recovery(app: &mut LoopcraftApp) {
-    // First all that is not in the project yet, so that what came after the answer changes the
-    // revision. After an answer, what goes on by itself is no work to keep: the end of a take with
-    // nothing played that waits for it, and a plugin that changes without the user.
+    // First all that is not in the project yet, so that what came after the answer shows. After an
+    // answer, what goes on by itself is no work to keep: the end of a take with nothing played that
+    // waits for it, and a plugin that changes without the user.
     let asked = work_let_go(app);
     let plugins_move = app.transport.playing || app.pending.plugins_asked_at.is_some();
     app.finish_work_under_way();
@@ -285,7 +292,7 @@ pub(crate) fn settle_recovery(app: &mut LoopcraftApp) {
         app.end_note_take();
     }
     let unkept = if asked && plugins_move { Vec::new() } else { app.session.take_in_plugin_edits() };
-    if work_let_go(app) || !app.session.dirty {
+    if work_let_go(app) || !app.has_unsaved_work() {
         app.session.clear_autosave();
     } else {
         keep_unsaved_work(app);
@@ -317,7 +324,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         app.updates.tick(ui.ctx());
-        let can_start = !app.session.dirty && !app.session.jobs.busy() && !app.transport.playing;
+        let can_start = !app.has_unsaved_work() && !app.session.jobs.busy() && !app.transport.playing;
         match app.updates.run(&mut app.dialogs, can_start) {
             craft::update::updater::Action::Close => close_window(app, ui.ctx()),
             craft::update::updater::Action::OpenUrl(url) => request_open(ui.ctx(), OpenRequest::url(url, true)),
@@ -349,7 +356,7 @@ pub(crate) fn close_requested(app: &mut LoopcraftApp) -> CloseDecision {
     if !app.session.jobs.busy() {
         app.take_in_work();
     }
-    if app.session.dirty || app.session.jobs.busy() {
+    if app.has_unsaved_work() || app.session.jobs.busy() {
         app.invoke("file.exit");
         return CloseDecision::Hold;
     }
@@ -462,7 +469,10 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
         let then = app.pending.unsaved.take();
         match (result.ok().map(|answer| answer.answer), then) {
             (Some(CloseAnswer::Save), Some((id, params))) => save_first(app, id, params),
-            (Some(CloseAnswer::DontSave), Some((id, params))) => go_on(app, &id, params, app.pending.asked_at),
+            (Some(CloseAnswer::DontSave), Some((id, params))) => {
+                let asked_at = std::mem::take(&mut app.pending.asked_at);
+                go_on(app, &id, params, &asked_at);
+            }
             _ => {}
         }
     }
@@ -632,7 +642,7 @@ fn save_first(app: &mut LoopcraftApp, id: String, params: Value) {
 fn after_saved(app: &mut LoopcraftApp, id: &str, params: Value) {
     if app.status.is_empty() {
         app.finish_work_under_way();
-        app.pending.confirmed = !app.session.dirty;
+        app.pending.confirmed = !app.has_unsaved_work();
         app.invoke_with(id, params);
     } else {
         app.status = format!("{} (saved; the project stays open so this can be read: choose the command again to go on)", app.status);
@@ -641,9 +651,9 @@ fn after_saved(app: &mut LoopcraftApp, id: &str, params: Value) {
 
 /// Runs `id`, for which the user let the work up to `let_go` go: work done since is asked about in
 /// its turn.
-fn go_on(app: &mut LoopcraftApp, id: &str, params: Value, let_go: u64) {
+fn go_on(app: &mut LoopcraftApp, id: &str, params: Value, let_go: &Work) {
     let still = is_still_let_go(app, let_go);
-    if !still && app.session.dirty {
+    if !still && app.has_unsaved_work() {
         ask_unsaved(app, id, params);
     } else {
         // `invoke_with` takes this word once, for this call only.
@@ -655,15 +665,16 @@ fn go_on(app: &mut LoopcraftApp, id: &str, params: Value, let_go: u64) {
 /// Whether the project is still at `let_go`, with the work done since taken in. What plugins
 /// changed is asked about only once more: one that automation moves, or whose settings never read
 /// the same, would bring the question up for ever.
-fn is_still_let_go(app: &mut LoopcraftApp, let_go: u64) -> bool {
+fn is_still_let_go(app: &mut LoopcraftApp, let_go: &Work) -> bool {
     app.finish_work_under_way();
-    let without_plugins = app.session.revision;
+    let without_plugins = app.work();
     app.session.take_in_plugin_edits();
-    if app.session.revision == without_plugins {
-        return without_plugins == let_go;
+    let work = app.work();
+    if work == without_plugins {
+        return without_plugins == *let_go;
     }
-    let asked_at = app.pending.plugins_asked_at.replace(app.session.revision);
-    without_plugins == let_go && asked_at == Some(let_go)
+    let asked_at = app.pending.plugins_asked_at.replace(work);
+    without_plugins == *let_go && asked_at.as_ref() == Some(let_go)
 }
 
 /// Runs what waited for `path`.
@@ -673,7 +684,7 @@ fn run_then(app: &mut LoopcraftApp, then: Then, path: PathBuf) {
         Then::Run(id, mut params, let_go) => {
             set_param(&mut params, "path", json!(text));
             match let_go {
-                Some(revision) => go_on(app, id, params, revision),
+                Some(work) => go_on(app, id, params, &work),
                 None => app.invoke_with(id, params),
             }
         }

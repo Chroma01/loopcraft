@@ -1232,7 +1232,7 @@ impl LoopcraftApp {
         let pick = dialog.filter(|_| params.get("path").is_none());
         // The answer to the unsaved question, also to one before the pick, is for this call only.
         let confirmed = self.pending.take_confirmed();
-        let let_go = confirmed.then_some(self.session.revision);
+        let let_go = confirmed.then(|| self.work());
         // Anything that throws the open project away asks first when there is unsaved work.
         // (Every demo song and starter template has a command of its own under these two ids.)
         let discards = matches!(id, "file.new" | "file.open" | "file.openZip" | "file.revert" | "file.exit" | "file.recent" | "file.restoreBackup")
@@ -1247,7 +1247,7 @@ impl LoopcraftApp {
         if discards && !confirmed {
             self.take_in_work();
         }
-        if discards && self.session.dirty && !confirmed {
+        if discards && self.has_unsaved_work() && !confirmed {
             self.pending.plugins_asked_at = None;
             dialogs::ask_unsaved(self, id, params);
             return;
@@ -1515,16 +1515,27 @@ impl LoopcraftApp {
         self.session.live.recording_pass() && (!self.next_lap.is_empty() || self.held.iter().any(|HeldKey(_, _, start, ..)| start.is_some()))
     }
 
-    /// Takes into the project all work that is not in it yet. Whatever asks about unsaved work does
-    /// so first.
+    /// The work there is now, to tell later whether more came.
+    fn work(&self) -> dialogs::Work {
+        dialogs::Work { revision: self.session.revision, edits: self.session.editor_edits() }
+    }
+
+    /// Whether leaving the project would lose anything: its unsaved changes, and edits in the audio
+    /// editor that are not applied yet.
+    fn has_unsaved_work(&self) -> bool {
+        self.session.dirty || self.session.editor_pending()
+    }
+
+    /// Takes into the project the work that is not in it yet. Whatever asks about unsaved work does
+    /// so first. The edits of the audio editor stay where they are until the user answers: applying
+    /// them writes a file.
     fn take_in_work(&mut self) {
         self.finish_work_under_way();
         self.session.take_in_plugin_edits();
     }
 
     /// Finishes what the project has only once it ends: takes of audio, of a performance and of
-    /// notes. The edits of the audio editor only count as unsaved work: they are applied, which
-    /// writes a file, once the user answers Save.
+    /// notes.
     fn finish_work_under_way(&mut self) {
         let taking = self.take.is_some();
         self.end_take();
@@ -1535,9 +1546,6 @@ impl LoopcraftApp {
         }
         if self.notes_to_finish() {
             self.end_note_take();
-        }
-        if self.session.editor_pending() {
-            self.session.count_editor_edits();
         }
         if !told.is_empty() {
             self.status = told;
@@ -4917,8 +4925,8 @@ mod tests {
         files
     }
 
-    /// Only Save may write: whoever asks to leave, an agent without a write grant for the project's
-    /// folder too, writes nothing by it.
+    /// Whoever asks to leave, an agent without a write grant for the project's folder too, writes no
+    /// edit by it.
     #[test]
     fn edits_of_a_sample_are_written_only_once_save_is_chosen() {
         type Leave = fn(&mut rig::Rig);
@@ -4944,7 +4952,12 @@ mod tests {
                     rig.frames(3);
                     let edits = files_in(&dir).into_iter().filter(|file| file.extension().is_some_and(|ext| ext == "wav")).count();
                     assert_eq!(edits, written, "{case}");
-                    assert!(answer != "confirm.cancel" || rig.app().session.editor_pending(), "{case}: the edits stay in the editor");
+                    if answer == "confirm.cancel" {
+                        assert!(rig.app().session.editor_pending() && !rig.app().session.dirty, "{case}: the edits stay in the editor");
+                        // Taken back, they are no work: nothing is asked again.
+                        rig.run("audio.revert", json!({}));
+                        assert!(dialogs::close_requested(rig.h.state_mut()) == craft::ui::shell::embed::CloseDecision::Close, "{case}");
+                    }
                     std::fs::remove_dir_all(&dir).unwrap();
                 }
             }

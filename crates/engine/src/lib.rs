@@ -61,6 +61,7 @@ pub mod userpresets;
 pub mod views;
 pub mod workspace;
 
+pub use audiochain::PendingEdits;
 pub use chanstate::CHANNEL_STATE_EXTENSION;
 pub use commands::{Command, PLAYLIST_GRID};
 pub use routing::{MAX_INSERTS, MIXER_STATE_EXTENSION, MixerLayout};

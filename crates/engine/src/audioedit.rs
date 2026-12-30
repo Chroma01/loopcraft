@@ -4,7 +4,8 @@
 //! never on the user's file. Its edits (`loopcraft_dsp::edit`, `audio.op`) make a chain of their
 //! own, kept in memory with its own undo and redo (`crate::audiochain`): nothing is written
 //! while the sample is being worked on. Applying the chain (`audio.commit`, or closing the editor
-//! with edits in it) writes one new WAV into the recordings folder, `<name> edit <n>.wav`, with
+//! with edits in it) writes one new WAV into the recordings folder (an exit that no one was asked
+//! about: next to the recovery copies), `<name> edit <n>.wav`, with
 //! the gain envelope drawn over it, and points the channel at it, as one undo step of the
 //! project. Undo points the channel back; the files stay. `audio.apply` is one edit made and
 //! applied at once. A clip's own gain, fades and direction are part of the clip, played by the renderer.
@@ -25,7 +26,7 @@ use loopcraft_project::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::audiochain::{BatchJob, Counted, EffectJob, MAX_BATCH, Marks, Op, Work};
+use crate::audiochain::{BatchJob, EffectJob, MAX_BATCH, Marks, Op, PendingEdits, Work};
 use crate::commands::{Command, cmd, flag, index, missing, need, need_index, no_history, num, set_f32, text, tick, whole};
 use crate::{Error, Result, Session, jobs};
 
@@ -472,7 +473,7 @@ pub(crate) fn check(s: &mut Session) {
 pub(crate) fn forget(s: &mut Session) {
     let editor = &s.view.audio_editor;
     s.view.audio_editor = editor.on(editor.channel, editor.pad);
-    (s.editing.work, s.editing.counted) = (None, None);
+    s.editing.work = None;
     mirror(s);
 }
 
@@ -531,30 +532,22 @@ impl Session {
         Ok(())
     }
 
-    /// Counts the editor's edits as unsaved work, where they are: nothing is applied or written.
-    /// Edits made since the last time make a revision of their own.
-    pub fn count_editor_edits(&mut self) {
-        let editor = &self.view.audio_editor;
-        let channel = self.project.channels.iter().position(|c| Some(c.id) == editor.channel);
-        let edits = Counted {
-            channel: editor.channel,
-            pad: editor.pad,
-            file: channel.and_then(|i| file_at(self, i, editor.pad)).map(str::to_string),
-            version: self.editing.work.as_ref().filter(|w| w.has_edits()).map(|w| w.version),
-            envelope: editor.envelope.clone(),
-        };
-        if self.editing.counted.as_ref() != Some(&edits) {
-            self.editing.counted = Some(edits);
-            self.work_left_out();
-        }
-        self.dirty = true;
+    /// The edits of the editor that are not applied yet, if any: unsaved work, though no change of
+    /// the project.
+    pub fn editor_edits(&self) -> Option<PendingEdits> {
+        let work = self.editing.work.as_ref().filter(|_| self.editor_pending())?;
+        Some(PendingEdits { version: work.version, envelope: self.view.audio_editor.envelope.clone() })
     }
 
     /// Applies the editor's edits with their audio next to the recovery copies, for an exit without
     /// an answer about them.
     pub fn keep_editor_edits(&mut self) -> Result<()> {
         let dir = crate::autosave::data_dir().ok_or_else(|| Error::Io("no user data folder to keep the edits in".into()))?;
-        commit_in(self, &dir).map(|_| ())
+        if commit_in(self, &dir)?.is_some() {
+            // No command did it, so nothing else counts it as a change.
+            (self.dirty, self.revision) = (true, self.revision + 1);
+        }
+        Ok(())
     }
 }
 
@@ -1384,11 +1377,12 @@ mod tests {
         assert_eq!(s.view.audio_editor, before);
     }
 
-    /// Asking about them again and again would keep the project from being left.
+    /// What was asked about once is told from what came after it.
     #[test]
-    fn pending_edits_make_one_revision_for_each_change_of_them() {
-        let (mut s, _, i) = session("unapplied");
+    fn pending_edits_differ_after_each_change_of_them() {
+        let (mut s, _, i) = session("pending");
         s.execute("audio.edit", &json!({"channel": i})).unwrap();
+        assert_eq!(s.editor_edits(), None);
         let changes = [
             ("audio.op", json!({"op": "reverse"})),
             ("audio.op", json!({"op": "reverse"})),
@@ -1396,34 +1390,32 @@ mod tests {
             ("audio.envelope", json!({"points": [[0, -3.0]]})),
             ("audio.undo", json!({})),
         ];
+        let mut seen = vec![None];
         for (command, params) in changes {
             s.execute(command, &params).unwrap();
-            let before = s.revision;
-            for _ in 0..2 {
-                s.dirty = false;
-                s.count_editor_edits();
-                assert!(s.dirty && s.revision == before + 1, "{command} {params}");
-            }
+            let edits = s.editor_edits();
+            assert!(!seen.contains(&edits), "{command} {params}");
+            // A copy is no edit.
+            s.execute("audio.op", &json!({"op": "copy", "from": 0, "to": 100})).unwrap();
+            assert_eq!(s.editor_edits(), edits, "{command} {params}");
+            seen.push(edits);
         }
+        s.execute("audio.revert", &json!({})).unwrap();
+        assert!(s.editor_edits().is_none() && !s.dirty, "the project was not changed");
     }
 
     /// The gain envelope alone, dropped and drawn alike on another sample, is another edit.
     #[test]
-    fn the_same_envelope_on_another_sample_makes_a_revision_of_its_own() {
-        let (mut s, _, i) = session("unapplied-envelope");
+    fn the_same_envelope_on_another_sample_is_another_edit() {
+        let (mut s, _, i) = session("pending-envelope");
         let other = s.execute("channel.clone", &json!({"channel": i})).map(|_| i + 1).unwrap();
-        let envelope = json!({"points": [[0, -6.0]]});
-        for channel in [i, other] {
+        let [first, second] = [i, other].map(|channel| {
             s.execute("audio.revert", &json!({})).unwrap();
             s.execute("audio.edit", &json!({"channel": channel})).unwrap();
-            s.execute("audio.envelope", &envelope).unwrap();
-            let before = s.revision;
-            s.count_editor_edits();
-            // A copy is no edit.
-            s.execute("audio.op", &json!({"op": "copy", "from": 0, "to": 100})).unwrap();
-            s.count_editor_edits();
-            assert_eq!(s.revision, before + 1, "channel {channel}");
-        }
+            s.execute("audio.envelope", &json!({"points": [[0, -6.0]]})).unwrap();
+            s.editor_edits()
+        });
+        assert!(first.is_some() && second.is_some() && first != second);
     }
 
     /// Applied, it would play now and be silent once the project is opened again.
