@@ -309,7 +309,7 @@ fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
             Box::new(scoped.map_err(|e| CliError::Remote(e.to_string()))?)
         }
         None => {
-            let session = open(&args.source, err)?.with_read_roots(roots.clone());
+            let session = open(&args.source, err)?.with_roots(roots.clone());
             Box::new(Headless(session.with_command_guard(move |id, params| access::check(&roots, id, params).map_err(loopcraft_engine::Error::BadParam))))
         }
     };

@@ -356,6 +356,7 @@ pub(crate) fn export_as_named(s: &mut Session, p: &Value) -> Result<Value> {
 /// that sounds ([`Split`]), so effects and levels are as heard.
 pub(crate) fn export(s: &mut Session, p: &Value, format: Format, split: Split) -> Result<Value> {
     let path = path_of(p)?;
+    s.may_write(path)?;
     let o = RenderOptions { format, split, ..RenderOptions::default() }.with(p)?;
     if o.format == Format::Midi {
         if flag(p, "background")? == Some(true) {
@@ -532,6 +533,7 @@ fn export_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
     }
     let bytes = zip::write(&entries).map_err(|e| Error::Io(format!("{path}: {e}")))?;
     check_package_size(bytes.len() as u64, limit).map_err(|e| Error::Io(format!("{path}: {e}")))?;
+    s.may_write(&path)?;
     // Atomic: a failed export never truncates an existing package.
     craft_atomic::atomic_write(std::path::Path::new(&path), &bytes).map_err(|e| Error::Io(format!("{path}: {e}")))?;
     Ok(json!({"path": path, "samples": entries.len() - 1, "bytes": bytes.len(), "warnings": warnings}))
@@ -578,7 +580,10 @@ pub(crate) fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> 
         let data = archive.read(name).map_err(|e| io(&e))?.unwrap_or_default();
         let into = match &mut unpack {
             Some(into) => into,
-            None => unpack.insert(Unpack::new(Path::new(path), stem).map_err(|e| io(&format_args!("cannot make a folder to unpack into: {e}")))?),
+            None => {
+                s.may_write(crate::autosave::folder_of(Path::new(path)).unwrap_or(Path::new(path)))?;
+                unpack.insert(Unpack::new(Path::new(path), stem).map_err(|e| io(&format_args!("cannot make a folder to unpack into: {e}")))?)
+            }
         };
         let target = into.write(name, &data).map_err(|e| io(&format_args!("cannot unpack {name}: {e}")))?.to_string_lossy().into_owned();
         point(samplers(&mut project), &packaged, name, &target);

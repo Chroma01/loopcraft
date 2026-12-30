@@ -56,7 +56,7 @@ pub(crate) struct State {
     /// When each running job was first seen.
     started: Vec<(u64, f64)>,
     /// What was asked for while jobs ran and waits for them (opening another project, leaving).
-    pub after: Option<(String, Value)>,
+    pub after: Option<crate::dialogs::Waiting>,
     /// What the reveal jobs report.
     #[cfg(not(target_arch = "wasm32"))]
     reveals: Reveals,
@@ -99,9 +99,9 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut egui::Ui) {
     app.jobs.notices.retain(|(ended, at)| ended.result.is_err() || now - at < SHOWN_SECS);
     app.jobs.started.retain(|(id, _)| running.iter().any(|job| job.id == *id));
     if running.is_empty()
-        && let Some((id, params)) = app.jobs.after.take_if(|(id, _)| ready_to_resume(ui.ctx(), id))
+        && let Some(waiting) = app.jobs.after.take_if(|waiting| ready_to_resume(ui.ctx(), &waiting.then.0))
     {
-        app.invoke_with(&id, params);
+        waiting.run(app, |app, (id, params)| app.invoke_with(&id, params));
     }
     if running.is_empty() && app.jobs.notices.is_empty() {
         return;

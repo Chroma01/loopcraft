@@ -103,16 +103,14 @@ fn is_copy(file: &str) -> Option<bool> {
 
 /// Whether `path` leads to a recovery copy, or to where one would be: a project there is not the
 /// user's, as it goes once its work is recovered or discarded.
-pub(crate) fn is_recovery_file(path: &str) -> bool {
-    let path = Path::new(path);
-    let in_folder = || Some(folder_of(path)?.canonicalize().ok()?.join(path.file_name()?));
-    let Some(file) = path.canonicalize().ok().or_else(in_folder) else { return false };
+pub(crate) fn is_recovery_file(path: &Path) -> bool {
+    let file = crate::workspace::real(path);
     let copy = file.file_name().and_then(|name| is_copy(&name.to_str()?.to_ascii_lowercase())).is_some();
     copy && data_dir().and_then(|dir| dir.canonicalize().ok()).as_deref() == file.parent()
 }
 
 /// The folder `path` is in: the working directory for a bare name.
-fn folder_of(path: &Path) -> Option<&Path> {
+pub(crate) fn folder_of(path: &Path) -> Option<&Path> {
     path.parent().map(|dir| if dir.as_os_str().is_empty() { Path::new(".") } else { dir })
 }
 
@@ -262,10 +260,10 @@ impl Session {
     }
 
     /// The copy a recovery command is about, and the project in it: the one offered, then this
-    /// session's own, then the newest.
+    /// session's own, then the newest. A file that another program wrote to since is not its own.
     fn recovery_copy(&mut self) -> Option<(RecoveryCopy, Project)> {
         self.offered.take().or_else(|| match self.copy.clone() {
-            Some(copy) => read(copy.path),
+            Some(own) => read(own.path).filter(|(there, _)| there.mark == own.mark),
             None => take_newest(),
         })
     }
@@ -647,16 +645,23 @@ mod tests {
     #[test]
     fn work_that_was_saved_over_a_copy_is_not_removed() {
         type Step = fn(&mut Session);
-        let steps: [(&str, Step); 4] = [
-            ("Recover", |s| _ = s.execute("file.recover", &json!({})).unwrap()),
-            ("Discard", |s| _ = s.execute("file.discardRecovery", &json!({})).unwrap()),
+        let recover: Step = |s| _ = s.execute("file.recover", &json!({})).unwrap();
+        let discard: Step = |s| _ = s.execute("file.discardRecovery", &json!({})).unwrap();
+        let steps: [(&str, Step); 7] = [
+            ("Recover, at the start", recover),
+            ("Discard, at the start", discard),
+            ("Recover, of its own", |s| {
+                assert!(s.execute("file.recover", &json!({})).is_err() && s.project.tempo == 91.0, "the open work stays");
+            }),
+            ("Discard, of its own", discard),
+            ("Discard, twice", |s| (0..2).for_each(|_| _ = s.execute("file.discardRecovery", &json!({})).unwrap())),
             ("a newer copy", |s| work_on(s, 92.0)),
             ("a save", Session::clear_autosave),
         ];
         for (what, step) in steps {
             let mut s = working(91.0);
             let path = s.copy.clone().unwrap().path;
-            if matches!(what, "Recover" | "Discard") {
+            if what.ends_with("at the start") {
                 s = Session::default();
                 s.offer_recovery().unwrap();
             }
@@ -731,6 +736,25 @@ mod tests {
         let mut s = Session::default();
         for name in ["autosave", "autosave-4.loopproj", "AUTOSAVE-0123456789ABCDEF0123456789ABCDEF.LOOPPROJ"] {
             assert!(s.execute("file.saveAs", &json!({"path": dir.join(name)})).is_err(), "{name}");
+        }
+        // Nor through a link to a copy that is gone, or to another such link.
+        #[cfg(unix)]
+        {
+            let (gone, link, chain) = (new_name(&dir), elsewhere.join("gone.loopproj"), dir.join("chain.loopproj"));
+            std::os::unix::fs::symlink(Path::new("..").join(gone.file_name().unwrap()), &link).unwrap();
+            std::os::unix::fs::symlink(&link, &chain).unwrap();
+            for link in [&chain, &link] {
+                for command in ["file.save", "file.saveAs", "file.exportMidi", "file.exportZip"] {
+                    let refused = s.execute(command, &json!({"path": link})).unwrap_err().to_string();
+                    assert!(refused.contains("recovery copy") && !gone.exists(), "{link:?}, {command}: {refused}");
+                }
+                std::fs::remove_file(link).unwrap();
+            }
+            let (link, song) = (dir.join("link.loopproj"), elsewhere.join("song.loopproj"));
+            std::os::unix::fs::symlink(&song, &link).unwrap();
+            s.execute("file.saveAs", &json!({"path": link})).unwrap();
+            assert!(song.is_file());
+            std::fs::remove_file(link).unwrap();
         }
         // Another name, or another folder, is the user's.
         for path in [dir.join("autosave-song.loopproj"), elsewhere.join("autosave.loopproj")] {

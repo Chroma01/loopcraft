@@ -22,6 +22,7 @@ use craft::ui::runtime::windows::{WindowAction, WindowHost};
 use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::shell::embed::CloseDecision;
 use craft::ui::text::TextField;
+use craft_mcp::roots::Roots;
 use egui::{Context, Ui};
 use loopcraft_engine::{CHANNEL_STATE_EXTENSION, LINKS, MIXER_STATE_EXTENSION, PROJECT_EXTENSION, PendingEdits};
 use serde_json::{Value, json};
@@ -129,6 +130,33 @@ pub(crate) enum Then {
     SoundFont(Value),
 }
 
+/// What waits for an answer, a pick or renders, and the write roots in force when it was asked for:
+/// it can run long after the input that asked is done with.
+pub(crate) struct Waiting<T = (String, Value)> {
+    pub(crate) then: T,
+    write_roots: Option<Roots>,
+}
+
+impl<T> Waiting<T> {
+    pub(crate) fn new(app: &LoopcraftApp, then: T) -> Self {
+        Waiting { then, write_roots: app.session.write_roots().cloned() }
+    }
+
+    /// Runs it with `run`, held as it was asked for.
+    pub(crate) fn run(self, app: &mut LoopcraftApp, run: impl FnOnce(&mut LoopcraftApp, T)) {
+        let in_force = app.session.write_roots().cloned();
+        app.session.hold_writes_to(self.write_roots);
+        run(app, self.then);
+        app.session.hold_writes_to(in_force);
+    }
+
+    /// It is answered now: where the user asked, it is held as that answer is.
+    fn answered(self, app: &LoopcraftApp) -> Self {
+        let write_roots = self.write_roots.or_else(|| app.session.write_roots().cloned());
+        Waiting { write_roots, ..self }
+    }
+}
+
 /// The work there was at one moment ([`LoopcraftApp::work`]): equal as long as nothing was done since.
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct Work {
@@ -141,24 +169,24 @@ pub(crate) struct Work {
 #[derive(Default)]
 pub(crate) struct Pending {
     /// The command (with its parameters) that unsaved work stands in the way of.
-    unsaved: Option<(String, Value)>,
+    unsaved: Option<Waiting>,
     /// The work that question is about.
     asked_at: Work,
     /// The last one plugins alone changed since the user let the rest go.
     pub(crate) plugins_asked_at: Option<Work>,
     /// The command that waits for Save to leave the project clean: a save that asks for its path
     /// finishes in a later pass.
-    after_save: Option<(String, Value)>,
+    after_save: Option<Waiting>,
     /// The command that closes the project renders still run for.
-    jobs: Option<(String, Value)>,
+    jobs: Option<Waiting>,
     /// The save (`preset.save` or `file.saveAsTemplate`) and its parameters while the user is asked
     /// whether to replace their preset or template of that name, with the project open then and,
     /// for a template, the file asked about, extension and all.
-    replace: Option<(&'static str, Value, std::sync::Arc<loopcraft_project::Project>, Option<String>)>,
+    replace: Option<Waiting<(&'static str, Value, std::sync::Arc<loopcraft_project::Project>, Option<String>)>>,
     /// The command the open prompt runs with the typed `name`.
-    prompt: Option<(&'static str, Value)>,
+    prompt: Option<Waiting<(&'static str, Value)>>,
     /// The pick asked for since the last pass, sent through the frame's host by [`show`].
-    ask: Option<(FileDialog, Then)>,
+    ask: Option<(FileDialog, Waiting<Then>)>,
     /// The user already answered the unsaved-changes question for the next command.
     confirmed: bool,
     /// File ▸ Exit ran: the window closes at the end of this root pass.
@@ -171,7 +199,7 @@ pub(crate) struct Pending {
 
 /// An import behind a question must still be the one shown in its dialog.
 pub(crate) fn check_midi_import(app: &mut LoopcraftApp, shown: Option<&Value>) {
-    let stale = |(id, params): &(String, Value)| id == "file.importMidi" && Some(params) != shown;
+    let stale = |waiting: &Waiting| waiting.then.0 == "file.importMidi" && Some(&waiting.then.1) != shown;
     let mut close = false;
     for pending in [&mut app.pending.jobs, &mut app.pending.unsaved] {
         if pending.take_if(|p| stale(p)).is_some() {
@@ -199,7 +227,7 @@ impl Pending {
 
     /// Asks for a file for `dialog`; the next root pass sends the request, and a pick asked for
     /// before then replaces this one.
-    pub(crate) fn ask_file(&mut self, dialog: FileDialog, then: Then) {
+    pub(crate) fn ask_file(&mut self, dialog: FileDialog, then: Waiting<Then>) {
         self.ask = Some((dialog, then));
     }
 }
@@ -208,11 +236,11 @@ impl Pending {
 pub(crate) fn ask(app: &mut LoopcraftApp, title: &str, text: &str, command: &'static str, params: Value) {
     // The same question twice (a node's double click is two activations, each of which asks) is one prompt: the
     // second would replace the first's typed text.
-    if app.dialogs.get_mut::<AskDialog>().is_some() && app.pending.prompt.as_ref().is_some_and(|(asked, with)| *asked == command && *with == params) {
+    if app.dialogs.get_mut::<AskDialog>().is_some() && app.pending.prompt.as_ref().is_some_and(|asked| asked.then == (command, params.clone())) {
         return;
     }
     app.dialogs.open(AskDialog { title: title.to_owned(), text: text.to_owned(), select: true });
-    app.pending.prompt = Some((command, params));
+    app.pending.prompt = Some(Waiting::new(app, (command, params)));
 }
 
 /// Asks about the renders still running before `id` closes their project.
@@ -227,7 +255,7 @@ pub(crate) fn ask_jobs(app: &mut LoopcraftApp, id: &str, params: Value) {
         .answer_key(PromptChoice::Alternate, "canceljob")
         .answer_key(PromptChoice::Cancel, "keepworking");
     app.dialogs.open(prompt);
-    (app.pending.jobs, app.pending.replace) = (Some((id.to_owned(), params)), None);
+    (app.pending.jobs, app.pending.replace) = (Some(Waiting::new(app, (id.to_owned(), params))), None);
 }
 
 /// Asks about unsaved work before `id` throws it away: Save, Don't Save or Cancel.
@@ -236,7 +264,7 @@ pub(crate) fn ask_unsaved(app: &mut LoopcraftApp, id: &str, params: Value) {
     let name = project_name(app);
     let question = UnsavedChangesDialog::new(scope, name).message("This project has changes that are not saved.").automation_key("confirm");
     app.dialogs.open(HostedUnsavedChangesDialog::new(question));
-    (app.pending.unsaved, app.pending.asked_at) = (Some((id.to_owned(), params)), app.work());
+    (app.pending.unsaved, app.pending.asked_at) = (Some(Waiting::new(app, (id.to_owned(), params))), app.work());
 }
 
 /// Offers the work left behind by a session that crashed or was closed without asking.
@@ -447,31 +475,17 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
     }
     if let Some(result) = app.dialogs.take::<AskDialog>() {
         let prompt = app.pending.prompt.take();
-        if let (Some(text), Some((command, mut params))) = (result.ok(), prompt) {
-            set_param(&mut params, "name", json!(text.trim()));
-            // Saving over a preset or a template of one's own is asked about first.
-            let replaces = match command {
-                "preset.save" => replaces_preset(app, &params).then(|| (params["name"].as_str().unwrap_or_default().to_owned(), None)),
-                "file.saveAsTemplate" => params["name"]
-                    .as_str()
-                    .filter(|name| !name.is_empty())
-                    .and_then(loopcraft_engine::bounce::template_file_taken)
-                    .map(|file| (file.rsplit_once('.').map_or(file.as_str(), |(stem, _)| stem).to_owned(), Some(file))),
-                _ => None,
-            };
-            match replaces {
-                Some((shown, file)) => ask_replace(app, command, params, shown, file),
-                None => drop(app.exec(command, params)),
-            }
+        if let (Some(text), Some(waiting)) = (result.ok(), prompt) {
+            waiting.answered(app).run(app, |app, (command, params)| name_given(app, command, params, &text));
         }
     }
     if let Some(result) = app.dialogs.take::<HostedUnsavedChangesDialog>() {
         let then = app.pending.unsaved.take();
         match (result.ok().map(|answer| answer.answer), then) {
-            (Some(CloseAnswer::Save), Some((id, params))) => save_first(app, id, params),
-            (Some(CloseAnswer::DontSave), Some((id, params))) => {
+            (Some(CloseAnswer::Save), Some(waiting)) => save_first(app, waiting),
+            (Some(CloseAnswer::DontSave), Some(waiting)) => {
                 let asked_at = std::mem::take(&mut app.pending.asked_at);
-                go_on(app, &id, params, &asked_at);
+                waiting.answered(app).run(app, |app, (id, params)| go_on(app, &id, params, &asked_at));
             }
             _ => {}
         }
@@ -481,31 +495,31 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
         let (jobs, replace) = (app.pending.jobs.take(), app.pending.replace.take());
         match (choice, jobs, replace) {
             // The command runs once the renders have ended (`jobs::show` sees to it), or now without them.
-            (Some(PromptChoice::Proceed), Some(then), _) => app.jobs.after = Some(then),
-            (Some(PromptChoice::Alternate), Some((id, params)), _) => {
+            (Some(PromptChoice::Proceed), Some(waiting), _) => app.jobs.after = Some(waiting.answered(app)),
+            (Some(PromptChoice::Alternate), Some(waiting), _) => {
                 let _ = app.session.cancel_jobs(None);
-                app.invoke_with(&id, params);
+                waiting.answered(app).run(app, |app, (id, params)| app.invoke_with(&id, params));
             }
             // A template is replaced only when the command is told to, and only with the project
             // that was open when the user was asked; a preset's save replaces as it is.
-            (Some(PromptChoice::Proceed), None, Some((command, _, asked, _)))
+            (Some(PromptChoice::Proceed), None, Some(Waiting { then: (command, _, asked, _), .. }))
                 if command == "file.saveAsTemplate" && !std::sync::Arc::ptr_eq(&asked, &app.session.project) =>
             {
                 app.status = "The project changed while you were asked: the template was not saved".into();
             }
             // The file it named went while it asked: it is not made anew, and one spelled otherwise
             // (`Mixing.loopproj` for `Mixing.LOOPPROJ`) is not replaced.
-            (Some(PromptChoice::Proceed), None, Some((command, params, _, file)))
-                if command == "file.saveAsTemplate" && params["name"].as_str().map(loopcraft_engine::bounce::template_file_taken).as_ref() != Some(&file) =>
+            (Some(PromptChoice::Proceed), None, Some(Waiting { then: (command, ref params, _, ref file), .. }))
+                if command == "file.saveAsTemplate" && params["name"].as_str().map(loopcraft_engine::bounce::template_file_taken).as_ref() != Some(file) =>
             {
                 app.status = "The template you were asked about is gone: the template was not saved".into();
             }
-            (Some(PromptChoice::Proceed), None, Some((command, mut params, _, _))) => {
+            (Some(PromptChoice::Proceed), None, Some(waiting)) => waiting.answered(app).run(app, |app, (command, mut params, _, _)| {
                 if command == "file.saveAsTemplate" {
                     set_param(&mut params, "replace", json!(true));
                 }
                 drop(app.exec(command, params));
-            }
+            }),
             _ => {}
         }
     }
@@ -520,6 +534,25 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
         if app.exec(command, json!({})).is_none() {
             offer_recovery(app);
         }
+    }
+}
+
+/// Runs `command` with `params` and the name the prompt was answered with.
+fn name_given(app: &mut LoopcraftApp, command: &'static str, mut params: Value, text: &str) {
+    set_param(&mut params, "name", json!(text.trim()));
+    // Saving over a preset or a template of one's own is asked about first.
+    let replaces = match command {
+        "preset.save" => replaces_preset(app, &params).then(|| (params["name"].as_str().unwrap_or_default().to_owned(), None)),
+        "file.saveAsTemplate" => params["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .and_then(loopcraft_engine::bounce::template_file_taken)
+            .map(|file| (file.rsplit_once('.').map_or(file.as_str(), |(stem, _)| stem).to_owned(), Some(file))),
+        _ => None,
+    };
+    match replaces {
+        Some((shown, file)) => ask_replace(app, command, params, shown, file),
+        None => drop(app.exec(command, params)),
     }
 }
 
@@ -541,7 +574,7 @@ fn ask_replace(app: &mut LoopcraftApp, command: &'static str, mut params: Value,
         .answer_key(PromptChoice::Proceed, "replace")
         .answer_key(PromptChoice::Cancel, "cancel");
     app.dialogs.open(prompt);
-    (app.pending.replace, app.pending.jobs) = (Some((command, params, app.session.project.clone(), file)), None);
+    (app.pending.replace, app.pending.jobs) = (Some(Waiting::new(app, (command, params, app.session.project.clone(), file))), None);
 }
 
 /// Whether `preset.save` with these parameters would replace a preset the user has.
@@ -590,7 +623,7 @@ fn answer_pick(app: &mut LoopcraftApp, ui: &Ui) {
         _ => None,
     };
     if let Some(picked) = answered
-        && let Some((_, then)) = app.pick.take()
+        && let Some((_, waiting)) = app.pick.take()
     {
         let path = match picked {
             Picked::Paths(paths) => paths.into_iter().next(),
@@ -606,22 +639,23 @@ fn answer_pick(app: &mut LoopcraftApp, ui: &Ui) {
             _ => None,
         };
         if let Some(path) = path {
-            run_then(app, then, path);
+            waiting.run(app, |app, then| run_then(app, then, path));
         }
     }
     let waiting = app.pick.is_some() || app.pending.ask.is_some();
     if !app.session.dirty {
-        if let Some((id, params)) = app.pending.after_save.take() {
-            after_saved(app, &id, params);
+        if let Some(waiting) = app.pending.after_save.take() {
+            waiting.run(app, after_saved);
         }
     } else if !waiting {
         app.pending.after_save = None;
     }
 }
 
-/// Applies the audio editor's edits and saves, then runs `id`. Where either fails, the project stays
+/// Applies the audio editor's edits and saves, then goes on to `waiting`. Where either fails, the project stays
 /// open with the reason in the hint bar.
-fn save_first(app: &mut LoopcraftApp, id: String, params: Value) {
+fn save_first(app: &mut LoopcraftApp, waiting: Waiting) {
+    let waiting = waiting.answered(app);
     // What the save says, and only that, is in the hint bar once it has run.
     app.status.clear();
     app.pending.plugins_asked_at = None;
@@ -631,9 +665,9 @@ fn save_first(app: &mut LoopcraftApp, id: String, params: Value) {
     app.invoke("file.save");
     // A save that asks for its path goes on once the pick has saved.
     if app.session.dirty {
-        app.pending.after_save = Some((id, params));
+        app.pending.after_save = Some(waiting);
     } else {
-        after_saved(app, &id, params);
+        waiting.run(app, after_saved);
     }
 }
 
@@ -643,11 +677,11 @@ fn save_first(app: &mut LoopcraftApp, id: String, params: Value) {
 /// what it warns about is gone. The command run again goes on, with nothing unsaved to ask about.
 /// A plugin's state that moves on right after the save is no reason to ask again; a take that began
 /// while the question or the pick was up is.
-fn after_saved(app: &mut LoopcraftApp, id: &str, params: Value) {
+fn after_saved(app: &mut LoopcraftApp, (id, params): (String, Value)) {
     if app.status.is_empty() {
         app.finish_work_under_way();
         app.pending.confirmed = !app.has_unsaved_work();
-        app.invoke_with(id, params);
+        app.invoke_with(&id, params);
     } else {
         app.status = format!("{} (saved; the project stays open so this can be read: choose the command again to go on)", app.status);
     }

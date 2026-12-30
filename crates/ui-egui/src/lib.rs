@@ -536,7 +536,7 @@ pub struct LoopcraftApp {
     /// The scripts window's prompt.
     pub(crate) script_prompt: scripts::Prompt,
     /// The one pick the host has outstanding, and what its answer runs.
-    pub(crate) pick: Option<(craft::host::PickId, dialogs::Then)>,
+    pub(crate) pick: Option<(craft::host::PickId, dialogs::Waiting<dialogs::Then>)>,
     /// Every hosted dialog of the app.
     pub(crate) dialogs: craft::ui::dialog::DialogHost,
     /// What the open dialogs go on to run, the pick asked for and the chosen exit.
@@ -930,7 +930,8 @@ impl LoopcraftApp {
     // The request goes out in `dialogs::show`, through the frame's host (the same `Arc` as
     // `self.host`), which also forgets the pick it replaces: one place sends picks.
     pub(crate) fn pick(&mut self, dialog: FileDialog, then: dialogs::Then) {
-        self.pending.ask_file(dialog, then);
+        let waiting = dialogs::Waiting::new(self, then);
+        self.pending.ask_file(dialog, waiting);
     }
 
     /// For hosts with an audio input: Options ▸ Record audio input captures it into the playlist.
@@ -1102,7 +1103,11 @@ impl LoopcraftApp {
                     (self.take, self.waited) = (Some(pos), waiting);
                     (self.rec.started, self.rec.lap, self.rec.whole, self.rec.clipped) = (self.now, lap, explicit.is_none(), false);
                 }
-                Err(e) => self.status = format!("Audio recording did not start: {e}. Choose an input under Options > Audio settings"),
+                Err(e) => {
+                    // (Where the take may not be written, another input is no help.)
+                    let help = if self.session.take_file().is_ok() { ". Choose an input under Options > Audio settings" } else { "" };
+                    self.status = format!("Audio recording did not start: {e}{help}");
+                }
             }
         }
     }

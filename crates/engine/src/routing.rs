@@ -684,6 +684,7 @@ fn save_state(s: &mut Session, p: &Value) -> Result<Value> {
     let (src, unkept) = copied(s, i, "file")?;
     adopt(&mut state, src);
     let json = serde_json::to_vec_pretty(&state).map_err(|e| Error::Io(e.to_string()))?;
+    s.may_write(&path)?;
     // Atomic: a failed save never truncates the file that was there.
     craft_atomic::atomic_write(std::path::Path::new(&path), &json).map_err(|e| Error::Io(format!("{path}: {e}")))?;
     Ok(crate::with_warnings(json!({"path": path}), unkept))

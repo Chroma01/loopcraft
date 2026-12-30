@@ -20,6 +20,22 @@ impl Scoped {
     }
 }
 
+/// The parameters that [`check`] takes for the paths of files or folders.
+const PATHS: [(&str, Access); 5] =
+    [("path", Access::Read), ("soundfont", Access::Read), ("sample", Access::Read), ("folder", Access::Read), ("out", Access::Write)];
+
+/// `params` with their relative paths made absolute.
+fn absolute(params: &Value) -> Value {
+    let mut params = if params.is_null() { json!({}) } else { params.clone() };
+    for (key, _) in PATHS {
+        let path = params[key].as_str().and_then(|path| std::path::absolute(path).ok());
+        if let Some(path) = path.as_deref().and_then(Path::to_str) {
+            params[key] = json!(path);
+        }
+    }
+    params
+}
+
 /// `folders` as a request to the running app gives them.
 fn listed(folders: &[PathBuf]) -> Result<Value, String> {
     let folders: Option<Vec<&str>> = folders.iter().map(|folder| folder.to_str()).collect();
@@ -36,20 +52,20 @@ impl Backend for Scoped {
             return Err("Use the headless server for scripts. The running app cannot check each nested command against the bridge's file grants.".into());
         }
         check(&self.roots, id, params)?;
-        // A preset is named, not given as a path, and the running app looks it up in a data folder of
-        // its own: the app holds the files it reads to the read roots, which go with the request.
-        if method == "engine.execute" && (id == "preset.apply" || params["preset"].is_string()) {
-            let mut held = request.clone();
-            held["read_roots"] = listed(&self.read)?;
-            return self.backend.call("engine.executeWithin", &held);
+        // The app runs in a folder of its own: it is given each path as it was checked here.
+        let params = &absolute(params);
+        // Commands find and name files that are not in the request (a preset, a new WAV beside the
+        // project), and what a click or a key does is known only to the running app. So the roots go
+        // with the request, and the app checks each file where it opens it.
+        if method == "engine.execute" {
+            let held = json!({"command": id, "params": params, "read_roots": listed(&self.read)?, "write_roots": listed(&self.write)?});
+            return self.backend.call("engine.actWithin", &held);
         }
-        // What a click or a key does is known only to the running app: it holds the files that are
-        // written for it to the write roots.
         if method.starts_with("ui.") && !matches!(method, "ui.widgets" | "ui.screenshot") {
-            let held = json!({"method": method, "params": request, "write_roots": listed(&self.write)?});
+            let held = json!({"method": method, "params": params, "write_roots": listed(&self.write)?});
             return self.backend.call("ui.actWithin", &held);
         }
-        self.backend.call(method, request)
+        self.backend.call(method, params)
     }
 }
 
@@ -79,13 +95,8 @@ pub fn check(roots: &Roots, id: &str, params: &Value) -> Result<(), String> {
     if id == "audio.batch" && !(params["folder"].is_string() && params["out"].is_string()) {
         return Err("Specify both the input folder and the output folder for a batch.".into());
     }
-    for (key, access) in [
-        ("path", if write { Access::Write } else { Access::Read }),
-        ("soundfont", Access::Read),
-        ("sample", Access::Read),
-        ("folder", Access::Read),
-        ("out", Access::Write),
-    ] {
+    for (key, access) in PATHS {
+        let access = if key == "path" && write { Access::Write } else { access };
         if let Some(path) = params[key].as_str() {
             roots.check(Path::new(path), access).map_err(|e| e.to_string())?;
         }
@@ -129,16 +140,95 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// An app too old to hold clicks and keys to the write roots would run them unchecked: it must
-    /// be sent nothing that it knows.
+    /// The running app, which answers with what it was sent.
+    struct App;
+
+    impl Backend for App {
+        fn call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
+            Ok(json!([method, params]))
+        }
+    }
+
+    /// Every file in `dir`, with what is in it.
+    fn contents(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let paths = std::fs::read_dir(dir).unwrap().map(|file| file.unwrap().path());
+        let mut files: Vec<_> =
+            paths.flat_map(|path| if path.is_dir() { contents(&path) } else { vec![(path.clone(), std::fs::read(path).unwrap())] }).collect();
+        files.sort();
+        files
+    }
+
+    /// With a project in it whose sample was edited, or one in the folder that may be written to.
     #[test]
-    fn clicks_and_keys_go_with_the_write_roots() {
-        struct App;
-        impl Backend for App {
-            fn call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
-                Ok(json!([method, params]))
+    fn a_folder_that_may_only_be_read_stays_as_it_is() {
+        loopcraft_engine::scope::isolate();
+        let dir = std::env::temp_dir().join(format!("loopcraft-automation-{}-write-grants", std::process::id()));
+        // (Opened: a recovery copy, which is in the user's data folder.)
+        for (command, params) in
+            [("audio.commit", json!({})), ("audio.apply", json!({"op": "reverse"})), ("audio.edit", json!({"open": false})), ("file.open", json!({}))]
+        {
+            for bridged in [true, false] {
+                for project_in in ["read", "write"] {
+                    let case = format!("{command}, bridged: {bridged}, project in: {project_in}");
+                    let _ = std::fs::remove_dir_all(&dir);
+                    let (read, write) = (dir.join("read"), dir.join("write"));
+                    std::fs::create_dir_all(read.join("data")).unwrap();
+                    std::fs::create_dir_all(&write).unwrap();
+                    loopcraft_engine::autosave::set_data_dir(read.join("data"));
+                    std::fs::write(read.join("a.wav"), silent_wav()).unwrap();
+                    let song = dir.join(project_in).join("song.loopproj");
+                    let mut user = Session::default();
+                    user.execute("channel.add", &json!({"kind": "sampler", "sample": read.join("a.wav")})).unwrap();
+                    user.execute("file.save", &json!({"path": song})).unwrap();
+                    user.execute("transport.tempo", &json!({"bpm": 133})).unwrap();
+                    assert!(user.autosave().unwrap());
+                    let copy = std::fs::read_dir(read.join("data")).unwrap().map(|file| file.unwrap().path()).find(|path| path.is_file()).unwrap();
+
+                    let (from, to) = ([read.clone(), write.clone()], [write.clone()]);
+                    let roots = Roots::required(&from, &to).unwrap();
+                    let guard = roots.clone();
+                    let mut agent: Box<dyn Backend> = if bridged {
+                        Box::new(Scoped::new(Box::new(Headless(Session::default())), roots, &from, &to).unwrap())
+                    } else {
+                        let session = Session::default().with_roots(roots);
+                        Box::new(Headless(session.with_command_guard(move |id, params| check(&guard, id, params).map_err(loopcraft_engine::Error::BadParam))))
+                    };
+                    let mut run = |command: &str, params: Value| agent.call("engine.execute", &json!({"command": command, "params": params}));
+                    run("file.open", json!({"path": song})).unwrap();
+                    let channel = user.project.channels.len() - 1;
+                    run("audio.edit", json!({"channel": channel})).unwrap();
+                    run("audio.op", json!({"op": "reverse"})).unwrap();
+                    let before = (contents(&read), contents(&write));
+                    let recovery = command == "file.open";
+                    let answer = run(command, if recovery { json!({"path": copy}) } else { params.clone() });
+                    let allowed = project_in == "write" && !recovery;
+                    assert_eq!(answer.is_ok(), allowed, "{case}: {answer:?}");
+                    assert!(contents(&read) == before.0, "{case}");
+                    assert_eq!(contents(&write) != before.1, allowed, "{case}");
+                }
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A short silent 16-bit mono WAV, for the sample editor to work on.
+    fn silent_wav() -> Vec<u8> {
+        let mut wav = b"RIFF".to_vec();
+        wav.extend(236u32.to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        for n in [16u32, 0x0001_0001, 44_100, 88_200, 0x0010_0002] {
+            wav.extend(n.to_le_bytes());
+        }
+        wav.extend(b"data");
+        wav.extend(200u32.to_le_bytes());
+        wav.resize(244, 0);
+        wav
+    }
+
+    /// An app too old to hold what it runs to the write roots would run it unchecked: it must
+    /// be sent nothing that it knows.
+    #[test]
+    fn commands_clicks_and_keys_go_with_the_write_roots() {
         let folder = [std::env::temp_dir()];
         let mut scoped = Scoped::new(Box::new(App), Roots::required(&folder, &folder).unwrap(), &folder, &folder).unwrap();
         let params = json!({"id": "confirm.save"});
@@ -148,6 +238,21 @@ mod tests {
             let held = json!(["ui.actWithin", {"method": tool.method, "params": params, "write_roots": folder}]);
             assert_eq!(sent, if looks { json!([tool.method, params]) } else { held }, "{}", tool.name);
         }
+        for request in [json!({"command": "audio.commit", "params": {}}), json!({"command": "audio.commit"})] {
+            let sent = scoped.call("engine.execute", &request).unwrap();
+            assert_eq!(sent, json!(["engine.actWithin", {"command": "audio.commit", "params": {}, "read_roots": folder, "write_roots": folder}]));
+        }
+    }
+
+    /// The bridge and the app each have a working directory.
+    #[test]
+    fn a_relative_path_is_sent_as_it_was_checked() {
+        let folder = [std::env::current_dir().unwrap()];
+        let mut scoped = Scoped::new(Box::new(App), Roots::required(&folder, &folder).unwrap(), &folder, &folder).unwrap();
+        let sent = scoped.call("ui.screenshot", &json!({"path": "shot.png"})).unwrap();
+        assert_eq!(sent, json!(["ui.screenshot", {"path": folder[0].join("shot.png")}]));
+        let sent = scoped.call("engine.execute", &json!({"command": "audio.batch", "params": {"folder": "a", "out": "b", "ops": ["mono"]}})).unwrap();
+        assert_eq!(sent[1]["params"], json!({"folder": folder[0].join("a"), "out": folder[0].join("b"), "ops": ["mono"]}));
     }
 
     #[test]
@@ -159,17 +264,7 @@ mod tests {
         std::fs::create_dir_all(&read).unwrap();
         std::fs::create_dir_all(&other).unwrap();
         loopcraft_engine::autosave::set_data_dir(read.join("data"));
-        // A short silent 16-bit mono WAV, for the sample editor to work on.
-        let mut wav = b"RIFF".to_vec();
-        wav.extend(236u32.to_le_bytes());
-        wav.extend(b"WAVEfmt ");
-        for n in [16u32, 0x0001_0001, 44_100, 88_200, 0x0010_0002] {
-            wav.extend(n.to_le_bytes());
-        }
-        wav.extend(b"data");
-        wav.extend(200u32.to_le_bytes());
-        wav.resize(244, 0);
-        std::fs::write(read.join("a.wav"), &wav).unwrap();
+        std::fs::write(read.join("a.wav"), silent_wav()).unwrap();
         let mut session = Session::default();
         for (name, sample) in [("Near", read.join("a.wav")), ("Far", other.join("a.wav")), ("Shared", other.join("a.wav"))] {
             session.execute("channel.add", &json!({"kind": "sampler", "sample": sample})).unwrap();
@@ -208,7 +303,7 @@ mod tests {
         run(&mut elsewhere, "mixer.addEffect", json!({"insert": 1, "kind": "delay", "preset": "Slapback"})).unwrap();
 
         // A headless session holds the same commands to its own grants.
-        let mut headless = Session::default().with_read_roots(grants(&other));
+        let mut headless = Session::default().with_roots(grants(&other));
         assert!(headless.execute("mixer.addEffect", &json!({"insert": 1, "kind": "reverb", "preset": "Mine"})).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

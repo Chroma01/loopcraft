@@ -811,6 +811,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     if text.len() > MAX_BYTES {
         return Err(Error::BadParam(format!("a script holds {MAX_BYTES} bytes at most")));
     }
+    s.may_write(&path)?;
     write(&path, &text)?;
     Ok(json!({"name": name.trim(), "path": path}))
 }

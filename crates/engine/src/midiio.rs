@@ -2192,6 +2192,7 @@ pub(crate) type Publish = fn(&std::path::Path, &[u8]) -> std::io::Result<()>;
 /// [`export_midi`], writing the file with `publish`.
 pub(crate) fn export_midi_with(s: &mut Session, p: &Value, publish: Publish) -> Result<Value> {
     let path = path_of(p)?;
+    s.may_write(path)?;
     let project = &s.project;
     let (song, only) = match text(p, "what").or(text(p, "mode")) {
         Some("song") => (true, None),

@@ -42,6 +42,7 @@
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
+use craft_mcp::roots::Roots;
 use loopcraft_audio::song_secs;
 use loopcraft_audiofile::{WavFormat, mark_wav, try_encode_wav};
 use loopcraft_dsp::AudioBuffer;
@@ -152,6 +153,8 @@ pub struct TakeFile {
     limit: u64,
     /// The longest take, in seconds at the output's rate.
     longest: f64,
+    /// The write roots it was begun under. It is kept in another folder only if that is in them.
+    write_roots: Option<Roots>,
     /// What went wrong writing it, or that it reached its longest: what came before is kept.
     trouble: Option<String>,
     /// Why the file's length could not be told after a write failed: reading it back says so.
@@ -313,6 +316,7 @@ impl TakeFile {
             samples: 0,
             limit: 0,
             longest,
+            write_roots: None,
             trouble: None,
             unmeasured: None,
             cut: false,
@@ -788,6 +792,12 @@ fn record_import(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"channel": channel, "clip": clip["clip"], "track": track, "path": path}))
 }
 
+/// Whether nothing has the name `path`: a link has it too, though it leads nowhere, as a write would
+/// follow it.
+pub(crate) fn is_free(path: &Path) -> bool {
+    path.symlink_metadata().is_err()
+}
+
 fn unmade(e: loopcraft_audiofile::Error) -> Error {
     Error::Io(format!("the WAV file could not be made: {e}"))
 }
@@ -801,6 +811,20 @@ impl Session {
             None => crate::autosave::data_dir(),
         };
         base.map(|dir| dir.join("recordings")).ok_or_else(|| Error::Io("no folder to keep recordings in: save the project first".into()))
+    }
+
+    /// [`Session::recordings_dir`], for a command that is about to write a file there ([`Session::may_write`]).
+    pub(crate) fn output_dir(&self) -> Result<PathBuf> {
+        let dir = self.recordings_dir()?;
+        self.may_write(&dir).map(|()| dir)
+    }
+
+    /// Where a take is kept: the recordings folder, or beside its capture when that folder is another
+    /// by now and not in the write roots the take was begun under.
+    fn take_dir(&self, capture: Option<&TakeFile>) -> Result<PathBuf> {
+        let dir = self.recordings_dir();
+        let begun_in = capture.filter(|capture| dir.as_ref().is_ok_and(|dir| crate::within(capture.write_roots.as_ref(), dir).is_err()));
+        begun_in.and_then(|capture| capture.path.parent()).map_or(dir, |dir| Ok(dir.to_path_buf()))
     }
 
     /// Keeps a recorded take that capture began at `start_tick`: cuts the latency it is handed
@@ -866,6 +890,7 @@ impl Session {
         let named = |n: u32| name.as_ref().map_or_else(|| format!("Take {n}.wav"), |name| format!("{name} take {n}.wav"));
         // Every pass is written before any is placed, so a full disk is met before the file the
         // take was captured into is given up.
+        let dir = self.take_dir(capture.as_deref());
         let (mut kept_passes, mut failure) = (Vec::<Kept>::with_capacity(passes.len()), None);
         let written = |kept_passes: &mut [Kept]| {
             for path in kept_passes.iter_mut().filter_map(|kept| kept.path.take()) {
@@ -887,7 +912,7 @@ impl Session {
                 0 => Err("the WAV file could not be made: no frame of the take is left at the rate it is kept at".to_string()),
                 _ => try_encode_wav(&kept, format).map_err(|e| format!("the WAV file could not be made: {e}")),
             };
-            match wav.map(|wav| self.keep_bytes(&wav, named)) {
+            match wav.map(|wav| Self::keep_bytes_in(dir.as_ref().map_err(Clone::clone)?, &wav, named)) {
                 Ok(Ok(path)) => kept_passes.push(Kept { start: pass.start, audio: Some(kept), path: Some(path), part: None }),
                 Ok(Err(Error::Io(e))) | Err(e) => {
                     // (Kept in its capture, every pass is: nothing more need be written.)
@@ -986,7 +1011,7 @@ impl Session {
         if parts.is_empty() {
             return Err("nothing of the take is in it".into());
         }
-        let to = self.recordings_dir().and_then(|dir| Self::free_file(&dir, name)).unwrap_or_else(|_| capture.path().to_path_buf());
+        let to = self.take_dir(Some(capture)).and_then(|dir| Self::free_file(&dir, name)).unwrap_or_else(|_| capture.path().to_path_buf());
         let at = capture.play_as_recorded(&to).map_err(|e| format!("{}: {e}", capture.path().display()))?;
         let path = at.to_str().map(str::to_string).ok_or_else(|| format!("{}: the path is not valid Unicode", at.display()))?;
         let unread = |e: String| format!("{path}: {e}");
@@ -1029,7 +1054,7 @@ impl Session {
     /// Writes `audio` as a new 24-bit WAV in the recordings folder and returns its path. The file
     /// is the first of `name(1)`, `name(2)`… that is not there yet: never over an earlier one.
     pub(crate) fn keep_wav(&self, audio: &AudioBuffer, name: impl Fn(u32) -> String) -> Result<String> {
-        Self::keep_wav_in(&self.recordings_dir()?, audio, name)
+        Self::keep_wav_in(&self.output_dir()?, audio, name)
     }
 
     /// [`Session::keep_wav`] in the folder `dir`. Audio the encoder makes nothing of is an error, and no file.
@@ -1040,17 +1065,12 @@ impl Session {
     /// [`Session::keep_wav`] in `format`, with a cue point at each of `markers` (frames) in the
     /// file. Audio the encoder makes nothing of is an error, and no file.
     pub(crate) fn keep_marked_wav(&self, audio: &AudioBuffer, markers: &[usize], format: WavFormat, name: impl Fn(u32) -> String) -> Result<String> {
-        self.may_write(self.recordings_dir()?)?;
+        let dir = self.output_dir()?;
         let wav = mark_wav(try_encode_wav(audio, format).map_err(unmade)?, markers).map_err(unmade)?;
-        self.keep_bytes(&wav, name)
+        Self::keep_bytes_in(&dir, &wav, name)
     }
 
-    /// Writes `bytes` as a new file in the recordings folder, as [`Session::keep_wav`] does.
-    fn keep_bytes(&self, bytes: &[u8], name: impl Fn(u32) -> String) -> Result<String> {
-        Self::keep_bytes_in(&self.recordings_dir()?, bytes, name)
-    }
-
-    /// [`Session::keep_bytes`] in the folder `dir`.
+    /// Writes `bytes` as a new file in the folder `dir`, as [`Session::keep_wav`] does.
     fn keep_bytes_in(dir: &Path, bytes: &[u8], name: impl Fn(u32) -> String) -> Result<String> {
         let io = |at: &Path, e: std::io::Error| Error::Io(format!("{}: {e}", at.display()));
         std::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
@@ -1086,14 +1106,18 @@ impl Session {
 
     /// The first of `name(1)`, `name(2)`… in `dir` that is not there yet.
     fn free_file(dir: &Path, name: impl Fn(u32) -> String) -> Result<PathBuf> {
-        (1..=MAX_TAKES).map(|n| dir.join(name(n))).find(|f| !f.exists()).ok_or_else(|| Error::Io(format!("{}: no free file name", dir.display())))
+        (1..=MAX_TAKES).map(|n| dir.join(name(n))).find(|f| is_free(f)).ok_or_else(|| Error::Io(format!("{}: no free file name", dir.display())))
     }
 
     /// A take to capture into ([`TakeFile`]): an unfinished one in the recordings folder, made
-    /// when the input runs.
+    /// when the input runs. This is where it is held to write roots: once begun, a take is kept.
     pub fn take_file(&self) -> Result<TakeFile> {
+        let (dir, write_roots) = (self.recordings_dir()?, self.recording_roots().cloned());
+        crate::within(write_roots.as_ref(), &dir)?;
         let longest = longest_take_secs(self.with_renderer(|r| r.sample_rate()));
-        Ok(TakeFile::new(Self::free_file(&self.recordings_dir()?, |n| format!("Unfinished take {n}.wav"))?, longest))
+        let mut file = TakeFile::new(Self::free_file(&dir, |n| format!("Unfinished take {n}.wav"))?, longest);
+        file.write_roots = write_roots;
+        Ok(file)
     }
 }
 

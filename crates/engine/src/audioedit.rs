@@ -879,14 +879,7 @@ fn commit(s: &mut Session) -> Result<Option<Value>> {
     if !s.editor_pending() {
         return Ok(None);
     }
-    commit_in(s, &edits_dir(s)?)
-}
-
-/// Where commands write edits: beside the project's takes.
-fn edits_dir(s: &Session) -> Result<PathBuf> {
-    let dir = s.recordings_dir()?;
-    s.may_write(&dir)?;
-    Ok(dir)
+    commit_in(s, &s.output_dir()?)
 }
 
 /// [`commit`], with the edit file in the folder `dir`.
@@ -982,7 +975,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     };
     work.push(label, made, Marks::default())?;
     let regions = work.regions();
-    let mut out = write(s, &edits_dir(s)?, (i, pad), (*work.current()).clone(), regions.moved, regions.looped)?;
+    let mut out = write(s, &s.output_dir()?, (i, pad), (*work.current()).clone(), regions.moved, regions.looped)?;
     (out["from"], out["to"]) = (json!(from), json!(to));
     Ok(out)
 }
@@ -1225,6 +1218,7 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     if same(&folder, &out) || Path::new(&folder) == Path::new(&out) {
         return Err(Error::BadParam("the files go into another folder: the originals are never written over".into()));
     }
+    s.may_write(&out)?;
     let audio_file = |path: &PathBuf| {
         let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
         path.is_file() && loopcraft_audiofile::EXTENSIONS.contains(&ext.as_str())

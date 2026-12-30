@@ -129,15 +129,6 @@ pub(crate) fn safe_name(name: &str) -> String {
     if cleaned.trim().is_empty() { "Untitled".into() } else { cleaned.trim().to_string() }
 }
 
-/// `recordings` beside the project file, or in the user data folder for a project never saved.
-fn renders_dir(s: &Session) -> Result<PathBuf> {
-    let base = match &s.path {
-        Some(path) => Path::new(path).parent().map(Path::to_path_buf),
-        None => autosave::data_dir(),
-    };
-    base.map(|dir| dir.join("recordings")).ok_or_else(|| Error::Io("no folder to keep rendered audio in: save the project first".into()))
-}
-
 /// Renders one pattern through the whole mix (so effects are in it, the master's unless
 /// `master_fx` is off: that choice is kept for the next render) but for the master's level, pan
 /// and stereo settings, which the audio plays through again, writes it as a WAV and places it as
@@ -188,6 +179,8 @@ fn render_pattern(s: &mut Session, p: &Value, id: &'static str, replace: bool, m
         let tail = num(p, "tail").unwrap_or(2.0).clamp(0.0, 60.0) as f32;
         let seconds = loopcraft_audio::ticks_to_secs(&s.project, s.project.pattern_len(pattern));
         crate::package::check_length(s, seconds, sample_rate)?;
+        // Before the work: it is checked again where the file is written.
+        s.output_dir()?;
         let mut project = (*s.project).clone();
         // Only the render's copy: the audio plays through the master track again.
         if let Some(master) = project.mixer.first_mut() {
@@ -207,13 +200,13 @@ fn render_pattern(s: &mut Session, p: &Value, id: &'static str, replace: bool, m
         let warning = format!("The pattern changed while it was rendered: the playlist is left as it is, and the audio is kept in {path}");
         return Ok(json!({"path": path, "replaced": 0, "warning": warning}));
     }
-    let dir = renders_dir(s)?;
+    let dir = s.output_dir()?;
     let io = |at: &Path, e: std::io::Error| Error::Io(format!("{}: {e}", at.display()));
     std::fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
     let stem = safe_name(&name);
     let file = (1..10_000)
         .map(|n| dir.join(if n == 1 { format!("{stem}.wav") } else { format!("{stem} {n}.wav") }))
-        .find(|f| !f.exists())
+        .find(|f| crate::recording::is_free(f))
         .ok_or_else(|| Error::Io(format!("{}: no free file name", dir.display())))?;
     let path = file.to_str().ok_or_else(|| Error::Io(format!("{}: the path is not valid Unicode", file.display())))?.to_string();
     let wav = encode_wav(&audio, WavFormat::Pcm24);
@@ -295,6 +288,7 @@ fn bounce(s: &mut Session, p: &Value, id: &'static str, label: String, chosen: &
         let sample_rate = rate(p);
         let seconds = loopcraft_audio::song_secs(&s.project, f64::from(end)) - loopcraft_audio::song_secs(&s.project, f64::from(start));
         crate::package::check_length(s, seconds + f64::from(tail(p)), sample_rate)?;
+        s.output_dir()?;
         let mut project = (*s.project).clone();
         // Only the chosen clips sound; automation plays on as it does in the song.
         project.clips.retain(|clip| !sounds(clip) || chosen.contains(clip));
@@ -497,7 +491,7 @@ fn render_tracks(s: &mut Session, p: &Value) -> Result<Value> {
         let seconds = o.seconds(s)?;
         let retained = if place { inserts.len() } else { 1 };
         crate::package::check_length(s, (seconds + f64::from(o.tail)) * retained as f64, o.sample_rate)?;
-        let dir = renders_dir(s)?;
+        let dir = s.output_dir()?;
         let parts = inserts
             .into_iter()
             .map(|insert| {
@@ -541,6 +535,7 @@ fn render_tracks(s: &mut Session, p: &Value) -> Result<Value> {
 /// by hand. Two different files with one name get a number.
 fn export_data(s: &mut Session, p: &Value) -> Result<Value> {
     let dir = PathBuf::from(crate::commands::path_of(p)?);
+    s.may_write(&dir)?;
     std::fs::create_dir_all(&dir).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
     let (mut copied, mut missing_files) = (Vec::new(), Vec::new());
     let mut sources: Vec<&str> = s.project.plugins().flat_map(|plugin| plugin.files()).map(String::as_str).collect();
@@ -548,7 +543,7 @@ fn export_data(s: &mut Session, p: &Value) -> Result<Value> {
     sources.dedup();
     for source in sources {
         let name = Path::new(source).file_name().and_then(|n| n.to_str()).unwrap_or("sample.wav");
-        let target = (1..1000).map(|n| if n == 1 { dir.join(name) } else { dir.join(format!("{n}_{name}")) }).find(|t| !t.exists());
+        let target = (1..1000).map(|n| if n == 1 { dir.join(name) } else { dir.join(format!("{n}_{name}")) }).find(|t| crate::recording::is_free(t));
         // (Only a file is copied: a device of that name would never end.)
         match target.filter(|_| Path::new(source).is_file()).map(|t| std::fs::copy(source, &t).map(|_| t)) {
             Some(Ok(t)) => copied.push(t.to_string_lossy().into_owned()),
@@ -790,6 +785,7 @@ fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
     if replaced && !replace {
         return Err(refused(&name));
     }
+    s.may_write(&file)?;
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", file.display()));
     std::fs::create_dir_all(&dir).map_err(io)?;
     // What the plugins' own editors changed since they loaded, as Save keeps it, in a copy: the

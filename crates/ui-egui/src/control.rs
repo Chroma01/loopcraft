@@ -5,6 +5,7 @@
 //! | Method | Params | Result |
 //! |---|---|---|
 //! | `engine.execute` | `command`, `params?` | the command's result |
+//! | `engine.actWithin` | `command`, `params?`, `read_roots`, `write_roots` | as `engine.execute`, the files it reads by a preset's name and all it writes held to those folders |
 //! | `engine.executeWithin` | `command`, `params?`, `read_roots` | as `engine.execute`, the files a named preset reads held to those folders |
 //! | `engine.commands` | | every command: id, label, menu, shortcut, params |
 //! | `engine.inspect` | | project, selection, transport, view, file state, meters |
@@ -21,7 +22,7 @@
 //! | `ui.find` | `name`, `role?`, `within?`, `index?` | the control's description from the access tree |
 //! | `ui.dock.apply` | `action` | the panels the action closed |
 //! | `ui.dialog.set`, `ui.dialog.confirm`, `ui.dialog.cancel` | `dialog` (`top` or an id), `field`/`value`, `choice?` | |
-//! | `ui.actWithin` | `method` (one of the `ui.*` above), `params?`, `write_roots` | as that method; while its input plays, saving, applying audio edits and answering for a recovery copy are held to those folders |
+//! | `ui.actWithin` | `method` (one of the `ui.*` above), `params?`, `write_roots` | as that method; the files written while its input plays, and by what then waits for a chooser, a question or a render, are held to those folders; recovery copies are left to the user |
 //! | `ui.pick` | one of `files`, `folder`, `save`, `cancel` | answers the open file chooser |
 //! | `ui.screenshot` | `path?`, `region?` | a PNG of the window, written to `path` or inlined as base64 |
 //! | `harness.advance` | `seconds` (up to 60) | plays that much of the song into nothing, and renders that much of each background job a frame is the clock of: `tick`, `playing` |
@@ -86,8 +87,6 @@ use craft::ui::runtime::windows::WindowHost;
 use egui::{Modifiers, ViewportId};
 use serde_json::{Value, json};
 
-use std::path::PathBuf;
-
 use craft_mcp::roots::Roots;
 
 use crate::LoopcraftApp;
@@ -137,9 +136,8 @@ fn write_roots(request: &ControlRequest) -> Result<Option<Roots>, String> {
     if request.method != ACT_WITHIN {
         return Ok(None);
     }
-    let folders = request.params["write_roots"].as_array().ok_or("'write_roots' is required")?;
-    let folders: Option<Vec<PathBuf>> = folders.iter().map(|folder| folder.as_str().map(PathBuf::from)).collect();
-    Roots::new(&[], &folders.ok_or("'write_roots' must be paths")?).map(Some).map_err(|e| e.to_string())
+    let folders = loopcraft_engine::folders(&request.params, "write_roots")?;
+    Roots::new(&[], &folders).map(Some).map_err(|e| e.to_string())
 }
 
 /// Whether `request` starts now: input is held to its own write roots and to no others, so it waits

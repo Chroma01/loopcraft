@@ -525,7 +525,7 @@ fn remove_backup(path: &Path) -> std::io::Result<()> {
 
 /// `path` as the file system names it, as far as it is there: the rest, not there yet, as spelled. A
 /// link to a file not there yet stands for that file, which a write through it creates.
-fn real(path: &Path) -> PathBuf {
+pub(crate) fn real(path: &Path) -> PathBuf {
     let mut path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     for _ in 0..40 {
         let Ok(to) = std::fs::read_link(&path) else { break };

@@ -428,14 +428,28 @@ fn shown_in_panels(a: &Project, b: &Project) -> (bool, bool) {
 
 type HistoryStep = (Arc<Project>, &'static str, bool, Arc<patterns::PatternIds>);
 
+/// The folders that the control request `p` lists under `key`.
+pub fn folders(p: &Value, key: &str) -> std::result::Result<Vec<std::path::PathBuf>, String> {
+    let listed = p.get(key).and_then(Value::as_array).ok_or_else(|| format!("'{key}' is required"))?;
+    let folders: Option<_> = listed.iter().map(|folder| folder.as_str().map(Into::into)).collect();
+    folders.ok_or_else(|| format!("'{key}' must be paths"))
+}
+
+/// An error where `roots` are given and `path` is outside their write roots.
+pub(crate) fn within(roots: Option<&Roots>, path: &std::path::Path) -> Result<()> {
+    roots.map_or(Ok(()), |roots| roots.check(path, Access::Write).map(drop).map_err(|e| Error::BadParam(e.to_string())))
+}
+
 pub struct Session {
     /// Checked at dispatch so that a script cannot bypass its caller's restrictions.
     command_guard: Option<Box<dyn Fn(&str, &Value) -> Result<()> + Send + Sync>>,
     /// The folders an agent may read from, for the files a command finds by a name (a preset and
     /// what it plays) instead of being given: they are checked where they are opened.
     pub(crate) read_roots: Option<Roots>,
-    /// The folders an agent may write to, while the app takes in clicks and keys it sent.
+    /// The folders an agent may write to: every file a command writes is checked ([`Self::may_write`]).
     write_roots: Option<Roots>,
+    /// Those in force when the command ran that has audio recorded: the take can begin much later.
+    take_roots: Option<Roots>,
     pub project: Arc<Project>,
     /// Earlier states, oldest first, each with the label of the command that left it and whether
     /// that step put playlist tracks elsewhere: an undo or redo of such a step disarms the armed
@@ -567,6 +581,7 @@ impl Session {
             command_guard: None,
             read_roots: None,
             write_roots: None,
+            take_roots: None,
             renderer: Arc::new(Mutex::new(Renderer::new(project.clone(), bank.clone(), DEFAULT_SAMPLE_RATE))),
             project,
             pattern_ids: Arc::default(),
@@ -995,8 +1010,9 @@ impl Session {
         self
     }
 
-    /// Holds a project that is saved, and audio edits that are applied, to the write roots of
-    /// `roots`, and leaves recovery copies to the user, until it is called again.
+    /// Holds the files that commands write to the write roots of `roots`, and leaves recovery copies
+    /// to the user, until it is called again. What LoopCraft keeps for itself (preferences, backups)
+    /// is written all the same.
     pub fn hold_writes_to(&mut self, roots: Option<Roots>) {
         self.write_roots = roots;
     }
@@ -1006,24 +1022,49 @@ impl Session {
         self.write_roots.as_ref()
     }
 
-    /// An error where [`Self::hold_writes_to`] keeps commands from writing to `path`.
+    /// Whether a command may write to `path`: not over a recovery copy, nor where
+    /// [`Self::hold_writes_to`] keeps it from.
     pub(crate) fn may_write(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
-        let Some(roots) = &self.write_roots else { return Ok(()) };
-        roots.check(path.as_ref(), Access::Write).map(drop).map_err(|e| Error::BadParam(e.to_string()))
+        let path = path.as_ref();
+        if autosave::is_recovery_file(path) {
+            let path = path.display();
+            return Err(Error::BadParam(format!(
+                "{path} is kept for a recovery copy, which goes once its work is recovered or discarded: choose another name"
+            )));
+        }
+        within(self.write_roots.as_ref(), path)
+    }
+
+    /// Whether the song plays with audio recording armed.
+    fn records_audio(&self) -> bool {
+        self.live.armed && self.record_audio && self.with_renderer(|r| r.playing)
+    }
+
+    /// The write roots for a take that begins now: those of the command that has it recorded.
+    pub(crate) fn recording_roots(&self) -> Option<&Roots> {
+        if self.records_audio() { &self.take_roots } else { &self.write_roots }.as_ref()
     }
 
     /// An error where [`Self::hold_writes_to`] leaves recovery copies to the user.
     pub(crate) fn may_answer_recovery(&self) -> Result<()> {
         match self.write_roots {
-            Some(_) => Err(Error::BadParam("recovery copies are outside the agent's file grants: only the user can recover or discard one".into())),
+            Some(_) => Err(Error::BadParam("recovery copies are outside the agent's file grants: only the user can open, recover or discard one".into())),
             None => Ok(()),
         }
     }
 
-    /// Holds the files a named preset reads to `roots`.
-    pub fn with_read_roots(mut self, roots: Roots) -> Self {
-        self.read_roots = Some(roots);
+    /// Holds the files that commands find or name themselves to `roots`: those they read and those they write.
+    pub fn with_roots(mut self, roots: Roots) -> Self {
+        (self.read_roots, self.write_roots) = (Some(roots.clone()), Some(roots));
         self
+    }
+
+    /// What `run` answers with these roots in force, and no longer.
+    pub(crate) fn held_to<T>(&mut self, read: Option<Roots>, write: Option<Roots>, run: impl FnOnce(&mut Self) -> T) -> T {
+        let own = (std::mem::replace(&mut self.read_roots, read), std::mem::replace(&mut self.write_roots, write));
+        let answer = run(self);
+        (self.read_roots, self.write_roots) = own;
+        answer
     }
 
     /// Runs a command by id. A failed command leaves the project untouched. Pass `"drag": "<key>"`
@@ -1032,7 +1073,11 @@ impl Session {
         if let Some(check) = &self.command_guard {
             check(id, params)?;
         }
+        let recorded = self.records_audio();
         let result = self.run(id, params);
+        if !recorded && self.records_audio() {
+            self.take_roots = self.write_roots.clone();
+        }
         if result.is_ok() {
             controllers::tweaked(self, id, params);
         }
@@ -1174,16 +1219,18 @@ impl Session {
         result.map(|value| with_warnings(value, failed))
     }
 
-    /// The engine half of the control protocol (`engine.execute`, `engine.executeWithin`,
-    /// `engine.commands`, `engine.inspect`), shared by the running app and the headless MCP server. `None` when
+    /// The engine half of the control protocol (`engine.execute`, `engine.actWithin`,
+    /// `engine.executeWithin`, `engine.commands`, `engine.inspect`), shared by the running app and the headless MCP server. `None` when
     /// `method` isn't an engine method.
     pub fn control(&mut self, method: &str, p: &Value) -> Option<std::result::Result<Value, String>> {
         // A host with no frames of its own (the headless MCP server) carries its jobs on here.
         self.poll_jobs();
         Some(match method {
             "engine.execute" => self.execute_request(p),
-            // The bridge's `engine.execute` for a command that names a preset, which this process
-            // looks up and reads: an app that does not know the method refuses, rather than reads unchecked.
+            // The bridge's `engine.execute`: this process finds and names files that the bridge cannot
+            // know of. An app that does not know the method refuses, rather than runs unchecked.
+            "engine.actWithin" => self.act_within(p),
+            // An earlier bridge's, for a command that names a preset.
             "engine.executeWithin" => self.execute_within(p),
             "engine.commands" => Ok(COMMANDS
                 .iter()
@@ -1199,18 +1246,20 @@ impl Session {
         self.execute(command, p.get("params").unwrap_or(&json!({}))).map_err(|e| e.to_string())
     }
 
+    /// [`Session::execute_request`] with the request's `read_roots` and `write_roots` in force while it runs.
+    fn act_within(&mut self, p: &Value) -> std::result::Result<Value, String> {
+        let roots = Roots::new(&folders(p, "read_roots")?, &folders(p, "write_roots")?).map_err(|e| e.to_string())?;
+        self.held_to(Some(roots.clone()), Some(roots), |s| s.execute_request(p))
+    }
+
     /// [`Session::execute_request`] with the request's `read_roots` in force while it runs.
     fn execute_within(&mut self, p: &Value) -> std::result::Result<Value, String> {
-        let folders = p.get("read_roots").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
-        let folders: Vec<std::path::PathBuf> = folders.map(Into::into).collect();
+        let folders = folders(p, "read_roots")?;
         if folders.is_empty() {
             return Err("'read_roots' is required".into());
         }
         let roots = Roots::new(&folders, &[]).map_err(|e| e.to_string())?;
-        let own = self.read_roots.replace(roots);
-        let reply = self.execute_request(p);
-        self.read_roots = own;
-        reply
+        self.held_to(Some(roots), self.write_roots.clone(), |s| s.execute_request(p))
     }
 
     /// Why a requested half speed is temporarily inactive, if it is.
@@ -1262,6 +1311,8 @@ mod tests;
 mod tests_audioedit;
 #[cfg(test)]
 mod tests_extras;
+#[cfg(test)]
+mod tests_grants;
 #[cfg(test)]
 mod tests_jobs;
 #[cfg(test)]

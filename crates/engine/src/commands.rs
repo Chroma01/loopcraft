@@ -542,6 +542,11 @@ pub(crate) fn path_of(p: &Value) -> Result<&str> {
 
 fn file_open(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
+    // A recovery copy goes once its work is recovered or discarded: it opens untitled.
+    let recovery = crate::autosave::is_recovery_file(std::path::Path::new(path));
+    if recovery {
+        s.may_answer_recovery()?;
+    }
     // A package opens as File ▸ Open zipped loop package does: untitled, so not a recent project.
     // A project saved under a `.zip` name is JSON: only a file that starts as a zip is a package.
     let mut magic = [0; 2];
@@ -556,8 +561,6 @@ fn file_open(s: &mut Session, p: &Value) -> Result<Value> {
     // Saving over a newer file would lose what this version left out of it: it opens untitled, so
     // a save asks where to.
     let newer = project.version > loopcraft_project::VERSION || project.read_in_part.is_some();
-    // So does a recovery copy, which goes once its work is recovered or discarded.
-    let recovery = crate::autosave::is_recovery_file(path);
     let mut warnings = if recovery { s.open_recovery_file(project) } else { s.replace_project(project, (!newer).then(|| path.to_string())) };
     if newer {
         warnings.push("it opens untitled, so that saving does not replace the newer file".into());
@@ -585,9 +588,6 @@ fn save_path(s: &Session, p: &Value) -> Result<String> {
     };
     if std::path::Path::new(&path).extension().is_none() {
         path = format!("{path}.{PROJECT_EXTENSION}");
-    }
-    if crate::autosave::is_recovery_file(&path) {
-        return Err(Error::BadParam(format!("{path} is kept for a recovery copy, which goes once its work is recovered or discarded: choose another name")));
     }
     s.may_write(&path)?;
     Ok(path)

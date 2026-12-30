@@ -23,7 +23,7 @@ use egui::Ui;
 use loopcraft_engine::{self as engine, library, workspace::Backup};
 use serde_json::{Value, json};
 
-use crate::dialogs::Then;
+use crate::dialogs::{Then, Waiting};
 use crate::{FileDialog, LoopcraftApp};
 
 /// The recovery intervals on offer, in seconds.
@@ -36,6 +36,8 @@ pub(crate) struct State {
     /// When the list was read; `None` before the first read.
     read: Option<f64>,
     list: Arc<Vec<Backup>>,
+    /// The chooser for the backup folder that is up.
+    choosing: Option<Waiting<()>>,
 }
 
 /// Rows keyed by position.
@@ -59,6 +61,9 @@ struct Asks {
     commands: Vec<(&'static str, Value)>,
     reveal: Option<PathBuf>,
     add_folder: bool,
+    /// The chooser for the backup folder came up, or was answered.
+    choosing: bool,
+    chosen: Option<String>,
     restore: Option<String>,
 }
 
@@ -177,9 +182,7 @@ pub(crate) fn body(app: &mut LoopcraftApp, ui: &mut Ui) {
                 .browse_tooltip("Keep the backups in another folder")
                 .automation_key("files.backup")
                 .show(ui);
-            if let Some(path) = row.picked {
-                ask.commands.push(("options.set", json!({"backup_folder": path})));
-            }
+            (ask.choosing, ask.chosen) = (row.browsing.is_some(), row.picked);
             match row.action {
                 Some(PathAction::Open) => ask.reveal = backup.clone(),
                 Some(PathAction::Reset) => ask.commands.push(("options.set", json!({"backup_folder": ""}))),
@@ -275,6 +278,14 @@ pub(crate) fn body(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
     });
 
+    if ask.choosing {
+        app.file_settings.choosing = Some(Waiting::new(app, ()));
+    }
+    if let Some(folder) = ask.chosen
+        && let Some(waiting) = app.file_settings.choosing.take()
+    {
+        waiting.run(app, |app, ()| _ = app.exec("options.set", json!({"backup_folder": folder})));
+    }
     for (id, params) in ask.commands {
         app.exec(id, params);
     }

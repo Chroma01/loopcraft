@@ -20,11 +20,15 @@ serves the Model Context Protocol on stdio with a headless session. Tools: `exec
 Both root options are required. Give the server the smallest input and output folders it needs.
 Use an explicit path to save. Run scripts in the headless session so that each command can be
 checked against the same grants. The bridge cannot enforce those checks inside an app script.
-A preset named over the bridge is looked up by the app, which holds the files it reads to the read
-roots; an app too old to do so refuses the command.
-Clicks and keys sent over the bridge are held to the write roots too when they save the project or
-apply audio edits, and recovered work is left for the user to recover or discard; an app too old to
-do so refuses them. While they play, the same holds for what the user does.
+Commands also write files that they name themselves, such as edited audio in `recordings/` beside
+the project. These are held to the write roots like the files you name, so save the project inside a
+write root first. Files kept in the user data folder (presets, templates, scripts) are refused, and
+recovery copies are left for the user to open, recover or discard. LoopCraft's own preferences and
+backups are still written; `backup_folder` can only be set to a folder in a write root.
+Over the bridge the app does these checks, for clicks and keys as well, and holds the files that a
+named preset reads to the read roots; an app too old to do so refuses the request. While clicks and
+keys play, the same holds for what the user does. What waits for a file chooser, a question or a
+render keeps the roots it was asked for under.
 
 To drive the real window, start the app with a control port and bridge to it:
 

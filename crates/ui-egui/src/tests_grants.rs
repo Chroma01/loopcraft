@@ -4,7 +4,9 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
+use craft::host::{Files as _, Picked, ScriptedFiles};
 use craft_mcp::roots::Roots;
 use egui_kittest::kittest::Queryable as _;
 use loopcraft_automation::Backend;
@@ -157,6 +159,148 @@ fn a_file_chosen_outside_the_write_root_is_not_written_for_an_agent() {
         assert_eq!(file.exists(), file != song, "{}", rig.borrow().app().status);
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The user, or whoever answers, takes longer than the click that brought the chooser up.
+#[test]
+fn a_chooser_that_is_answered_late_is_held_to_the_write_root_it_was_opened_under() {
+    let export = |agent: &mut Scoped| {
+        agent.call("ui.key", &json!({"key": "R", "ctrl": true})).unwrap();
+        agent.call("ui.click", &json!({"id": "export.go"})).unwrap();
+    };
+    let save = |agent: &mut Scoped| _ = agent.call("ui.key", &json!({"key": "S", "ctrl": true})).unwrap();
+    let ways: [(&str, &str, &dyn Fn(&mut Scoped)); 2] = [("Save", "song.loopproj", &save), ("Export", "song.wav", &export)];
+    for (way, name, ask) in ways {
+        for by_agent in [true, false] {
+            for granted in [true, false] {
+                let case = format!("{way}, by the agent: {by_agent}, granted: {granted}");
+                let dir = sandbox("grants-late");
+                let inside = dir.join("inside");
+                std::fs::create_dir_all(&inside).unwrap();
+                let mut session = Session::default();
+                session.execute("note.add", &json!({"key": 60, "start": 0})).unwrap();
+                let (rig, mut agent) = agent(session, &inside);
+                let files = Arc::new(ScriptedFiles::held());
+                rig.borrow_mut().h.state_mut().attach_files(files.clone());
+                if by_agent {
+                    ask(&mut agent);
+                } else {
+                    let folder = [dir.clone()];
+                    ask(&mut Scoped::new(Box::new(App(rig.clone())), Roots::required(&folder, &folder).unwrap(), &folder, &folder).unwrap());
+                }
+                let mut rig = rig.borrow_mut();
+                rig.frames(20);
+                assert!(files.pending_pick().is_some() && rig.app().session.write_roots().is_none(), "{case}: {}", rig.app().status);
+                let file = if granted { inside.join(name) } else { dir.join(name) };
+                let before = contents(&dir);
+                files.answer_next(Picked::Saved { path: file.clone(), file_type: Some(0) }).unwrap();
+                rig.frames(5);
+                while !rig.app().session.jobs().is_empty() {
+                    rig.frames(1);
+                }
+                rig.frames(5);
+                let written = granted || !by_agent;
+                assert_eq!(file.exists(), written, "{case}: {}", rig.app().status);
+                assert_eq!(contents(&dir) != before, written, "{case}");
+                assert_eq!(rig.app().status.contains("outside the write root"), !written, "{case}: {}", rig.app().status);
+                assert!(rig.app().session.write_roots().is_none(), "{case}");
+                drop(rig);
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn a_backup_folder_that_is_chosen_late_is_held_to_the_write_root() {
+    let dir = sandbox("grants-backups");
+    let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let (rig, mut agent) = agent(Session::default(), &inside);
+    let files = Arc::new(ScriptedFiles::held());
+    rig.borrow_mut().h.state_mut().attach_files(files.clone());
+    execute(&mut agent, "options.files", json!({"open": true}));
+    for (folder, by_agent, set) in [(&outside, true, None), (&inside, true, Some(&inside)), (&outside, false, Some(&outside))] {
+        if by_agent {
+            agent.call("ui.click", &json!({"id": "files.backup.browse"})).unwrap();
+        } else {
+            rig.borrow_mut().click("files.backup.browse");
+        }
+        rig.borrow_mut().frames(20);
+        files.answer_next(Picked::Paths(vec![folder.clone()])).unwrap();
+        rig.borrow_mut().frames(5);
+        let expected = set.map_or(String::new(), |folder| folder.to_str().unwrap().to_owned());
+        assert_eq!(rig.borrow().app().session.prefs().workspace.backup_folder, expected, "{}", rig.borrow().app().status);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A command waits for an answer or for renders to end: the zip it opens is unpacked beside it. It
+/// is held where the agent asked for it, and where the agent answers for the user.
+#[test]
+fn a_command_that_waits_is_held_to_the_write_root_it_was_asked_for_under() {
+    let answers = ["confirm.wait", "confirm.canceljob", "confirm.dontSave", "confirm.save"];
+    // Whether the agent asks and answers, and whether the zip is in the write root.
+    let ways = [(true, true, true), (true, true, false), (true, false, false), (false, true, false), (false, false, false)];
+    for (answer, (asks, replies, in_root)) in answers.into_iter().flat_map(|answer| ways.map(|way| (answer, way))) {
+        let case = format!("{answer}, the agent asks: {asks}, answers: {replies}, in the root: {in_root}");
+        let granted = in_root || !(asks || replies);
+        let dir = sandbox("grants-waiting");
+        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let zip = if in_root { &inside } else { &outside }.join("other.zip");
+        let pad = loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![vec![0.5; 800]] };
+        std::fs::write(dir.join("pad.wav"), loopcraft_audiofile::encode_wav(&pad, loopcraft_audiofile::WavFormat::Pcm24)).unwrap();
+        let mut session = Session::default();
+        session.view.browser = false;
+        session.execute("channel.add", &json!({"kind": "sampler", "sample": dir.join("pad.wav")})).unwrap();
+        session.execute("file.exportZip", &json!({"path": zip})).unwrap();
+        session.execute("options.set", &json!({"recent_projects": [zip]})).unwrap();
+        session.execute("file.openDemo", &json!({})).unwrap();
+        session.jobs.sliced = true;
+        let renders = matches!(answer, "confirm.wait" | "confirm.canceljob");
+        if renders {
+            session.execute("playlist.addClip", &json!({"start": loopcraft_project::PPQ * 4 * 200})).unwrap();
+            session.execute("file.export", &json!({"path": inside.join("song.wav"), "background": true})).unwrap();
+        }
+        session.dirty = !renders;
+        let (rig, mut agent) = agent(session, &inside);
+        let files = Arc::new(ScriptedFiles::held());
+        rig.borrow_mut().h.state_mut().attach_files(files.clone());
+        let mut click = |by_agent: bool, id: &str| {
+            if by_agent {
+                agent.call("ui.click", &json!({"id": id})).unwrap();
+            } else {
+                rig.borrow_mut().click(id);
+            }
+        };
+        for id in ["menu.file", "menu.file.sub.recent", "menu.file.recent.0"] {
+            click(asks, id);
+        }
+        rig.borrow_mut().frames(20);
+        assert!(rig.borrow().app().session.write_roots().is_none(), "{case}");
+        click(replies, answer);
+        let mut rig = rig.borrow_mut();
+        rig.frames(20);
+        if answer == "confirm.wait" {
+            assert!(rig.app().jobs.after.is_some() && rig.app().session.jobs.busy(), "{case}");
+            rig.h.state_mut().session.cancel_jobs(None).unwrap();
+            rig.frames(5);
+        }
+        if answer == "confirm.save" {
+            files.answer_next(Picked::Saved { path: inside.join("song.loopproj"), file_type: Some(0) }).unwrap();
+            rig.frames(20);
+            assert!(inside.join("song.loopproj").exists(), "{case}: {}", rig.app().status);
+        }
+        let unpacked = zip.with_file_name("other_unpacked").exists();
+        assert_eq!(unpacked, granted, "{case}: {}", rig.app().status);
+        assert_eq!(rig.app().status.contains("outside the write root"), !granted, "{case}: {}", rig.app().status);
+        assert!(rig.app().session.write_roots().is_none(), "{case}");
+        drop(rig);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[test]

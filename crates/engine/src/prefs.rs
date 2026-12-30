@@ -991,6 +991,10 @@ pub(crate) fn set(s: &mut Session, p: &Value) -> Result<Value> {
         let known: Vec<&str> = fields.keys().map(String::as_str).collect();
         return Err(Error::BadParam(format!("unknown setting {}; the settings are {}", unknown.join(", "), known.join(", "))));
     }
+    // Backups are written there from now on.
+    if let Some(folder) = given.get("backup_folder").and_then(Value::as_str).filter(|folder| !folder.is_empty()) {
+        s.may_write(folder)?;
+    }
     // A depth no file is written in is an error, not quietly another one.
     if let Some(bits) = given.get("record_bits").filter(|bits| !RECORD_BITS.iter().any(|ok| bits.as_u64() == Some(u64::from(*ok)))) {
         return Err(Error::BadParam(format!("record_bits {bits} is not one of 16, 24 or 32 (float)")));

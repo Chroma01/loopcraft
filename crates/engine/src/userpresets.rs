@@ -154,6 +154,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let (kind, name) = (plugin.kind, name_of(plugin.kind, p)?);
     let path = file(kind, name)?;
+    s.may_write(&path)?;
     let params = kind.params().iter().enumerate().map(|(i, d)| (d.id.to_string(), plugin.get(i))).collect();
     let pads = if kind == PluginKind::DrumPads { plugin.samples.clone() } else { Vec::new() };
     let saved = Saved { kind, params, sample: if kind.takes_sample() { plugin.sample.clone() } else { String::new() }, samples: pads };
@@ -172,16 +173,17 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"kind": kind.id(), "name": name, "replaced": replaced.is_some()}))
 }
 
-fn delete(_: &mut Session, p: &Value) -> Result<Value> {
+fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = kind_of(p)?;
     let name = own(kind, text(p, "name").unwrap_or_default())?;
     let path = file(kind, &name)?;
+    s.may_write(&path)?;
     std::fs::remove_file(&path).map_err(io(&path))?;
     changed();
     Ok(Value::Null)
 }
 
-fn rename(_: &mut Session, p: &Value) -> Result<Value> {
+fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = kind_of(p)?;
     let from = own(kind, text(p, "from").unwrap_or_default())?;
     let name = name_of(kind, p)?;
@@ -189,6 +191,8 @@ fn rename(_: &mut Session, p: &Value) -> Result<Value> {
         return Err(Error::BadParam(format!("{} already has a preset of yours called '{name}'", kind.label())));
     }
     let (old, new) = (file(kind, &from)?, file(kind, name)?);
+    s.may_write(&old)?;
+    s.may_write(&new)?;
     std::fs::rename(&old, &new).map_err(io(&old))?;
     changed();
     Ok(json!({"kind": kind.id(), "name": name}))
