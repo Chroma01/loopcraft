@@ -878,6 +878,7 @@ impl LoopcraftApp {
         self.now = raw.time.unwrap_or(self.now);
         // Pace native batches before egui receives them. The framework already schedules
         // synthetic control-channel gestures across frames through the window host.
+        let in_sight = self.unpassed_input.is_empty();
         let new = self.take_back_unpassed_input(std::mem::take(&mut raw.events));
         self.typing.read(&new, raw.focused, WindowHost::of(ctx).shell().backend == Backend::Wayland, self.now);
         raw.events = self.pace_input(new);
@@ -898,7 +899,8 @@ impl LoopcraftApp {
         self.gesture_escape = raw.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, .. }))
             && !self.dialogs.shows_modal()
             && !craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Modal);
-        if self.input_waits() {
+        // Without a pass nothing takes it.
+        if in_sight && self.input_waits() {
             ctx.request_repaint();
         }
         self.unpassed_input.clone_from(&raw.events);
@@ -1965,7 +1967,13 @@ impl LoopcraftApp {
         self.unpassed_input.clear();
         let unclaimed = if ctx.text_edit_focused() { Vec::new() } else { craft::ui::runtime::keys::unclaimed_events(ctx) };
         let on = self.session.typing_keyboard;
-        let changes = ctx.input(|i| self.typing.play(on, &i.raw.events, &unclaimed, &self.waiting_input, self.now));
+        let changes = ctx.input(|i| {
+            let pass = typing::Pass { events: &i.raw.events, waiting: &self.waiting_input, focused: i.raw.focused };
+            self.typing.play(on, &pass, &unclaimed, self.now)
+        });
+        if self.typing.waits() || self.input_waits() {
+            ctx.request_repaint();
+        }
         self.play_typed(ctx, changes);
     }
 
