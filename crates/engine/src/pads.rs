@@ -144,6 +144,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn from_folder(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?.to_string();
+    s.may_read(&path)?;
     let io = |e: std::io::Error| Error::Io(format!("{path}: {e}"));
     let audio = |file: &std::path::PathBuf| {
         let ext = file.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase);
@@ -153,6 +154,8 @@ fn from_folder(s: &mut Session, p: &Value) -> Result<Value> {
         .map_err(io)?
         .filter_map(|entry| Some(entry.ok()?.path()))
         .filter(audio)
+        // (A link may lead out of the folder.)
+        .filter(|file| s.may_read(file).is_ok())
         .map(|file| file.to_string_lossy().into_owned())
         .collect();
     if files.is_empty() {

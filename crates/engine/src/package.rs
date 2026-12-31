@@ -358,6 +358,9 @@ pub(crate) fn export(s: &mut Session, p: &Value, format: Format, split: Split) -
     let path = path_of(p)?;
     s.may_write(path)?;
     let o = RenderOptions { format, split, ..RenderOptions::default() }.with(p)?;
+    if o.split == Split::Single {
+        s.may_write_file(path)?;
+    }
     if o.format == Format::Midi {
         if flag(p, "background")? == Some(true) {
             return Err(Error::BadParam("background export requires an audio format".into()));
@@ -498,6 +501,10 @@ fn export_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
             .chars()
             .map(|c| if c.is_alphanumeric() || " -_.".contains(c) { c } else { '_' })
             .collect();
+        if let Err(refused) = s.may_use(sample) {
+            warnings.push(format!("{refused} (left out of the package)"));
+            continue;
+        }
         // The file as it is on disk. A sample that only lives in memory (the web app), or whose
         // file has gone since it was loaded, is written as a float WAV, which loses nothing: the
         // markers it was loaded with go into it as cue points.
@@ -533,7 +540,7 @@ fn export_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
     }
     let bytes = zip::write(&entries).map_err(|e| Error::Io(format!("{path}: {e}")))?;
     check_package_size(bytes.len() as u64, limit).map_err(|e| Error::Io(format!("{path}: {e}")))?;
-    s.may_write(&path)?;
+    s.may_write_file(&path)?;
     // Atomic: a failed export never truncates an existing package.
     craft_atomic::atomic_write(std::path::Path::new(&path), &bytes).map_err(|e| Error::Io(format!("{path}: {e}")))?;
     Ok(json!({"path": path, "samples": entries.len() - 1, "bytes": bytes.len(), "warnings": warnings}))
@@ -562,6 +569,7 @@ fn read_package(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
 pub(crate) fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
     let path = path_of(p)?;
     let io = |e: &dyn std::fmt::Display| Error::Io(format!("{path}: {e}"));
+    s.may_read(path)?;
     let bytes = read_package(Path::new(path), limit).map_err(|e| io(&e))?;
     let mut archive = zip::open_validated(&bytes).map_err(|e| io(&e))?;
     let json = archive.read(PROJECT_ENTRY).map_err(|e| io(&e))?.ok_or_else(|| io(&format_args!("not a LoopCraft package (no {PROJECT_ENTRY} inside)")))?;

@@ -62,7 +62,7 @@ impl Backend for Scoped {
             return self.backend.call("engine.actWithin", &held);
         }
         if method.starts_with("ui.") && !matches!(method, "ui.widgets" | "ui.screenshot") {
-            let held = json!({"method": method, "params": params, "write_roots": listed(&self.write)?});
+            let held = json!({"method": method, "params": params, "read_roots": listed(&self.read)?, "write_roots": listed(&self.write)?});
             return self.backend.call("ui.actWithin", &held);
         }
         self.backend.call(method, params)
@@ -190,7 +190,7 @@ mod tests {
                     let mut agent: Box<dyn Backend> = if bridged {
                         Box::new(Scoped::new(Box::new(Headless(Session::default())), roots, &from, &to).unwrap())
                     } else {
-                        let session = Session::default().with_roots(roots);
+                        let session = Session::default().with_grants(roots);
                         Box::new(Headless(session.with_command_guard(move |id, params| check(&guard, id, params).map_err(loopcraft_engine::Error::BadParam))))
                     };
                     let mut run = |command: &str, params: Value| agent.call("engine.execute", &json!({"command": command, "params": params}));
@@ -235,7 +235,7 @@ mod tests {
         for tool in crate::tools().iter().filter(|tool| tool.method.starts_with("ui.")) {
             let sent = scoped.call(tool.method, &params).unwrap();
             let looks = matches!(tool.name, "ui_widgets" | "ui_screenshot");
-            let held = json!(["ui.actWithin", {"method": tool.method, "params": params, "write_roots": folder}]);
+            let held = json!(["ui.actWithin", {"method": tool.method, "params": params, "read_roots": folder, "write_roots": folder}]);
             assert_eq!(sent, if looks { json!([tool.method, params]) } else { held }, "{}", tool.name);
         }
         for request in [json!({"command": "audio.commit", "params": {}}), json!({"command": "audio.commit"})] {
@@ -253,6 +253,47 @@ mod tests {
         assert_eq!(sent, json!(["ui.screenshot", {"path": folder[0].join("shot.png")}]));
         let sent = scoped.call("engine.execute", &json!({"command": "audio.batch", "params": {"folder": "a", "out": "b", "ops": ["mono"]}})).unwrap();
         assert_eq!(sent[1]["params"], json!({"folder": folder[0].join("a"), "out": folder[0].join("b"), "ops": ["mono"]}));
+    }
+
+    /// A project in the read root can name files anywhere: they do not get into what is written.
+    #[test]
+    fn a_project_brings_in_no_file_from_outside_the_read_root() {
+        loopcraft_engine::scope::isolate();
+        let dir = std::env::temp_dir().join(format!("loopcraft-automation-{}-read-grants", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (read, write, other) = (dir.join("read"), dir.join("write"), dir.join("other"));
+        let mut user = Session::default();
+        for folder in [&read, &write, &other] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        for (folder, name) in [(&read, "near.wav"), (&other, "far.wav")] {
+            std::fs::write(folder.join(name), silent_wav()).unwrap();
+            user.execute("channel.add", &json!({"kind": "sampler", "sample": folder.join(name)})).unwrap();
+        }
+        let song = read.join("song.loopproj");
+        user.execute("file.save", &json!({"path": song})).unwrap();
+        let (from, to) = ([read.clone()], [write.clone()]);
+        let roots = Roots::required(&from, &to).unwrap();
+        let guard = roots.clone();
+        let headless = Session::default().with_grants(roots.clone());
+        let headless = headless.with_command_guard(move |id, params| check(&guard, id, params).map_err(loopcraft_engine::Error::BadParam));
+        // Over the bridge, once in the project the agent opens, and once in the one the user has open.
+        let bridge = |app: Session| Scoped::new(Box::new(Headless(app)), roots.clone(), &from, &to).unwrap();
+        let backends: [(&str, Box<dyn Backend>); 3] =
+            [("headless", Box::new(Headless(headless))), ("bridge", Box::new(bridge(Session::default()))), ("open", Box::new(bridge(user)))];
+        for (name, mut agent) in backends {
+            let mut run = |command: &str, params: Value| agent.call("engine.execute", &json!({"command": command, "params": params})).unwrap();
+            if name != "open" {
+                let opened = run("file.open", json!({"path": song}));
+                assert!(opened["warnings"].to_string().contains("far.wav is outside the read roots"), "{name}: {opened}");
+            }
+            let data = write.join(name);
+            let copied = run("file.exportData", json!({"path": data}));
+            assert_eq!(copied, json!({"copied": [data.join("near.wav")], "missing": [other.join("far.wav")]}), "{name}");
+            let zipped = run("file.exportZip", json!({"path": write.join(format!("{name}.zip"))}));
+            assert!(zipped["samples"] == 1 && zipped["warnings"].to_string().contains("far.wav is outside the read roots"), "{name}: {zipped}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -279,7 +320,7 @@ mod tests {
         let bridge = |folder: &PathBuf| {
             let mut app = Session::default();
             app.execute("channel.add", &json!({"kind": "sampler", "sample": read.join("a.wav")})).unwrap();
-            Scoped::new(Box::new(Headless(app)), grants(folder), std::slice::from_ref(folder), &[]).unwrap()
+            Scoped::new(Box::new(Headless(app)), grants(folder), std::slice::from_ref(folder), std::slice::from_ref(folder)).unwrap()
         };
         let run = |backend: &mut Scoped, command: &str, params: Value| backend.call("engine.execute", &json!({"command": command, "params": params}));
         let (mut near, mut elsewhere) = (bridge(&read), bridge(&other));
@@ -303,7 +344,7 @@ mod tests {
         run(&mut elsewhere, "mixer.addEffect", json!({"insert": 1, "kind": "delay", "preset": "Slapback"})).unwrap();
 
         // A headless session holds the same commands to its own grants.
-        let mut headless = Session::default().with_roots(grants(&other));
+        let mut headless = Session::default().with_grants(grants(&other));
         assert!(headless.execute("mixer.addEffect", &json!({"insert": 1, "kind": "reverb", "preset": "Mine"})).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

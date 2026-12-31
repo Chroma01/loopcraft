@@ -84,7 +84,11 @@ fn dispatch(command: Command, out: &mut dyn Write, err: &mut dyn Write) -> Resul
 
 /// The session a subcommand works on: `--demo`, a project file, or a new project.
 fn open(source: &SourceArgs, err: &mut dyn Write) -> Result<Session, CliError> {
-    let mut session = Session::default();
+    open_in(Session::default(), source, err)
+}
+
+/// `session` with the demo or the project that `source` names, opened as its commands open one.
+fn open_in(mut session: Session, source: &SourceArgs, err: &mut dyn Write) -> Result<Session, CliError> {
     if let Some(name) = &source.demo {
         session.execute("file.openDemo", &json!({"name": name}))?;
     } else if let Some(path) = &source.project {
@@ -295,6 +299,12 @@ fn convert_notes(args: &ConvertArgs, (input, output): (Kind, Kind), out: &mut dy
     Ok(())
 }
 
+/// A session whose commands read and write inside `roots` only.
+fn restricted(roots: craft_mcp::roots::Roots) -> Session {
+    let grants = roots.clone();
+    Session::default().with_grants(grants).with_command_guard(move |id, params| access::check(&roots, id, params).map_err(loopcraft_engine::Error::BadParam))
+}
+
 fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
     let roots = craft_mcp::roots::Roots::required(&args.automation_read_root, &args.automation_write_root).map_err(|e| CliError::Remote(e.to_string()))?;
     if let Some(path) = &args.source.project {
@@ -309,8 +319,8 @@ fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
             Box::new(scoped.map_err(|e| CliError::Remote(e.to_string()))?)
         }
         None => {
-            let session = open(&args.source, err)?.with_roots(roots.clone());
-            Box::new(Headless(session.with_command_guard(move |id, params| access::check(&roots, id, params).map_err(loopcraft_engine::Error::BadParam))))
+            // Held from the start: opening the project writes files too.
+            Box::new(Headless(open_in(restricted(roots), &args.source, err)?))
         }
     };
     serve(backend.as_mut(), BufReader::new(std::io::stdin()), std::io::stdout()).map_err(CliError::Serve)

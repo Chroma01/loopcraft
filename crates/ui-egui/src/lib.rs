@@ -2045,10 +2045,9 @@ impl LoopcraftApp {
             self.recording_move = r.take_recording_move();
             r.take_record()
         });
-        // The song passed a record marker: recording starts there.
         if record && !self.session.live.armed {
-            // Only arms: a stop marker may have stopped the song since, and it stays stopped.
-            self.exec("transport.record", json!({"on": true, "play": false}));
+            // (Arming answers with nothing to show, and cannot fail.)
+            let _ = self.session.record_at_marker();
         }
         self.load_meter.sample(self.now, self.heard.load.average);
         let playing = self.heard.playing;
@@ -2775,6 +2774,26 @@ mod tests {
         app.exec("transport.stop", json!({}));
         app.begin_frame(&egui::Context::default());
         assert!(!app.session.live.armed && !app.recording, "Stop disarmed Record and the passed marker did not arm it again");
+    }
+
+    #[test]
+    fn a_take_that_a_record_marker_begins_is_held_as_what_played_the_song_was() {
+        for held in [true, false] {
+            let (mut app, _) = app("record-marker-held");
+            let write = std::env::temp_dir();
+            app.exec("options.recordAudio", json!({"on": true}));
+            app.exec("transport.mode", json!({"mode": "song"}));
+            app.exec("playlist.addClip", json!({"start": 0}));
+            app.exec("marker.add", json!({"tick": 96, "kind": "record"}));
+            let nowhere = craft_mcp::roots::Roots::new(&[write], &[]).unwrap();
+            app.session.hold_to(held.then_some(nowhere));
+            app.exec("transport.play", json!({}));
+            app.session.hold_to(None);
+            app.session.with_renderer(|r| r.render(&mut vec![0.0; 96000 * 2]));
+            app.begin_frame(&egui::Context::default());
+            assert!(app.session.live.armed);
+            assert_eq!(app.session.take_file().is_err(), held);
+        }
     }
 
     #[test]

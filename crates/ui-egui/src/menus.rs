@@ -240,8 +240,10 @@ fn apply(app: &mut LoopcraftApp, ui: &Ui, chosen: Chosen) {
         Chosen::AddInstalled(plugin) => drop(app.exec("plugin.addInstalled", json!({"plugin": plugin}))),
         Chosen::ScriptsFolder => match loopcraft_engine::scripts::folder()
             .map_err(|e| e.to_string())
-            .and_then(|folder| std::fs::create_dir_all(&folder).map(|()| folder).map_err(|e| e.to_string()))
-        {
+            // (An agent opens the folder if it is there.)
+            .and_then(
+                |folder| if app.session.grants().is_some() { Ok(folder) } else { std::fs::create_dir_all(&folder).map(|()| folder).map_err(|e| e.to_string()) },
+            ) {
             Ok(folder) => crate::jobs::reveal(app, ui, &folder),
             Err(why) => app.status = why,
         },

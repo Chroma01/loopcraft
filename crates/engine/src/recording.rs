@@ -42,7 +42,7 @@
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
-use craft_mcp::roots::Roots;
+use craft_mcp::roots::{Access, Roots};
 use loopcraft_audio::song_secs;
 use loopcraft_audiofile::{WavFormat, mark_wav, try_encode_wav};
 use loopcraft_dsp::AudioBuffer;
@@ -153,8 +153,8 @@ pub struct TakeFile {
     limit: u64,
     /// The longest take, in seconds at the output's rate.
     longest: f64,
-    /// The write roots it was begun under. It is kept in another folder only if that is in them.
-    write_roots: Option<Roots>,
+    /// The grants it was begun under. It is kept in another folder only if they let it be written there.
+    grants: Option<Roots>,
     /// What went wrong writing it, or that it reached its longest: what came before is kept.
     trouble: Option<String>,
     /// Why the file's length could not be told after a write failed: reading it back says so.
@@ -316,7 +316,7 @@ impl TakeFile {
             samples: 0,
             limit: 0,
             longest,
-            write_roots: None,
+            grants: None,
             trouble: None,
             unmeasured: None,
             cut: false,
@@ -823,7 +823,7 @@ impl Session {
     /// by now and not in the write roots the take was begun under.
     fn take_dir(&self, capture: Option<&TakeFile>) -> Result<PathBuf> {
         let dir = self.recordings_dir();
-        let begun_in = capture.filter(|capture| dir.as_ref().is_ok_and(|dir| crate::within(capture.write_roots.as_ref(), dir).is_err()));
+        let begun_in = capture.filter(|capture| dir.as_ref().is_ok_and(|dir| crate::granted(capture.grants.as_ref(), dir, Access::Write).is_err()));
         begun_in.and_then(|capture| capture.path.parent()).map_or(dir, |dir| Ok(dir.to_path_buf()))
     }
 
@@ -842,7 +842,8 @@ impl Session {
     /// recorded instead, each pass the part of it the pass is, and keeps it. None of its audio is
     /// written, so nothing the disk refuses can cost the take; the result's `notice` says so.
     pub fn commit_captured_take(&mut self, audio: AudioBuffer, start_tick: u32, take: &Take, capture: &mut TakeFile) -> Result<Value> {
-        self.commit_take_from(audio, start_tick, take, Some(capture))
+        // (Whoever's command runs as it ends, the take is kept as it was begun.)
+        self.held_to(capture.grants.clone(), |s| s.commit_take_from(audio, start_tick, take, Some(capture)))
     }
 
     fn commit_take_from(&mut self, mut audio: AudioBuffer, start_tick: u32, take: &Take, capture: Option<&mut TakeFile>) -> Result<Value> {
@@ -1112,11 +1113,11 @@ impl Session {
     /// A take to capture into ([`TakeFile`]): an unfinished one in the recordings folder, made
     /// when the input runs. This is where it is held to write roots: once begun, a take is kept.
     pub fn take_file(&self) -> Result<TakeFile> {
-        let (dir, write_roots) = (self.recordings_dir()?, self.recording_roots().cloned());
-        crate::within(write_roots.as_ref(), &dir)?;
+        let (dir, grants) = (self.recordings_dir()?, self.recording_grants().cloned());
+        crate::granted(grants.as_ref(), &dir, Access::Write)?;
         let longest = longest_take_secs(self.with_renderer(|r| r.sample_rate()));
         let mut file = TakeFile::new(Self::free_file(&dir, |n| format!("Unfinished take {n}.wav"))?, longest);
-        file.write_roots = write_roots;
+        file.grants = grants;
         Ok(file)
     }
 }

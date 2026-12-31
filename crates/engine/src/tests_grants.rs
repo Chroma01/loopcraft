@@ -1,4 +1,4 @@
-//! The files that commands write, held to write roots ([`Session::hold_writes_to`]).
+//! The files that commands read and write, held to an agent's folders ([`Session::hold_to`]).
 
 use std::path::{Path, PathBuf};
 
@@ -99,7 +99,7 @@ fn commands_write_only_in_the_write_roots() {
             std::fs::create_dir_all(&outside).unwrap();
             let mut s = session(&outside);
             let (before, project) = (contents(&dir), s.project.clone());
-            s.hold_writes_to(held.then(|| Roots::new(&[], std::slice::from_ref(&inside)).unwrap()));
+            s.hold_to(held.then(|| Roots::new(std::slice::from_ref(&dir), std::slice::from_ref(&inside)).unwrap()));
             if held {
                 // At once, also what would go on in the background.
                 let refused = s.execute(command, &params).unwrap_err().to_string();
@@ -109,6 +109,304 @@ fn commands_write_only_in_the_write_roots() {
                 finish(&mut s, command, params.clone());
                 assert!(contents(&dir) != before, "{command} {params}");
             }
+            drop(s);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
+/// Each reads a file it is given, or one it finds by a name.
+#[test]
+fn commands_read_only_in_the_read_roots() {
+    let dir = autosave::data_dir().unwrap();
+    let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+    let at = |name: &str| json!({"path": outside.join(name)});
+    let commands = [
+        ("file.open", at("song.loopproj")),
+        ("file.open", at("song.zip")),
+        ("file.openZip", at("song.zip")),
+        ("file.newFromTemplate", json!({"template": "Mine"})),
+        ("file.newFromTemplate", json!({"template": "Mine", "own": true})),
+        ("file.midiInfo", at("song.mid")),
+        ("file.importMidi", at("song.mid")),
+        ("view.midiImport", at("song.mid")),
+        ("channel.loadState", at("pad.loopchan")),
+        ("mixer.loadState", at("pad.loopmix")),
+        ("preset.apply", json!({"name": "Mine"})),
+        ("pads.fromFolder", json!({"path": outside, "channel": 1})),
+        ("browser.list", json!({"path": outside})),
+        ("browser.preview", at("pad.wav")),
+        ("browser.preview", at("song.mid")),
+        ("script.run", at("one.loopscript")),
+        ("script.check", at("one.loopscript")),
+        ("audio.batch", json!({"folder": outside, "out": inside.join("processed"), "ops": ["normalize"]})),
+    ];
+    for (command, params) in commands {
+        for held in [true, false] {
+            std::fs::create_dir_all(&inside).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            let mut s = session(&outside);
+            for (command, name) in [("file.exportMidi", "song.mid"), ("channel.saveState", "pad.loopchan"), ("mixer.saveState", "pad.loopmix")] {
+                run(&mut s, command, at(name));
+            }
+            run(&mut s, "file.saveAsTemplate", json!({"name": "Mine"}));
+            std::fs::write(outside.join("one.loopscript"), "transport.stop").unwrap();
+            let pads = run(&mut s, "channel.add", json!({"kind": "drum-pads"}))["channel"].clone();
+            run(&mut s, "channel.select", json!({"channel": pads.as_u64().unwrap() - 1}));
+            let mut params = params.clone();
+            if command == "pads.fromFolder" {
+                params["channel"] = pads;
+            }
+            let (before, project) = (contents(&dir), s.project.clone());
+            // (What may be written is not to be read for that.)
+            s.hold_to(held.then(|| Roots::new(std::slice::from_ref(&inside), &[inside.clone(), outside.clone()]).unwrap()));
+            if held {
+                let refused = s.execute(command, &params).unwrap_err().to_string();
+                assert!(refused.contains("outside the read root"), "{command} {params}: {refused}");
+                assert!(contents(&dir) == before && s.project == project, "{command} {params}");
+            } else {
+                finish(&mut s, command, params.clone());
+            }
+            drop(s);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
+fn wav(level: f32) -> Vec<u8> {
+    let audio = AudioBuffer { sample_rate: 8000, channels: vec![vec![level; 800]] };
+    loopcraft_audiofile::encode_wav(&audio, loopcraft_audiofile::WavFormat::Pcm24)
+}
+
+/// Who opened the project that an agent's commands work on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Opened {
+    User,
+    /// The agent, in a session that has not read its files.
+    Agent,
+    /// The agent, where the user had it open before: its files are loaded.
+    Again,
+}
+
+/// A project may name files anywhere: samples, a SoundFont, an impulse response. They are read, and
+/// go into what a command writes, from the agent's folders only, also where the user has them open.
+#[test]
+fn files_that_a_project_names_are_held_to_the_grants() {
+    let dir = autosave::data_dir().unwrap();
+    let [read, write, other] = ["read", "write", "other"].map(|name| dir.join(name));
+    // What an agent's edits and takes are, in its write root, it may use while they are loaded.
+    for (held, opened, used) in
+        [(true, Opened::User, 4), (true, Opened::Agent, 2), (true, Opened::Again, 4), (false, Opened::User, 6), (false, Opened::Agent, 6)]
+    {
+        let case = format!("held: {held}, opened: {opened:?}");
+        let mut s = Session::default();
+        let mut files = Vec::new();
+        for (level, folder) in [(0.1, &read), (0.2, &write), (0.3, &other)] {
+            std::fs::create_dir_all(folder).unwrap();
+            let [sample, impulse] = ["sample", "impulse"].map(|name| folder.join(format!("{name} {level}.wav")));
+            for file in [&sample, &impulse] {
+                std::fs::write(file, wav(level)).unwrap();
+                files.push(file.clone());
+            }
+            run(&mut s, "channel.add", json!({"kind": "sampler", "sample": sample}));
+            let slot = run(&mut s, "mixer.addEffect", json!({"insert": 1, "kind": "convolution"}))["slot"].clone();
+            run(&mut s, "mixer.effect", json!({"insert": 1, "slot": slot, "sample": impulse}));
+        }
+        let song = json!({"path": read.join("song.loopproj")});
+        run(&mut s, "file.save", song.clone());
+        if opened == Opened::Agent {
+            s = Session::default();
+        }
+        let roots = held.then(|| Roots::new(std::slice::from_ref(&read), std::slice::from_ref(&write)).unwrap());
+        s.hold_to(roots.clone());
+        let loaded = |s: &Session| files.iter().filter(|file| s.sample(file.to_str().unwrap()).is_some()).count();
+        if opened != Opened::User {
+            let answer = run(&mut s, "file.open", song.clone());
+            assert_eq!(answer["warnings"].to_string().matches("outside the read root").count(), 6 - used, "{case}: {answer}");
+            assert_eq!(loaded(&s), used, "{case}");
+        }
+        let copied = run(&mut s, "file.exportData", json!({"path": write.join("data")}));
+        assert_eq!((copied["copied"].as_array().unwrap().len(), copied["missing"].as_array().unwrap().len()), (used, 6 - used), "{case}: {copied}");
+        let zipped = run(&mut s, "file.exportZip", json!({"path": write.join("song.zip")}));
+        assert_eq!(zipped["warnings"].to_string().matches("outside the read root").count(), 6 - used, "{case}: {zipped}");
+        assert_eq!(zipped["samples"], used, "{case}");
+        // What is loaded next, for whom ever, brings in none of them, until the user opens the project.
+        s.hold_to(None);
+        let added = run(&mut s, "channel.add", json!({"kind": "sampler", "sample": files[0]}));
+        let left_out = if opened == Opened::User { 0 } else { 6 - used };
+        assert_eq!(added["warnings"].to_string().matches("open it again").count(), left_out, "{case}: {added}");
+        assert_eq!(loaded(&s), 6 - left_out, "{case}");
+        run(&mut s, "file.open", song);
+        assert_eq!(loaded(&s), 6, "{case}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// Left in the project, a file that was not read for the agent would be by what loads files next.
+#[test]
+fn a_command_puts_no_file_from_outside_the_read_root_in_the_project() {
+    let dir = autosave::data_dir().unwrap();
+    let [read, other] = ["read", "other"].map(|name| dir.join(name));
+    for folder in [&read, &other] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let (near, far) = (read.join("near.wav"), other.join("far.wav"));
+    for file in [&near, &far] {
+        std::fs::write(file, wav(0.5)).unwrap();
+    }
+    let mut user = Session::default();
+    run(&mut user, "channel.add", json!({"kind": "sampler", "sample": far}));
+    run(&mut user, "channel.saveState", json!({"path": read.join("far.loopchan")}));
+    let slot = run(&mut user, "mixer.addEffect", json!({"insert": 1, "kind": "convolution"}))["slot"].clone();
+    run(&mut user, "mixer.effect", json!({"insert": 1, "slot": slot, "sample": far}));
+    run(&mut user, "mixer.saveState", json!({"insert": 1, "path": read.join("far.loopmix")}));
+    let commands = [
+        ("channel.add", json!({"kind": "sampler", "sample": far})),
+        ("channel.sample", json!({"path": far})),
+        ("pads.load", json!({"path": far})),
+        ("mixer.effect", json!({"insert": 2, "slot": 0, "sample": far})),
+        ("channel.loadState", json!({"path": read.join("far.loopchan")})),
+        ("mixer.loadState", json!({"insert": 3, "path": read.join("far.loopmix")})),
+    ];
+    for (command, params) in commands {
+        for (held, loaded) in [(true, true), (true, false), (false, false)] {
+            let case = format!("{command}, held: {held}, loaded: {loaded}");
+            let mut s = Session::default();
+            let sampler = run(&mut s, "channel.add", json!({"kind": "sampler", "sample": near}))["channel"].clone();
+            let kit = run(&mut s, "channel.add", json!({"kind": "drum-pads"}))["channel"].clone();
+            run(&mut s, "mixer.addEffect", json!({"insert": 2, "kind": "convolution"}));
+            let far = far.to_str().unwrap();
+            if loaded {
+                // By the user, in a project that is not open any more or in a step that was undone.
+                run(&mut s, "channel.add", json!({"kind": "sampler", "sample": far}));
+                run(&mut s, "edit.undo", json!({}));
+                assert!(s.sample(far).is_some());
+            }
+            let mut params = params.clone();
+            match command {
+                "channel.sample" | "channel.loadState" => params["channel"] = sampler,
+                "pads.load" => params["channel"] = kit,
+                _ => {}
+            }
+            let project = s.project.clone();
+            s.hold_to(held.then(|| Roots::new(std::slice::from_ref(&read), std::slice::from_ref(&read)).unwrap()));
+            let result = s.execute(command, &params);
+            if held {
+                let refused = result.unwrap_err().to_string();
+                assert!(refused.contains("outside the read root") && s.project == project, "{case}: {refused}");
+                // The user's own step comes back with its file.
+                s.execute("edit.redo", &json!({})).unwrap();
+            } else {
+                assert!(result.is_ok() && s.sample(far).is_some(), "{case}: {result:?}");
+            }
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A project that an agent opened can come back by an undo, and one of the user's after a script
+/// that opened another: each plays what it did.
+#[test]
+fn a_project_that_comes_back_plays_the_files_it_did() {
+    let dir = autosave::data_dir().unwrap();
+    let [read, other] = ["read", "other"].map(|name| dir.join(name));
+    for folder in [&read, &other] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let (far, song) = (other.join("far.wav"), read.join("song.loopproj"));
+    std::fs::write(&far, wav(0.5)).unwrap();
+    let mut user = Session::default();
+    run(&mut user, "channel.add", json!({"kind": "sampler", "sample": far}));
+    run(&mut user, "note.add", json!({"channel": 0, "key": 60, "start": 0, "len": 96}));
+    run(&mut user, "file.save", json!({"path": song}));
+    run(&mut user, "file.exportMidi", json!({"path": read.join("song.mid")}));
+    let far = far.to_str().unwrap();
+    let agent = Some(Roots::new(std::slice::from_ref(&read), std::slice::from_ref(&read)).unwrap());
+
+    let mut s = Session::default();
+    s.hold_to(agent.clone());
+    run(&mut s, "file.open", json!({"path": song}));
+    for held in [true, false] {
+        s.hold_to(if held { agent.clone() } else { None });
+        run(&mut s, "file.importMidi", json!({"path": read.join("song.mid"), "mode": "newProject"}));
+        run(&mut s, "edit.undo", json!({}));
+        s.hold_to(None);
+        run(&mut s, "channel.add", json!({"kind": "sampler"}));
+        assert!(s.project.plugins().any(|plugin| plugin.sample == far) && s.sample(far).is_none(), "held: {held}");
+    }
+
+    let script = format!("file.open {}\nchannel.select {{\"channel\": 999}}", json!({"path": song}));
+    user.hold_to(agent);
+    let revision = user.sample_revision(far);
+    user.execute("script.run", &json!({"text": script})).unwrap_err();
+    assert!(user.sample(far).is_some() && user.sample_revision(far) != revision);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The temporary file of what is written is beside it: for a write root itself, outside of it.
+#[test]
+fn a_file_is_not_written_where_a_folder_is() {
+    let dir = autosave::data_dir().unwrap();
+    let inside = dir.join("inside.loopproj");
+    std::fs::create_dir_all(&inside).unwrap();
+    let mut s = session(&inside);
+    let before = contents(&dir);
+    s.hold_to(Some(Roots::new(std::slice::from_ref(&inside), std::slice::from_ref(&inside)).unwrap()));
+    for command in ["file.save", "file.export", "file.exportMidi", "file.exportZip", "channel.saveState", "mixer.saveState"] {
+        let refused = s.execute(command, &json!({"path": inside})).unwrap_err().to_string();
+        assert!(refused.contains("is a folder"), "{command}: {refused}");
+    }
+    assert!(contents(&dir) == before);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// An earlier bridge names no write roots: what it runs with `engine.executeWithin` writes nothing.
+#[test]
+fn a_request_of_an_earlier_bridge_writes_nothing() {
+    let dir = autosave::data_dir().unwrap();
+    let inside = dir.join("inside");
+    std::fs::create_dir_all(&inside).unwrap();
+    let mut s = session(&inside);
+    let before = contents(&dir);
+    let mut ask =
+        |command: &str, params: Value| s.control("engine.executeWithin", &json!({"command": command, "params": params, "read_roots": [dir]})).unwrap();
+    assert_eq!(ask("mixer.addEffect", json!({"insert": 1, "kind": "delay", "preset": "Slapback"})).unwrap()["slot"], 0);
+    let refused = ask("audio.apply", json!({"op": "reverse"})).unwrap_err();
+    assert!(refused.contains("no write root") && contents(&dir) == before, "{refused}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The audio editor too is as it was when a command is refused, or fails for a folder it cannot make.
+#[test]
+fn a_command_that_fails_leaves_the_audio_editor_as_it_was() {
+    let dir = autosave::data_dir().unwrap();
+    let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+    let commands = [
+        ("audio.apply", json!({"op": "normalize"})),
+        ("audio.apply", json!({"op": "effect", "kind": "reverb"})),
+        ("audio.commit", json!({})),
+        ("audio.edit", json!({"open": false})),
+        ("audio.toPlaylist", json!({})),
+        ("audio.markersToPads", json!({})),
+        ("audio.markersToSlicer", json!({})),
+    ];
+    for (command, params) in commands {
+        for held in [true, false] {
+            std::fs::create_dir_all(&inside).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            let mut s = session(&outside);
+            run(&mut s, "audio.op", json!({"op": "fadeIn"}));
+            run(&mut s, "audio.undo", json!({}));
+            if held {
+                s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap()));
+            } else {
+                std::fs::write(outside.join("recordings"), "").unwrap();
+            }
+            let editor = |s: &Session| (s.view.audio_editor.clone(), s.editor_edits(), s.editor_audio());
+            let (before, project) = (editor(&s), s.project.clone());
+            let refused = s.execute(command, &params).unwrap_err().to_string();
+            assert!(editor(&s) == before && s.project == project, "{command}, held: {held}: {refused}");
+            assert_eq!(run(&mut s, "audio.redo", json!({}))["changed"], true, "{command}, held: {held}");
             drop(s);
             std::fs::remove_dir_all(&dir).unwrap();
         }
@@ -125,16 +423,16 @@ fn a_background_render_keeps_its_write_roots() {
         std::fs::create_dir_all(&outside).unwrap();
         let mut s = session(if held { &inside } else { &outside });
         let roots = || Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
-        s.hold_writes_to(if held { roots() } else { None });
+        s.hold_to(if held { roots() } else { None });
         run(&mut s, "playlist.consolidate", json!({"clips": [0], "background": true}));
-        s.hold_writes_to(if held { None } else { roots() });
+        s.hold_to(if held { None } else { roots() });
         // (Saved to another folder meanwhile.)
         s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_owned());
         while s.jobs.busy() {
             s.poll_jobs();
         }
         assert_eq!((s.jobs.finished[0].result.is_err(), outside.join("recordings").exists()), (held, !held));
-        assert_eq!(s.write_roots().is_none(), held);
+        assert_eq!(s.grants().is_none(), held);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
@@ -145,27 +443,39 @@ fn a_take_is_held_to_the_write_roots_it_was_asked_for_under() {
     let dir = autosave::data_dir().unwrap();
     let inside = dir.join("inside");
     std::fs::create_dir_all(&inside).unwrap();
-    let mut s = Session { path: Some(dir.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+    let in_a_project = || Session { path: Some(dir.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
     let roots = Some(Roots::new(&[], &[inside]).unwrap());
     let refused = |s: &Session| s.take_file().is_err_and(|e| e.to_string().contains("outside the write root"));
-    s.hold_writes_to(roots.clone());
+    let mut s = in_a_project();
+    s.hold_to(roots.clone());
     assert!(refused(&s), "a measurement");
-    s.hold_writes_to(None);
-    run(&mut s, "options.recordAudio", json!({"on": true}));
-    run(&mut s, "transport.record", json!({"on": true, "play": false}));
-    // What begins it, with the song at a stop or playing.
-    for (stopped, begin) in [(true, ("transport.play", json!({}))), (false, ("options.recordAudio", json!({"on": true})))] {
+    // What makes a take begin: with the song at a stop or playing, or passing a record marker.
+    let steps: [(&[&str], &str, Value); 6] = [
+        (&["transport.stop", "record", "audio"], "transport.play", json!({})),
+        (&["record", "audio off", "transport.play"], "options.recordAudio", json!({"on": true})),
+        (&["record off", "audio", "transport.play"], "transport.record", json!({"on": true, "play": false})),
+        (&["record off", "audio", "transport.play"], "marker.add", json!({"tick": 960, "kind": "record"})),
+        (&["marker", "record off", "audio"], "transport.play", json!({})),
+        (&["marker", "record off", "audio", "transport.play"], "transport.mode", json!({"mode": "song"})),
+    ];
+    for (setup, begin, params) in steps {
         for held in [true, false, true] {
-            run(&mut s, "transport.stop", json!({}));
-            if !stopped {
-                run(&mut s, "options.recordAudio", json!({"on": false}));
-                run(&mut s, "transport.play", json!({}));
+            let mut s = in_a_project();
+            for step in setup {
+                match step.split_once(' ').map_or((*step, true), |(step, _)| (step, false)) {
+                    ("record", on) => run(&mut s, "transport.record", json!({"on": on, "play": false})),
+                    ("audio", on) => run(&mut s, "options.recordAudio", json!({"on": on})),
+                    ("marker", _) => run(&mut s, "marker.add", json!({"tick": 960, "kind": "record"})),
+                    (command, _) => run(&mut s, command, json!({})),
+                };
             }
-            s.hold_writes_to(if held { roots.clone() } else { None });
-            run(&mut s, begin.0, begin.1.clone());
-            s.hold_writes_to(if held { None } else { roots.clone() });
+            s.hold_to(if held { roots.clone() } else { None });
+            run(&mut s, begin, params.clone());
+            s.hold_to(if held { None } else { roots.clone() });
             run(&mut s, "transport.tempo", json!({"bpm": 120}));
-            assert_eq!(refused(&s), held, "{}", begin.0);
+            s.record_at_marker().unwrap();
+            assert_eq!(refused(&s), held, "{setup:?}, {begin}");
+            assert_eq!(s.grants().is_none(), held);
         }
     }
     std::fs::remove_dir_all(&dir).unwrap();
@@ -181,16 +491,18 @@ fn a_take_that_was_begun_is_kept_in_the_write_roots() {
         std::fs::create_dir_all(&outside).unwrap();
         let project_in = |folder: &Path| Some(folder.join("song.loopproj").to_str().unwrap().to_owned());
         let mut s = Session { path: project_in(&inside), ..Session::default() };
-        s.hold_writes_to(held.then(|| Roots::new(&[], std::slice::from_ref(&inside)).unwrap()));
+        s.hold_to(held.then(|| Roots::new(std::slice::from_ref(&dir), std::slice::from_ref(&inside)).unwrap()));
         let mut capture = s.take_file().unwrap();
         capture.begin(1, 8000);
         capture.write(&[0.5; 800]);
-        s.hold_writes_to(None);
+        // It ends while another's command runs.
+        s.hold_to(if held { None } else { Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap()) });
         s.path = project_in(&outside);
         let audio = capture.read().unwrap();
         let kept = s.commit_captured_take(audio, 0, &crate::recording::Take::default(), &mut capture).unwrap();
         let folder = if held { &inside } else { &outside };
         assert!(Path::new(kept["path"].as_str().unwrap()).starts_with(folder.join("recordings")), "held: {held}: {kept}");
+        assert_eq!(s.grants().is_none(), held);
         drop(capture);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -230,10 +542,30 @@ fn no_file_is_written_through_a_link() {
             std::os::unix::fs::symlink(outside.join(path.file_name().unwrap()), path).unwrap();
         }
         s = start();
-        s.hold_writes_to(Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap()));
+        s.hold_to(Some(Roots::new(std::slice::from_ref(&dir), std::slice::from_ref(&inside)).unwrap()));
         finish(&mut s, command, params);
         assert!(contents(&outside).is_empty() && made.iter().all(|path| path.is_symlink()), "{command}: {made:?}");
         drop(s);
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+/// A folder in the read root can hold links to files that are not: they are no pads.
+#[cfg(unix)]
+#[test]
+fn a_kit_from_a_folder_leaves_out_links_that_lead_out_of_the_read_root() {
+    let dir = autosave::data_dir().unwrap();
+    let [read, other] = ["read", "other"].map(|name| dir.join(name));
+    for folder in [&read, &other] {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("pad.wav"), wav(0.5)).unwrap();
+    }
+    std::os::unix::fs::symlink(other.join("pad.wav"), read.join("a link.wav")).unwrap();
+    for held in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "channel.add", json!({"kind": "drum-pads"}));
+        s.hold_to(held.then(|| Roots::new(std::slice::from_ref(&read), &[]).unwrap()));
+        assert_eq!(run(&mut s, "pads.fromFolder", json!({"path": read}))["pads"], if held { 1 } else { 2 });
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -130,30 +130,30 @@ pub(crate) enum Then {
     SoundFont(Value),
 }
 
-/// What waits for an answer, a pick or renders, and the write roots in force when it was asked for:
-/// it can run long after the input that asked is done with.
+/// What waits for an answer, a pick or renders, and the grants in force when it was asked for: it
+/// can run long after the input that asked is done with.
 pub(crate) struct Waiting<T = (String, Value)> {
     pub(crate) then: T,
-    write_roots: Option<Roots>,
+    grants: Option<Roots>,
 }
 
 impl<T> Waiting<T> {
     pub(crate) fn new(app: &LoopcraftApp, then: T) -> Self {
-        Waiting { then, write_roots: app.session.write_roots().cloned() }
+        Waiting { then, grants: app.session.grants().cloned() }
     }
 
     /// Runs it with `run`, held as it was asked for.
     pub(crate) fn run(self, app: &mut LoopcraftApp, run: impl FnOnce(&mut LoopcraftApp, T)) {
-        let in_force = app.session.write_roots().cloned();
-        app.session.hold_writes_to(self.write_roots);
+        let in_force = app.session.grants().cloned();
+        app.session.hold_to(self.grants);
         run(app, self.then);
-        app.session.hold_writes_to(in_force);
+        app.session.hold_to(in_force);
     }
 
     /// It is answered now: where the user asked, it is held as that answer is.
     fn answered(self, app: &LoopcraftApp) -> Self {
-        let write_roots = self.write_roots.or_else(|| app.session.write_roots().cloned());
-        Waiting { write_roots, ..self }
+        let grants = self.grants.or_else(|| app.session.grants().cloned());
+        Waiting { grants, ..self }
     }
 }
 

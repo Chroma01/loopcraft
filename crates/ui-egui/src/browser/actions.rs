@@ -136,10 +136,13 @@ pub(super) fn menu(app: &mut LoopcraftApp, ui: &mut Ui, list: &Response, node: &
     }
 }
 
-/// Reads a folder into the tree and reports whether its listing was truncated. An unreadable folder closes.
+/// Reads a folder into the tree and reports whether its listing was truncated. An unreadable folder closes,
+/// but not for an agent that may not read what the user has open.
 fn list(app: &mut LoopcraftApp, path: &str) -> bool {
     let Some(listed) = app.exec("browser.list", json!({"path": path})) else {
-        app.browser.listing.remove(path);
+        if app.session.grants().is_none() {
+            app.browser.listing.remove(path);
+        }
         return false;
     };
     app.browser.listing.set(path.to_string(), &listed);

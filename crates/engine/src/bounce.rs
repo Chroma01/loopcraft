@@ -545,7 +545,7 @@ fn export_data(s: &mut Session, p: &Value) -> Result<Value> {
         let name = Path::new(source).file_name().and_then(|n| n.to_str()).unwrap_or("sample.wav");
         let target = (1..1000).map(|n| if n == 1 { dir.join(name) } else { dir.join(format!("{n}_{name}")) }).find(|t| crate::recording::is_free(t));
         // (Only a file is copied: a device of that name would never end.)
-        match target.filter(|_| Path::new(source).is_file()).map(|t| std::fs::copy(source, &t).map(|_| t)) {
+        match target.filter(|_| s.may_use(source).is_ok() && Path::new(source).is_file()).map(|t| std::fs::copy(source, &t).map(|_| t)) {
             Some(Ok(t)) => copied.push(t.to_string_lossy().into_owned()),
             _ => missing_files.push(source.to_string()),
         }
@@ -624,9 +624,18 @@ fn listed_templates() -> std::io::Result<Vec<String>> {
 /// The user template whose file is named exactly `stem` (one of [`templates`]), unlike
 /// [`template`], which cleans the name first as saving does.
 pub fn own_template(stem: &str) -> Option<Project> {
+    read_template(&own_template_file(stem)?)
+}
+
+/// The file of [`own_template`].
+pub(crate) fn own_template_file(stem: &str) -> Option<PathBuf> {
     // Only a name the folder lists: no other path is read.
     let listed = templates().into_iter().find(|name| name == stem)?;
-    Project::from_json(&crate::read_file(templates_dir()?.join(format!("{listed}.{PROJECT_EXTENSION}"))).ok()?).ok()
+    Some(templates_dir()?.join(format!("{listed}.{PROJECT_EXTENSION}")))
+}
+
+fn read_template(file: &Path) -> Option<Project> {
+    Project::from_json(&crate::read_file(file).ok()?).ok()
 }
 
 /// A user template by name, if there is one: the file the file system opens for the name
@@ -634,9 +643,14 @@ pub fn own_template(stem: &str) -> Option<Project> {
 /// name a starter has (`Mixing`) opens the starter beside a template of the user's `mixing` on a
 /// folder that tells them apart; saving under it still asks ([`template_taken`]).
 pub fn template(name: &str) -> Option<Project> {
+    read_template(&template_file(name)?)
+}
+
+/// The file of [`template`].
+pub(crate) fn template_file(name: &str) -> Option<PathBuf> {
     let dir = templates_dir()?;
     let file = opened_in(&Disk(dir.clone()), name)?;
-    Project::from_json(&crate::read_file(dir.join(file)).ok()?).ok()
+    Some(dir.join(file))
 }
 
 /// The file name (without extension) a template saved as `name` gets: [`safe_name`] of its

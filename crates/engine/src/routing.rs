@@ -684,7 +684,7 @@ fn save_state(s: &mut Session, p: &Value) -> Result<Value> {
     let (src, unkept) = copied(s, i, "file")?;
     adopt(&mut state, src);
     let json = serde_json::to_vec_pretty(&state).map_err(|e| Error::Io(e.to_string()))?;
-    s.may_write(&path)?;
+    s.may_write_file(&path)?;
     // Atomic: a failed save never truncates the file that was there.
     craft_atomic::atomic_write(std::path::Path::new(&path), &json).map_err(|e| Error::Io(format!("{path}: {e}")))?;
     Ok(crate::with_warnings(json!({"path": path}), unkept))
@@ -693,13 +693,14 @@ fn save_state(s: &mut Session, p: &Value) -> Result<Value> {
 fn load_state(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
     let not_a_state = |why: String| Error::Io(format!("{path} is not a mixer track state: {why}"));
-    let bytes = crate::read_file(path).map_err(|e| Error::Io(format!("{path}: {e}")))?;
+    let bytes = s.read_file(path)?;
     let json: Value = serde_json::from_slice(&bytes).map_err(|e| not_a_state(e.to_string()))?;
     // Every field has a default, so any JSON object would load: a state is known by its effects.
     if !json.get("effects").is_some_and(Value::is_array) {
         return Err(not_a_state("it lists no effects".into()));
     }
     let state: Insert = serde_json::from_value(json).map_err(|e| not_a_state(e.to_string()))?;
+    s.may_bring_in(&s.project, state.effects.iter().map(|slot| &slot.plugin))?;
     let effects = state.effects.len().min(MAX_EFFECTS);
     let at = index(p, "insert", s.insert)?;
     // What named the effects the track had goes with them; the links of the effects it gets name

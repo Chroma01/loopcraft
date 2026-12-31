@@ -11,7 +11,7 @@ use craft_mcp::roots::{Access, Roots};
 use loopcraft_audio::{PlayMode, Renderer, SampleBank};
 pub use loopcraft_audio::{SPECTRUM_BINS, Snapshot};
 use loopcraft_dsp::{AudioBuffer, SoundFont};
-use loopcraft_project::{Plugin, PluginKind, Project};
+use loopcraft_project::{MarkerKind, Plugin, PluginKind, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -428,28 +428,34 @@ fn shown_in_panels(a: &Project, b: &Project) -> (bool, bool) {
 
 type HistoryStep = (Arc<Project>, &'static str, bool, Arc<patterns::PatternIds>);
 
-/// The folders that the control request `p` lists under `key`.
-pub fn folders(p: &Value, key: &str) -> std::result::Result<Vec<std::path::PathBuf>, String> {
+/// The folders that the control request `p` is held to.
+pub fn grants_in(p: &Value) -> std::result::Result<Roots, String> {
+    Roots::new(&folders(p, "read_roots")?, &folders(p, "write_roots")?).map_err(|e| e.to_string())
+}
+
+/// The folders that `p` lists under `key`.
+fn folders(p: &Value, key: &str) -> std::result::Result<Vec<std::path::PathBuf>, String> {
     let listed = p.get(key).and_then(Value::as_array).ok_or_else(|| format!("'{key}' is required"))?;
     let folders: Option<_> = listed.iter().map(|folder| folder.as_str().map(Into::into)).collect();
     folders.ok_or_else(|| format!("'{key}' must be paths"))
 }
 
-/// An error where `roots` are given and `path` is outside their write roots.
-pub(crate) fn within(roots: Option<&Roots>, path: &std::path::Path) -> Result<()> {
-    roots.map_or(Ok(()), |roots| roots.check(path, Access::Write).map(drop).map_err(|e| Error::BadParam(e.to_string())))
+/// An error where there are `grants` and they do not give `access` to `path`.
+pub(crate) fn granted(grants: Option<&Roots>, path: impl AsRef<std::path::Path>, access: Access) -> Result<()> {
+    grants.map_or(Ok(()), |grants| grants.check(path.as_ref(), access).map(drop).map_err(|e| Error::BadParam(e.to_string())))
 }
 
 pub struct Session {
     /// Checked at dispatch so that a script cannot bypass its caller's restrictions.
     command_guard: Option<Box<dyn Fn(&str, &Value) -> Result<()> + Send + Sync>>,
-    /// The folders an agent may read from, for the files a command finds by a name (a preset and
-    /// what it plays) instead of being given: they are checked where they are opened.
-    pub(crate) read_roots: Option<Roots>,
-    /// The folders an agent may write to: every file a command writes is checked ([`Self::may_write`]).
-    write_roots: Option<Roots>,
-    /// Those in force when the command ran that has audio recorded: the take can begin much later.
-    take_roots: Option<Roots>,
+    /// The folders an agent may read from and write to. Every file is checked where a command opens
+    /// it ([`Self::may_read`], [`Self::may_write`]), whether the command was given it or found it.
+    grants: Option<Roots>,
+    /// Those of the last command that changed when audio is recorded: the take can begin much later.
+    take_grants: Option<Roots>,
+    /// The files that the open project names and the agent that opened it may not read. They stay
+    /// out whoever acts next, until the user opens a project that names them.
+    kept_out: std::collections::BTreeSet<String>,
     pub project: Arc<Project>,
     /// Earlier states, oldest first, each with the label of the command that left it and whether
     /// that step put playlist tracks elsewhere: an undo or redo of such a step disarms the armed
@@ -579,9 +585,9 @@ impl Session {
         let bank = Arc::new(SampleBank::new());
         let mut s = Session {
             command_guard: None,
-            read_roots: None,
-            write_roots: None,
-            take_roots: None,
+            grants: None,
+            take_grants: None,
+            kept_out: std::collections::BTreeSet::new(),
             renderer: Arc::new(Mutex::new(Renderer::new(project.clone(), bank.clone(), DEFAULT_SAMPLE_RATE))),
             project,
             pattern_ids: Arc::default(),
@@ -764,8 +770,14 @@ impl Session {
             if if font { self.bank.fonts.contains_key(path) } else { self.bank.contains_key(path) } || !tried.insert((path, font)) {
                 continue;
             }
+            if self.grants.is_none() && self.kept_out.contains(path) {
+                problems.push(format!("{path}: left out, as an agent that may not read it opened the project: open it again to play it"));
+                continue;
+            }
             let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
-            let loaded = if font {
+            let loaded = if let Err(refused) = self.may_read(path) {
+                Err(refused.to_string())
+            } else if font {
                 crate::read_file(path)
                     .map_err(|e| e.to_string())
                     .and_then(|bytes| loopcraft_audiofile::parse_sf2(&bytes).map(|parsed| self.add_soundfont(path, parsed)).map_err(|e| e.to_string()))
@@ -858,8 +870,7 @@ impl Session {
     /// from, what was read then.
     pub(crate) fn forget_files(&mut self, paths: &[String]) {
         audioedit::forget_files(self, paths);
-        let held = |bank: &SampleBank, path: &String| bank.contains_key(path) || bank.fonts.contains_key(path);
-        if !paths.iter().any(|path| held(&self.bank, path)) {
+        if !paths.iter().any(|path| self.has_loaded(path)) {
             return;
         }
         let bank = Arc::make_mut(&mut self.bank);
@@ -872,6 +883,26 @@ impl Session {
                 *self.sample_revisions.entry(path.clone()).or_default() += 1;
             }
         }
+    }
+
+    /// Puts back the files loaded and kept out at an earlier time, `bank` and `kept_out` then, if the
+    /// project plays one that was forgotten since.
+    pub(crate) fn restore_files(&mut self, bank: Arc<SampleBank>, kept_out: std::collections::BTreeSet<String>) {
+        self.kept_out = kept_out;
+        let had = |path: &String| bank.contains_key(path) || bank.fonts.contains_key(path);
+        let lost: Vec<String> = self.project.plugins().flat_map(Plugin::files).filter(|path| had(path) && !self.has_loaded(path)).cloned().collect();
+        if lost.is_empty() {
+            return;
+        }
+        self.bank = bank;
+        for path in lost {
+            *self.sample_revisions.entry(path).or_default() += 1;
+        }
+    }
+
+    /// Whether the bank holds the audio or the SoundFont of the file `path`.
+    fn has_loaded(&self, path: &str) -> bool {
+        self.bank.contains_key(path) || self.bank.fonts.contains_key(path)
     }
 
     pub fn soundfont(&self, name: &str) -> Option<&Arc<SoundFont>> {
@@ -977,6 +1008,14 @@ impl Session {
             hosting::let_go(self, &self.project.clone(), None, &project);
         }
         self.project = project;
+        let refused: Vec<String> = self.refused_files().cloned().collect();
+        self.forget_files(&refused);
+        // (Those of an earlier project stay out while an undo can bring it back.)
+        if self.grants.is_none() {
+            let named: std::collections::BTreeSet<&String> = self.project.plugins().flat_map(Plugin::files).collect();
+            self.kept_out.retain(|path| !named.contains(path));
+        }
+        self.kept_out.extend(refused);
         self.saved_mixer = self.project.mixer.iter().map(|t| t.instance).collect();
         self.pattern_ids = Arc::default();
         self.view.composer.render = None;
@@ -1010,20 +1049,54 @@ impl Session {
         self
     }
 
-    /// Holds the files that commands write to the write roots of `roots`, and leaves recovery copies
-    /// to the user, until it is called again. What LoopCraft keeps for itself (preferences, backups)
-    /// is written all the same.
-    pub fn hold_writes_to(&mut self, roots: Option<Roots>) {
-        self.write_roots = roots;
+    /// Holds the files that commands read and write to `grants`, and leaves recovery copies to the
+    /// user, until it is called again. What LoopCraft keeps for itself (preferences, backups) is
+    /// read and written all the same.
+    pub fn hold_to(&mut self, grants: Option<Roots>) {
+        self.grants = grants;
     }
 
-    /// The roots given to [`Self::hold_writes_to`].
-    pub fn write_roots(&self) -> Option<&Roots> {
-        self.write_roots.as_ref()
+    /// The folders given to [`Self::hold_to`].
+    pub fn grants(&self) -> Option<&Roots> {
+        self.grants.as_ref()
+    }
+
+    /// Whether a command may read `path`, or [`Self::hold_to`] keeps it from there.
+    pub(crate) fn may_read(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
+        granted(self.grants(), path, Access::Read)
+    }
+
+    /// [`read_file`] for a file that a command was given or found.
+    pub(crate) fn read_file(&self, path: impl AsRef<std::path::Path>) -> Result<Vec<u8>> {
+        let path = path.as_ref();
+        self.may_read(path)?;
+        read_file(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))
+    }
+
+    /// Whether a command may bring the file `path` into the project, or copy it: one that may be
+    /// read, or an edit, render or take that was put in the write roots and is loaded.
+    pub(crate) fn may_use(&self, path: &str) -> Result<()> {
+        self.may_read(path).or_else(|refused| if self.has_loaded(path) && granted(self.grants(), path, Access::Write).is_ok() { Ok(()) } else { Err(refused) })
+    }
+
+    /// The files of the project that a command may not use.
+    fn refused_files(&self) -> impl Iterator<Item = &String> {
+        self.project.plugins().flat_map(Plugin::files).filter(|path| self.may_use(path).is_err())
+    }
+
+    /// An error where `plugins` play a file that a command may not use, and `known` does not name it:
+    /// left in the project, it would be read by whatever loads files next.
+    pub(crate) fn may_bring_in<'a>(&self, known: &Project, plugins: impl Iterator<Item = &'a Plugin>) -> Result<()> {
+        if self.grants.is_none() {
+            return Ok(());
+        }
+        // (Opening a project names those it leaves out.)
+        let known: std::collections::BTreeSet<&String> = known.plugins().flat_map(Plugin::files).chain(&self.kept_out).collect();
+        plugins.flat_map(Plugin::files).filter(|path| !known.contains(path)).try_for_each(|path| self.may_use(path))
     }
 
     /// Whether a command may write to `path`: not over a recovery copy, nor where
-    /// [`Self::hold_writes_to`] keeps it from.
+    /// [`Self::hold_to`] keeps it from.
     pub(crate) fn may_write(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
         let path = path.as_ref();
         if autosave::is_recovery_file(path) {
@@ -1032,7 +1105,29 @@ impl Session {
                 "{path} is kept for a recovery copy, which goes once its work is recovered or discarded: choose another name"
             )));
         }
-        within(self.write_roots.as_ref(), path)
+        granted(self.grants(), path, Access::Write)
+    }
+
+    /// [`Self::may_write`] for a file. Over a folder it cannot be written, but its temporary file is
+    /// made beside that folder: with a write root, outside of it.
+    pub(crate) fn may_write_file(&self, path: &str) -> Result<()> {
+        if self.grants.is_some() && std::path::Path::new(path).is_dir() {
+            return Err(Error::BadParam(format!("{path} is a folder: name a file in it")));
+        }
+        self.may_write(path)
+    }
+
+    /// While it plays with audio recording on, what decides when a take begins: whether the song
+    /// plays, whether Record is armed, and the record markers.
+    fn recording_plan(&self) -> Option<(bool, bool, Vec<u32>)> {
+        let markers = self.project.markers.iter().filter(|marker| marker.kind == MarkerKind::Record);
+        (self.record_audio && self.with_renderer(|r| r.playing)).then(|| (self.song_mode, self.live.armed, markers.map(|marker| marker.tick).collect()))
+    }
+
+    /// The song passed a record marker: Record is armed, under the grants of the command that made
+    /// it so. A stop marker may have stopped the song since, and it stays stopped.
+    pub fn record_at_marker(&mut self) -> Result<Value> {
+        self.held_to(self.take_grants.clone(), |s| s.execute("transport.record", &json!({"on": true, "play": false})))
     }
 
     /// Whether the song plays with audio recording armed.
@@ -1040,30 +1135,30 @@ impl Session {
         self.live.armed && self.record_audio && self.with_renderer(|r| r.playing)
     }
 
-    /// The write roots for a take that begins now: those of the command that has it recorded.
-    pub(crate) fn recording_roots(&self) -> Option<&Roots> {
-        if self.records_audio() { &self.take_roots } else { &self.write_roots }.as_ref()
+    /// The grants for a take that begins now: those of the command that has it recorded.
+    pub(crate) fn recording_grants(&self) -> Option<&Roots> {
+        if self.records_audio() { &self.take_grants } else { &self.grants }.as_ref()
     }
 
-    /// An error where [`Self::hold_writes_to`] leaves recovery copies to the user.
+    /// An error where [`Self::hold_to`] leaves recovery copies to the user.
     pub(crate) fn may_answer_recovery(&self) -> Result<()> {
-        match self.write_roots {
+        match self.grants {
             Some(_) => Err(Error::BadParam("recovery copies are outside the agent's file grants: only the user can open, recover or discard one".into())),
             None => Ok(()),
         }
     }
 
-    /// Holds the files that commands find or name themselves to `roots`: those they read and those they write.
-    pub fn with_roots(mut self, roots: Roots) -> Self {
-        (self.read_roots, self.write_roots) = (Some(roots.clone()), Some(roots));
+    /// The session, held to `grants` ([`Self::hold_to`]).
+    pub fn with_grants(mut self, grants: Roots) -> Self {
+        self.hold_to(Some(grants));
         self
     }
 
-    /// What `run` answers with these roots in force, and no longer.
-    pub(crate) fn held_to<T>(&mut self, read: Option<Roots>, write: Option<Roots>, run: impl FnOnce(&mut Self) -> T) -> T {
-        let own = (std::mem::replace(&mut self.read_roots, read), std::mem::replace(&mut self.write_roots, write));
+    /// What `run` answers with these grants in force, and no longer.
+    pub(crate) fn held_to<T>(&mut self, grants: Option<Roots>, run: impl FnOnce(&mut Self) -> T) -> T {
+        let own = std::mem::replace(&mut self.grants, grants);
         let answer = run(self);
-        (self.read_roots, self.write_roots) = own;
+        self.grants = own;
         answer
     }
 
@@ -1073,10 +1168,10 @@ impl Session {
         if let Some(check) = &self.command_guard {
             check(id, params)?;
         }
-        let recorded = self.records_audio();
+        let (recorded, plan) = (self.records_audio(), self.recording_plan());
         let result = self.run(id, params);
-        if !recorded && self.records_audio() {
-            self.take_roots = self.write_roots.clone();
+        if !recorded && self.recording_plan().is_some_and(|now| Some(now) != plan) {
+            self.take_grants = self.grants.clone();
         }
         if result.is_ok() {
             controllers::tweaked(self, id, params);
@@ -1110,6 +1205,7 @@ impl Session {
         patterns::identify_appended(self);
         let pattern_ids = self.pattern_ids.clone();
         let track_edits = self.track_edits;
+        let editor = (self.editing.work.clone(), self.view.audio_editor.clone());
         let drag = gesture_key(id, params);
         // A gesture-relative command applies its totals to the project as the gesture found it: a total clamps once.
         let mut from_base = false;
@@ -1121,7 +1217,11 @@ impl Session {
             from_base = true;
         }
         autoedit::leaving(self, id, params);
-        let result = (cmd.run)(self, params);
+        let mut result = (cmd.run)(self, params);
+        // (An undo or redo brings back what the project had.)
+        if result.is_ok() && cmd.history && !Arc::ptr_eq(&before, &self.project) {
+            result = self.may_bring_in(&before, self.project.plugins()).and(result);
+        }
         if result.is_err() {
             // What it let go of comes back as it was.
             self.unkept.clear();
@@ -1135,6 +1235,8 @@ impl Session {
             // command made or moved before it failed. A save that failed stored nothing either.
             (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (unstored, selected, armed);
             self.pattern_ids = pattern_ids;
+            // So do the edits in the audio editor.
+            (self.editing.work, self.view.audio_editor) = editor;
             return result;
         }
         // A script running starts its one step from what was saved too, the states it loaded aside.
@@ -1248,18 +1350,17 @@ impl Session {
 
     /// [`Session::execute_request`] with the request's `read_roots` and `write_roots` in force while it runs.
     fn act_within(&mut self, p: &Value) -> std::result::Result<Value, String> {
-        let roots = Roots::new(&folders(p, "read_roots")?, &folders(p, "write_roots")?).map_err(|e| e.to_string())?;
-        self.held_to(Some(roots.clone()), Some(roots), |s| s.execute_request(p))
+        self.held_to(Some(grants_in(p)?), |s| s.execute_request(p))
     }
 
-    /// [`Session::execute_request`] with the request's `read_roots` in force while it runs.
+    /// [`Session::execute_request`] with the request's `read_roots` in force while it runs: it writes nothing.
     fn execute_within(&mut self, p: &Value) -> std::result::Result<Value, String> {
         let folders = folders(p, "read_roots")?;
         if folders.is_empty() {
             return Err("'read_roots' is required".into());
         }
         let roots = Roots::new(&folders, &[]).map_err(|e| e.to_string())?;
-        self.held_to(Some(roots), self.write_roots.clone(), |s| s.execute_request(p))
+        self.held_to(Some(roots), |s| s.execute_request(p))
     }
 
     /// Why a requested half speed is temporarily inactive, if it is.

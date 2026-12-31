@@ -542,6 +542,7 @@ pub(crate) fn path_of(p: &Value) -> Result<&str> {
 
 fn file_open(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
+    s.may_read(path)?;
     // A recovery copy goes once its work is recovered or discarded: it opens untitled.
     let recovery = crate::autosave::is_recovery_file(std::path::Path::new(path));
     if recovery {
@@ -556,7 +557,7 @@ fn file_open(s: &mut Session, p: &Value) -> Result<Value> {
     if zipped {
         return crate::package::open_zip(s, p, crate::package::MAX_PACKAGE_BYTES);
     }
-    let bytes = crate::read_file(path).map_err(|e| Error::Io(format!("{path}: {e}")))?;
+    let bytes = s.read_file(path)?;
     let project = Project::from_json(&bytes).map_err(|e| Error::Io(format!("{path} is not a LoopCraft project: {e}")))?;
     // Saving over a newer file would lose what this version left out of it: it opens untitled, so
     // a save asks where to.
@@ -589,7 +590,7 @@ fn save_path(s: &Session, p: &Value) -> Result<String> {
     if std::path::Path::new(&path).extension().is_none() {
         path = format!("{path}.{PROJECT_EXTENSION}");
     }
-    s.may_write(&path)?;
+    s.may_write_file(&path)?;
     Ok(path)
 }
 
@@ -711,7 +712,7 @@ fn channel_add(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = plugin_kind(p, true)?;
     let mut plugin = Plugin::new(kind);
     if let Some(preset) = text(p, "preset") {
-        crate::presets::load(&mut plugin, preset, s.read_roots.as_ref())?;
+        crate::presets::load(&mut plugin, preset, s.grants())?;
     }
     if let Some(sample) = text(p, "sample") {
         plugin.sample = sample.to_string();
@@ -1360,7 +1361,7 @@ fn mixer_add_effect(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = plugin_kind(p, false)?;
     let mut plugin = Plugin::new(kind);
     if let Some(preset) = text(p, "preset") {
-        crate::presets::load(&mut plugin, preset, s.read_roots.as_ref())?;
+        crate::presets::load(&mut plugin, preset, s.grants())?;
     }
     let effects = &mut insert_mut(s, p)?.effects;
     if effects.len() >= MAX_EFFECTS {
@@ -1434,6 +1435,7 @@ fn file_new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
     let name = text(p, "template").unwrap_or("empty");
     // A template of the user's, as File ▸ New from template lists them: whatever its name, never a built-in one.
     if flag(p, "own")? == Some(true) {
+        crate::bounce::own_template_file(name).map_or(Ok(()), |file| s.may_read(file))?;
         let yours = crate::bounce::templates();
         let project = crate::bounce::own_template(name).ok_or_else(|| {
             Error::NotFound(format!("template of yours '{name}' (yours are: {})", if yours.is_empty() { "none".into() } else { yours.join(", ") }))
@@ -1444,14 +1446,17 @@ fn file_new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
         "basic" => prefs::new_project(),
         "empty" => Project { channels: Vec::new(), ..prefs::new_project() },
         // One of the user's own wins over a starter of the same name.
-        other => match (crate::bounce::template(other), templates::find(other)) {
-            (Some(own), _) => own,
-            (None, Some(starter)) => {
-                templates::start(s, starter);
-                return Ok(Value::Null);
+        other => {
+            crate::bounce::template_file(other).map_or(Ok(()), |file| s.may_read(file))?;
+            match (crate::bounce::template(other), templates::find(other)) {
+                (Some(own), _) => own,
+                (None, Some(starter)) => {
+                    templates::start(s, starter);
+                    return Ok(Value::Null);
+                }
+                (None, None) => return Err(Error::NotFound(format!("template '{other}' (there are: {})", templates::names().join(", ")))),
             }
-            (None, None) => return Err(Error::NotFound(format!("template '{other}' (there are: {})", templates::names().join(", ")))),
-        },
+        }
     };
     Ok(said(s.replace_project(project, None)))
 }

@@ -57,9 +57,9 @@ pub(crate) const IMPORT_PARAMS: &str = "path, mode? (appendChannels|newProject|i
 pub(crate) const EXPORT_PARAMS: &str = "path, what? (song|pattern|channel; channel is the piano roll's score, one channel of the selected pattern; `mode` says the same), channel? (for channel: the selected one when omitted), split? (byChannel|single: one track for all), expand? (true writes what is heard: arpeggios, echoes, layers, swing)";
 
 pub const COMMANDS: &[Command] = &[
-    no_history(cmd("file.midiInfo", "MIDI file summary", "", "", "path: answers summary, tracks, notes, seconds, bpm, signature, warnings", |_, p| {
+    no_history(cmd("file.midiInfo", "MIDI file summary", "", "", "path: answers summary, tracks, notes, seconds, bpm, signature, warnings", |s, p| {
         let path = path_of(p)?;
-        Ok(info(&load(path)?, path))
+        Ok(info(&load(s, path)?, path))
     })),
     cmd(
         "view.midiImport",
@@ -404,8 +404,8 @@ fn stem(path: &str) -> String {
 }
 
 /// The file at `path`, its ticks counted as the project's.
-fn load(path: &str) -> Result<midi::Smf> {
-    project_midi(path, &read_midi_bytes(path)?)
+fn load(s: &Session, path: &str) -> Result<midi::Smf> {
+    project_midi(path, &read_midi_bytes(s, path)?)
 }
 
 fn project_midi(path: &str, bytes: &[u8]) -> Result<midi::Smf> {
@@ -414,8 +414,8 @@ fn project_midi(path: &str, bytes: &[u8]) -> Result<midi::Smf> {
 
 /// The file at `path`, its ticks counted as the project's, and the file's own tick of each of
 /// each track's changes: changes at two of its ticks may meet at one of the project's.
-fn load_in_order(path: &str) -> Result<(midi::Smf, Vec<Vec<u32>>)> {
-    in_order(path, &read_midi_bytes(path)?)
+fn load_in_order(s: &Session, path: &str) -> Result<(midi::Smf, Vec<Vec<u32>>)> {
+    in_order(path, &read_midi_bytes(s, path)?)
 }
 
 fn in_order(path: &str, bytes: &[u8]) -> Result<(midi::Smf, Vec<Vec<u32>>)> {
@@ -484,12 +484,13 @@ fn is_wheel(what: What) -> bool {
     matches!(what, What::Bend | What::Control(RPN | RPN_FINE | NRPN | NRPN_FINE | DATA_ENTRY | DATA_ENTRY_FINE | RESET_ALL))
 }
 
-fn read_midi_bytes(path: &str) -> Result<Vec<u8>> {
+fn read_midi_bytes(s: &Session, path: &str) -> Result<Vec<u8>> {
+    s.may_read(path)?;
     let failed = |e: &dyn std::fmt::Display| Error::Io(format!("{path}: {e}"));
     if std::fs::metadata(path).map_err(|e| failed(&e))?.len() > MAX_FILE {
         return Err(failed(&format!("a MIDI file of more than {} MB is not read", MAX_FILE >> 20)));
     }
-    crate::read_file(path).map_err(|e| failed(&e))
+    s.read_file(path)
 }
 
 /// When a tick of the file plays, in seconds from its start, by its tempo map.
@@ -526,9 +527,9 @@ const PREVIEW_RELEASE: f64 = 0.05;
 
 /// The notes of the MIDI file at `path` played at its timing by a plain, soft tone (no channel,
 /// no instrument, nothing in the project), and what the file holds as `file.midiInfo` says it.
-pub(crate) fn preview(path: &str) -> Result<(loopcraft_dsp::AudioBuffer, Value)> {
+pub(crate) fn preview(s: &Session, path: &str) -> Result<(loopcraft_dsp::AudioBuffer, Value)> {
     // The import reader normalizes through 960 PPQ. Audition the original event ticks.
-    let bytes = read_midi_bytes(path)?;
+    let bytes = read_midi_bytes(s, path)?;
     let mut result = info(&project_midi(path, &bytes)?, path);
     let source = midi::read_legacy(&bytes).map_err(|e| Error::Io(format!("{path}: {e}")))?;
     let (audio, limits) = render_preview(&source);
@@ -1382,7 +1383,7 @@ fn font(s: &mut Session, path: &str) -> Result<Option<Arc<SoundFont>>> {
     }
     if s.soundfont(path).is_none() {
         let failed = |e: &dyn std::fmt::Display| Error::Io(format!("{path}: {e}"));
-        let parsed = loopcraft_audiofile::parse_sf2(&crate::read_file(path).map_err(|e| failed(&e))?).map_err(|e| failed(&e))?;
+        let parsed = loopcraft_audiofile::parse_sf2(&s.read_file(path)?).map_err(|e| failed(&e))?;
         s.add_soundfont(path, parsed);
     }
     Ok(s.soundfont(path).cloned())
@@ -1759,7 +1760,7 @@ pub(crate) fn import_midi(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn import(s: &mut Session, path: &str, o: &ImportOptions) -> Result<Value> {
-    let (mut smf, order) = load_in_order(path)?;
+    let (mut smf, order) = load_in_order(s, path)?;
     let name = stem(path);
     let mut r = Report { warnings: std::mem::take(&mut smf.warnings), ..Report::default() };
     let split = o.split.unwrap_or(if smf.format == 0 { Split::ByChannel } else { Split::ByTrack });
@@ -1865,7 +1866,7 @@ fn dialog(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("parts").is_none() && (requested_path.is_some() || kept.is_some_and(|kept| kept.split != o.split)) {
         o.parts = None;
     }
-    let smf = load(&path)?;
+    let smf = load(s, &path)?;
     let split = o.split.unwrap_or(if smf.format == 0 { Split::ByChannel } else { Split::ByTrack });
     let listed = listed(&smf, split, &stem(&path));
     if listed.is_empty() {
@@ -2192,7 +2193,7 @@ pub(crate) type Publish = fn(&std::path::Path, &[u8]) -> std::io::Result<()>;
 /// [`export_midi`], writing the file with `publish`.
 pub(crate) fn export_midi_with(s: &mut Session, p: &Value, publish: Publish) -> Result<Value> {
     let path = path_of(p)?;
-    s.may_write(path)?;
+    s.may_write_file(path)?;
     let project = &s.project;
     let (song, only) = match text(p, "what").or(text(p, "mode")) {
         Some("song") => (true, None),

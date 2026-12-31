@@ -5,8 +5,8 @@
 //! | Method | Params | Result |
 //! |---|---|---|
 //! | `engine.execute` | `command`, `params?` | the command's result |
-//! | `engine.actWithin` | `command`, `params?`, `read_roots`, `write_roots` | as `engine.execute`, the files it reads by a preset's name and all it writes held to those folders |
-//! | `engine.executeWithin` | `command`, `params?`, `read_roots` | as `engine.execute`, the files a named preset reads held to those folders |
+//! | `engine.actWithin` | `command`, `params?`, `read_roots`, `write_roots` | as `engine.execute`, the files it reads and writes held to those folders |
+//! | `engine.executeWithin` | `command`, `params?`, `read_roots` | as `engine.execute`, the files it reads held to those folders; it writes none |
 //! | `engine.commands` | | every command: id, label, menu, shortcut, params |
 //! | `engine.inspect` | | project, selection, transport, view, file state, meters |
 //! | `ui.widgets` | `prefix?` | automation key (`id`) and rect (`x`, `y`, `w`, `h`) of every control in the window's access tree; `value`, where a control has one, is what a screen reader is told of it (`+3.2 dB` on a fader or a peak read-out, `Position: 5:01:00` on the transport's display, `Voices: 3` in the performance monitor, a knob's setting in its units); `hint: false` on a control that shows nothing in the hint bar |
@@ -22,7 +22,7 @@
 //! | `ui.find` | `name`, `role?`, `within?`, `index?` | the control's description from the access tree |
 //! | `ui.dock.apply` | `action` | the panels the action closed |
 //! | `ui.dialog.set`, `ui.dialog.confirm`, `ui.dialog.cancel` | `dialog` (`top` or an id), `field`/`value`, `choice?` | |
-//! | `ui.actWithin` | `method` (one of the `ui.*` above), `params?`, `write_roots` | as that method; the files written while its input plays, and by what then waits for a chooser, a question or a render, are held to those folders; recovery copies are left to the user |
+//! | `ui.actWithin` | `method` (one of the `ui.*` above), `params?`, `read_roots`, `write_roots` | as that method; the files read and written while its input plays, and by what then waits for a chooser, a question or a render, are held to those folders; recovery copies are left to the user |
 //! | `ui.pick` | one of `files`, `folder`, `save`, `cancel` | answers the open file chooser |
 //! | `ui.screenshot` | `path?`, `region?` | a PNG of the window, written to `path` or inlined as base64 |
 //! | `harness.advance` | `seconds` (up to 60) | plays that much of the song into nothing, and renders that much of each background job a frame is the clock of: `tick`, `playing` |
@@ -105,21 +105,21 @@ pub(crate) struct Control {
     shots: u64,
 }
 
-/// A request, and the folders that what it does may write to: `ui.actWithin` names them.
+/// A request, and the folders that what it does may read from and write to: `ui.actWithin` names them.
 struct Asked {
     request: ControlRequest,
-    write_roots: Option<Roots>,
+    grants: Option<Roots>,
 }
 
-/// Input that was started, one request or more with the same write roots.
+/// Input that was started, one request or more with the same grants.
 struct Acting {
-    write_roots: Option<Roots>,
+    grants: Option<Roots>,
     /// How many passes ran to their end since all of it was processed.
     settled: u8,
 }
 
-/// The method that carries another and the folders it may write to. A bridge that holds an agent to
-/// file grants sends this: an app too old to know it refuses, rather than writes unchecked.
+/// The method that carries another and the folders it is held to. A bridge that holds an agent to
+/// file grants sends this: an app too old to know it refuses, rather than acts unchecked.
 const ACT_WITHIN: &str = "ui.actWithin";
 
 /// The passes to the end of all that input leads to, the one that processed it included: a shortcut
@@ -131,28 +131,27 @@ fn acts(method: &str) -> bool {
     method.starts_with("ui.") && !matches!(method, "ui.widgets" | "ui.screenshot" | "ui.find")
 }
 
-/// The folders `request` may write to, where it names them.
-fn write_roots(request: &ControlRequest) -> Result<Option<Roots>, String> {
+/// The folders `request` is held to, where it names them.
+fn grants(request: &ControlRequest) -> Result<Option<Roots>, String> {
     if request.method != ACT_WITHIN {
         return Ok(None);
     }
-    let folders = loopcraft_engine::folders(&request.params, "write_roots")?;
-    Roots::new(&[], &folders).map(Some).map_err(|e| e.to_string())
+    loopcraft_engine::grants_in(&request.params).map(Some)
 }
 
-/// Whether `request` starts now: input is held to its own write roots and to no others, so it waits
+/// Whether `request` starts now: input is held to its own grants and to no others, so it waits
 /// until input with others is done with.
 fn may_start(request: &ControlRequest, acting: Option<&Acting>) -> bool {
-    let same = |acting: &Acting| write_roots(request).is_ok_and(|own| own == acting.write_roots);
+    let same = |acting: &Acting| grants(request).is_ok_and(|own| own == acting.grants);
     !acts(&request.method) || acting.is_none_or(same)
 }
 
 impl Asked {
     /// Takes the method that `ui.actWithin` carries out of it. An error gives the request back.
     fn of(mut request: ControlRequest) -> Result<Asked, (ControlRequest, String)> {
-        let write_roots = match write_roots(&request) {
-            Ok(None) => return Ok(Asked { request, write_roots: None }),
-            Ok(write_roots) => write_roots,
+        let grants = match grants(&request) {
+            Ok(None) => return Ok(Asked { request, grants: None }),
+            Ok(grants) => grants,
             Err(why) => return Err((request, why)),
         };
         // An answer of `ui.pick` waits for the next chooser, whoever opens that and whenever.
@@ -161,7 +160,7 @@ impl Asked {
             return Err((request, "'method' must be a ui method that acts at once".into()));
         };
         (request.method, request.params) = (method, request.params["params"].take());
-        Ok(Asked { request, write_roots })
+        Ok(Asked { request, grants })
     }
 }
 
@@ -471,15 +470,15 @@ impl LoopcraftApp {
     /// stays for [`Self::serve_control`], so requests run in the order they came.
     pub(crate) fn take_control_input(&mut self, ctx: &egui::Context) {
         let Some(control) = self.control.as_mut() else { return };
-        // Input with write roots, and any after it, starts in `serve_control`.
-        if control.held.is_some() || control.acting.as_ref().is_some_and(|acting| acting.write_roots.is_some()) {
+        // Input with grants, and any after it, starts in `serve_control`.
+        if control.held.is_some() || control.acting.as_ref().is_some_and(|acting| acting.grants.is_some()) {
             return;
         }
         let (host, settle) = (WindowHost::of(ctx), settle_delay(ctx));
         while let Some(request) = control.channel.next_request_if(|request| is_input(request) && needs_reveal(request, &host).is_none()) {
             let reply = input_reply(&request.method, &request.params, &host).unwrap_or_else(|| unknown(&request.method));
             control.channel.settle(request, reply, None, settle);
-            control.acting = Some(Acting { write_roots: None, settled: 0 });
+            control.acting = Some(Acting { grants: None, settled: 0 });
         }
     }
 
@@ -547,15 +546,15 @@ impl LoopcraftApp {
         self.control = Some(control);
     }
 
-    /// Runs a request through the method table, held to its write roots. They stay in force for input.
+    /// Runs a request through the method table, held to its grants. They stay in force for input.
     fn start(&mut self, asked: Asked, host: &WindowHost, ctx: &egui::Context, control: &mut Control) {
-        let Asked { request, write_roots } = asked;
-        self.session.hold_writes_to(write_roots.clone());
+        let Asked { request, grants } = asked;
+        self.session.hold_to(grants.clone());
         let reply = self.answer(&request, host, ctx, control);
         if acts(&request.method) {
-            control.acting = Some(Acting { write_roots, settled: 0 });
+            control.acting = Some(Acting { grants, settled: 0 });
         } else {
-            self.session.hold_writes_to(control.acting.as_ref().and_then(|acting| acting.write_roots.clone()));
+            self.session.hold_to(control.acting.as_ref().and_then(|acting| acting.grants.clone()));
         }
         control.channel.settle(request, reply, None, settle_delay(ctx));
     }
@@ -568,8 +567,8 @@ impl LoopcraftApp {
         acting.settled = if WindowHost::of(ctx).injected_idle_at_pass_end() { acting.settled + 1 } else { 0 };
         if acting.settled >= SETTLING_PASSES {
             control.acting = None;
-            self.session.hold_writes_to(None);
-        } else if acting.write_roots.is_some() {
+            self.session.hold_to(None);
+        } else if acting.grants.is_some() {
             ctx.request_repaint();
         }
     }

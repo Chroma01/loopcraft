@@ -287,20 +287,22 @@ impl Listing {
 pub(crate) struct Found {
     query: String,
     roots: Vec<String>,
+    /// Searched for an agent, in its folders alone.
+    held: bool,
     pub(super) files: Vec<Entry>,
     truncated: bool,
 }
 
 impl Found {
     /// What the `browser.search` `reply` found for `query` (trimmed and in lower case) over the
-    /// folders `roots`.
-    pub(crate) fn new(query: String, roots: Vec<String>, reply: &Value) -> Found {
-        Found { query, roots, files: entries(&reply["matches"]), truncated: reply["truncated"] == true }
+    /// folders `roots`, or the ones among them that an agent may read (`held`).
+    pub(crate) fn new(query: String, roots: Vec<String>, held: bool, reply: &Value) -> Found {
+        Found { query, roots, held, files: entries(&reply["matches"]), truncated: reply["truncated"] == true }
     }
 
-    /// Whether this is the search for `query` (trimmed and in lower case) over `roots`.
-    pub(crate) fn is_for(&self, query: &str, roots: &[String]) -> bool {
-        self.query == query && self.roots == roots
+    /// Whether this is the search for `query` (trimmed and in lower case) over `roots`, `held` alike.
+    pub(crate) fn is_for(&self, query: &str, roots: &[String], held: bool) -> bool {
+        self.query == query && self.roots == roots && self.held == held
     }
 }
 

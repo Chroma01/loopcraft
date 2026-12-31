@@ -2192,7 +2192,7 @@ fn a_previewed_file_plays_its_notes_at_its_timing_and_changes_nothing() {
     };
     let path = saved(&dir, "two.mid", &two);
 
-    let (audio, info) = preview(&path).unwrap();
+    let (audio, info) = preview(&Session::default(), &path).unwrap();
     assert_eq!(info["notes"], 2);
     let rate = f64::from(audio.sample_rate);
     let span = |from: f64, to: f64| &audio.channels[0][(from * rate) as usize..(to * rate) as usize];
@@ -2238,9 +2238,9 @@ fn preview_keeps_sub_project_tick_notes_and_tempo_changes() {
             tracks: vec![Track { notes: vec![note(0, 120, 69, 100, 0)], ..Track::default() }],
             ..Smf::default()
         };
-        let (first, _) = preview(&saved(&dir, "first.mid", &smf)).unwrap();
+        let (first, _) = preview(&Session::default(), &saved(&dir, "first.mid", &smf)).unwrap();
         smf.tracks[0].notes.push(note(second, 120, 81, 100, 0));
-        let (both, _) = preview(&saved(&dir, "both.mid", &smf)).unwrap();
+        let (both, _) = preview(&Session::default(), &saved(&dir, "both.mid", &smf)).unwrap();
         // 120 BPM up to the change, then 60. The second tone starts with a zero sample.
         let onset = ((0.5 * f64::from(change) + f64::from(second - change)) / f64::from(ppq) * f64::from(PREVIEW_RATE)) as usize;
         assert_eq!(&first.channels[0][..=onset], &both.channels[0][..=onset]);

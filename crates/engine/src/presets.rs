@@ -641,9 +641,9 @@ fn list(_: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Resets the plugin to its defaults (keeping the files it plays), then applies the preset: the
-/// factory one of that name, else the user's. The files the user's reads are held to `roots`.
-pub(crate) fn load(plugin: &mut Plugin, name: &str, roots: Option<&Roots>) -> Result<()> {
-    let Some(preset) = of(plugin.kind).find(|pr| pr.name.eq_ignore_ascii_case(name)) else { return userpresets::load(plugin, name, roots) };
+/// factory one of that name, else the user's. The files the user's reads are held to `grants`.
+pub(crate) fn load(plugin: &mut Plugin, name: &str, grants: Option<&Roots>) -> Result<()> {
+    let Some(preset) = of(plugin.kind).find(|pr| pr.name.eq_ignore_ascii_case(name)) else { return userpresets::load(plugin, name, grants) };
     plugin.reset();
     for (id, value) in preset.params {
         plugin.set_by_id(id, *value);
@@ -659,10 +659,10 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(Error::BadParam("'kind' must be a plugin id".into()));
     }
     let kind = kind_param(p)?;
-    let roots = s.read_roots.clone();
+    let grants = s.grants().cloned();
     let checked = |plugin: &mut Plugin, what: String| match kind {
         Some(kind) if kind != plugin.kind => Err(Error::BadParam(format!("{what} is not {}", kind.label()))),
-        _ => load(plugin, name, roots.as_ref()),
+        _ => load(plugin, name, grants.as_ref()),
     };
     if p.get("slot").is_some() {
         let (insert, slot) = (index(p, "insert", s.insert)?, index(p, "slot", 0)?);

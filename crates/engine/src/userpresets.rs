@@ -5,7 +5,7 @@
 //! defaults. A preset of a plugin that plays a file keeps the file's path too.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use craft_mcp::roots::{Access, Roots};
 use loopcraft_project::{Plugin, PluginKind};
@@ -212,20 +212,16 @@ fn take_files(plugin: &mut Plugin, saved: &Saved) {
 }
 
 /// Resets `plugin` to its defaults and applies the user's preset `name` of its kind (`preset.apply`
-/// looks among the factory presets first). With `roots`, the preset's file is checked against them
+/// looks among the factory presets first). With `grants`, the preset's file is checked against them
 /// before it is opened, and the files it plays before the plugin takes them.
-pub(crate) fn load(plugin: &mut Plugin, name: &str, roots: Option<&Roots>) -> Result<()> {
+pub(crate) fn load(plugin: &mut Plugin, name: &str, grants: Option<&Roots>) -> Result<()> {
     let kind = plugin.kind;
     let Some(own) = find(kind, name) else {
         let known: Vec<String> = presets::of(kind).map(|factory| factory.name.to_string()).chain(of(kind)).collect();
         return Err(Error::NotFound(format!("{} has no preset '{name}' (it has: {})", kind.label(), known.join(", "))));
     };
     let path = file(kind, &own)?;
-    let allow = |path: &Path| match roots {
-        Some(roots) => roots.check(path, Access::Read).map(drop).map_err(|e| Error::BadParam(e.to_string())),
-        None => Ok(()),
-    };
-    allow(&path)?;
+    crate::granted(grants, &path, Access::Read)?;
     let unfit = |why: String| Error::Io(format!("{} is not a {} preset: {why}", path.display(), kind.label()));
     let saved: Saved = serde_json::from_slice(&crate::read_file(&path).map_err(io(&path))?).map_err(|e| unfit(e.to_string()))?;
     if saved.kind != kind {
@@ -233,7 +229,7 @@ pub(crate) fn load(plugin: &mut Plugin, name: &str, roots: Option<&Roots>) -> Re
     }
     let mut named = Plugin::new(kind);
     take_files(&mut named, &saved);
-    named.files().try_for_each(|file| allow(Path::new(file)))?;
+    named.files().try_for_each(|file| crate::granted(grants, file, Access::Read))?;
     plugin.reset();
     take_files(plugin, &saved);
     // By id: what the plugin no longer has is passed over, and `set` brings the rest into range.

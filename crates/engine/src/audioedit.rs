@@ -507,7 +507,7 @@ impl Session {
     /// its channel no longer plays, once an undo took it back, is none.)
     pub fn editor_pending(&self) -> bool {
         let envelope = !self.view.audio_editor.envelope.is_empty() && self.envelope_is_over_its_sample();
-        envelope || self.editing.work.as_ref().is_some_and(Work::has_edits)
+        envelope || self.editing.work.as_ref().is_some_and(|w| w.has_edits())
     }
 
     /// Whether the editor still shows the sample its gain envelope was drawn over, which its work tells.
@@ -525,7 +525,7 @@ impl Session {
             if !self.envelope_is_over_its_sample() {
                 let editor = &self.view.audio_editor;
                 let shown = self.project.channels.iter().position(|c| Some(c.id) == editor.channel);
-                self.editing.work = shown.map(|i| new_work(self, i, editor.pad)).transpose()?;
+                self.editing.work = shown.map(|i| new_work(self, i, editor.pad)).transpose()?.map(Arc::new);
             }
         }
         self.view.audio_editor.envelope = points;
@@ -788,7 +788,7 @@ fn effect_slots(s: &Session, p: &Value) -> Result<(Vec<EffectSlot>, String)> {
     let mut plugin = Plugin::new(kind);
     let preset = text(p, "preset").filter(|name| !name.is_empty());
     if let Some(name) = preset {
-        crate::presets::load(&mut plugin, name, s.read_roots.as_ref())?;
+        crate::presets::load(&mut plugin, name, s.grants())?;
     }
     let name = preset.map_or_else(|| kind.label().to_string(), |preset| format!("{} {preset}", kind.label()));
     Ok((vec![EffectSlot { plugin, ..EffectSlot::default() }], name))
@@ -817,7 +817,7 @@ fn op(s: &mut Session, p: &Value) -> Result<Value> {
         open(s, &json!({"channel": i, "pad": pad}))?;
     }
     if !s.editing.work.as_ref().is_some_and(|w| holds(w, s, i, pad)) {
-        s.editing.work = Some(new_work(s, i, pad)?);
+        s.editing.work = Some(new_work(s, i, pad)?.into());
     }
     let buf = audio(s, i, pad)?;
     let (label, made) = match step_of(s, p, (i, pad), &buf)? {
@@ -826,7 +826,7 @@ fn op(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let editor = &s.view.audio_editor;
     let marks: Marks = (editor.markers.clone(), editor.envelope.clone());
-    let Some(w) = s.editing.work.as_mut() else { return Err(Error::NotFound("the editor's edits".into())) };
+    let Some(w) = s.editing.work.as_mut().map(Arc::make_mut) else { return Err(Error::NotFound("the editor's edits".into())) };
     let (after, moved) = w.push(label, made.clone(), marks)?;
     let editor = &mut s.view.audio_editor;
     follow(editor, &made, &buf, after.frames());
@@ -843,7 +843,7 @@ fn op(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn step(s: &mut Session, back: bool) -> Result<Value> {
     let editor = &mut s.view.audio_editor;
-    let Some(w) = s.editing.work.as_mut() else { return Ok(json!({"changed": false})) };
+    let Some(w) = s.editing.work.as_mut().map(Arc::make_mut) else { return Ok(json!({"changed": false})) };
     let Some(step) = (if back { w.undo() } else { w.redo() }) else { return Ok(json!({"changed": false})) };
     // The step keeps the marks of the other side of it.
     let label = step.label.clone();
@@ -862,7 +862,7 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     let editor = &mut s.view.audio_editor;
     let dropped = s.editing.work.take().map_or(0, |w| {
         let count = w.steps.len();
-        if let Some(markers) = w.revert_markers() {
+        if let Some(markers) = Arc::unwrap_or_clone(w).revert_markers() {
             editor.markers = markers;
         }
         count
@@ -956,12 +956,13 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     p["background"] = json!(false);
     let p = &p;
     let (i, pad) = target(s, p)?;
+    let dir = s.output_dir()?;
     if shown(s, i, pad) {
         // The editor's own edits, this one last, written together.
         let buf = audio(s, i, pad)?;
         let (from, to) = range(s, p, i, pad, buf.frames());
         op(s, p)?;
-        let mut out = commit(s)?.ok_or_else(|| Error::BadParam("there was nothing to apply".into()))?;
+        let mut out = commit_in(s, &dir)?.ok_or_else(|| Error::BadParam("there was nothing to apply".into()))?;
         (out["from"], out["to"]) = (json!(from), json!(to));
         return Ok(out);
     }
@@ -975,7 +976,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     };
     work.push(label, made, Marks::default())?;
     let regions = work.regions();
-    let mut out = write(s, &s.output_dir()?, (i, pad), (*work.current()).clone(), regions.moved, regions.looped)?;
+    let mut out = write(s, &dir, (i, pad), (*work.current()).clone(), regions.moved, regions.looped)?;
     (out["from"], out["to"]) = (json!(from), json!(to));
     Ok(out)
 }
@@ -1218,6 +1219,7 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     if same(&folder, &out) || Path::new(&folder) == Path::new(&out) {
         return Err(Error::BadParam("the files go into another folder: the originals are never written over".into()));
     }
+    s.may_read(&folder)?;
     s.may_write(&out)?;
     let audio_file = |path: &PathBuf| {
         let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
@@ -1230,7 +1232,8 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let label = format!("Process {}", Path::new(&folder).file_name().and_then(|n| n.to_str()).unwrap_or("folder"));
     let count = files.len();
-    let out = jobs::run(s, p, label, None, |_| Ok(BatchJob::new(files, PathBuf::from(out), edits)))?;
+    let grants = s.grants().cloned();
+    let out = jobs::run(s, p, label, None, |_| Ok(BatchJob::new(files, PathBuf::from(out), edits, grants)))?;
     s.view.audio_editor.batch = None;
     let mut value = out.value;
     value["count"] = json!(count);

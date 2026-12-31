@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use craft_mcp::roots::{Access, Roots};
 use loopcraft_audio::FxRender;
 use loopcraft_audiofile::{WavFormat, encode_wav};
 use loopcraft_dsp::AudioBuffer;
@@ -77,6 +78,7 @@ impl Op {
 /// The editor's markers and gain envelope (frames and decibels), as they were before a step.
 pub(crate) type Marks = (Vec<usize>, Vec<(usize, f32)>);
 
+#[derive(Clone)]
 pub(crate) struct Step {
     pub label: String,
     pub op: Op,
@@ -110,12 +112,14 @@ impl Regions {
 
 /// Once the oldest edit falls out of undo, Revert still needs the original
 /// markers and Apply still needs the changes to the sampler's regions.
+#[derive(Clone)]
 struct Folded {
     markers: Vec<usize>,
     regions: Regions,
 }
 
 /// The edits made to one open sample.
+#[derive(Clone)]
 pub(crate) struct Work {
     /// The channel (by id), the pad and the file the edits are of.
     pub channel: u32,
@@ -270,7 +274,8 @@ impl Work {
 
 /// The audio editor's working state beside the serde view: the open sample's edits and the clipboard.
 pub struct Editing {
-    pub(crate) work: Option<Work>,
+    /// (Shared, so that what a command found is kept while it runs, for if it fails.)
+    pub(crate) work: Option<Arc<Work>>,
     /// What Cut or Copy took, from whichever sample: Paste puts it into any.
     pub(crate) clipboard: Option<Arc<AudioBuffer>>,
     /// [`BUDGET`], but for tests.
@@ -319,6 +324,8 @@ pub(crate) struct BatchJob {
     pub files: Vec<PathBuf>,
     pub out: PathBuf,
     pub edits: Vec<Edit>,
+    /// Those of the command: a file in the folder can be a link to elsewhere.
+    grants: Option<Roots>,
     done: usize,
     written: Vec<String>,
     skipped: Vec<Value>,
@@ -327,13 +334,14 @@ pub(crate) struct BatchJob {
 }
 
 impl BatchJob {
-    pub fn new(files: Vec<PathBuf>, out: PathBuf, edits: Vec<Edit>) -> Self {
-        BatchJob { files, out, edits, done: 0, written: Vec::new(), skipped: Vec::new(), made_out: false, finished: false }
+    pub fn new(files: Vec<PathBuf>, out: PathBuf, edits: Vec<Edit>, grants: Option<Roots>) -> Self {
+        BatchJob { files, out, edits, grants, done: 0, written: Vec::new(), skipped: Vec::new(), made_out: false, finished: false }
     }
 
     /// One file read, edited and written; why not, when it is not.
     fn process(&self, file: &Path) -> std::result::Result<String, String> {
         let ext = file.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+        crate::granted(self.grants.as_ref(), file, Access::Read).map_err(|e| e.to_string())?;
         let bytes = crate::read_file(file).map_err(|e| e.to_string())?;
         let mut audio = loopcraft_audiofile::decode(bytes, ext.as_deref()).map_err(|e| e.to_string())?;
         for e in &self.edits {

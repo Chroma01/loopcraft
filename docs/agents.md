@@ -20,15 +20,22 @@ serves the Model Context Protocol on stdio with a headless session. Tools: `exec
 Both root options are required. Give the server the smallest input and output folders it needs.
 Use an explicit path to save. Run scripts in the headless session so that each command can be
 checked against the same grants. The bridge cannot enforce those checks inside an app script.
-Commands also write files that they name themselves, such as edited audio in `recordings/` beside
-the project. These are held to the write roots like the files you name, so save the project inside a
-write root first. Files kept in the user data folder (presets, templates, scripts) are refused, and
-recovery copies are left for the user to open, recover or discard. LoopCraft's own preferences and
-backups are still written; `backup_folder` can only be set to a folder in a write root.
-Over the bridge the app does these checks, for clicks and keys as well, and holds the files that a
-named preset reads to the read roots; an app too old to do so refuses the request. While clicks and
-keys play, the same holds for what the user does. What waits for a file chooser, a question or a
-render keeps the roots it was asked for under.
+Commands also read and write files that you did not name: the samples of a project, or edited audio
+in `recordings/` beside it. These are held to the roots like the files you name:
+
+- What a project you open names outside the read roots is not loaded, nor packed or copied by an
+  export, and the answer says so. Other commands that would bring such a file in are refused. Edits,
+  renders and takes that were put in a write root can be used while they are loaded.
+- Save the project inside a write root before a command that writes beside it.
+- Presets, templates and scripts in the user data folder are read only if it is in the read roots,
+  and are not written. Recovery copies are left for the user to open, recover or discard.
+- LoopCraft's own preferences and backups are still written; `backup_folder` can only be set to a
+  folder in a write root.
+
+Over the bridge the app does these checks, for clicks and keys as well; an app too old to do so
+refuses the request. While clicks and keys play, the same holds for what the user does. What waits
+for a file chooser, a question, a render or a take keeps the roots it was asked for under. What the
+user already has open can be seen, played, edited and rendered.
 
 To drive the real window, start the app with a control port and bridge to it:
 

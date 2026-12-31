@@ -446,7 +446,7 @@ fn step(s: &mut Session) -> std::result::Result<(), String> {
 }
 
 /// The script a command names: its `text`, a file at `path`, or one of the user's by `name`.
-fn source(p: &Value) -> Result<String> {
+fn source(s: &Session, p: &Value) -> Result<String> {
     let path = match (text(p, "text"), text(p, "path"), text(p, "name")) {
         (Some(text), ..) if text.len() > MAX_BYTES => return Err(Error::BadParam(format!("a script holds {MAX_BYTES} bytes at most"))),
         (Some(text), ..) => return Ok(text.to_string()),
@@ -460,16 +460,17 @@ fn source(p: &Value) -> Result<String> {
         }
         (None, None, None) => return Err(Error::BadParam("'text', 'path' or 'name' (one of your scripts) is required".into())),
     };
+    s.may_read(&path)?;
     let shown = path.display();
     if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > MAX_BYTES as u64) {
         return Err(Error::Io(format!("{shown}: a script holds {MAX_BYTES} bytes at most")));
     }
-    let bytes = crate::read_file(&path).map_err(|e| Error::Io(format!("{shown}: {e}")))?;
+    let bytes = s.read_file(&path)?;
     String::from_utf8(bytes).map_err(|_| Error::Io(format!("{shown}: not a text file")))
 }
 
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
-    let text = source(p)?;
+    let text = source(s, p)?;
     let typed = flag(p, "typed")? == Some(true);
     if typed {
         let history = &mut s.scripts.history;
@@ -493,7 +494,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         Err(fault) => return Err(failed(s, fault)),
     };
     let (before, selected, undo, redo) = (s.project.clone(), (s.pattern, s.channel, s.insert), s.undo.clone(), s.redo.clone());
-    let pattern_ids = s.pattern_ids.clone();
+    let (pattern_ids, bank, kept_out) = (s.pattern_ids.clone(), s.bank.clone(), s.kept_out.clone());
     let (program, pending) = (s.controllers.program, s.controllers.outbox.len());
     let (armed, track_edits, mixer_edits) = (s.view.arrange.armed, s.track_edits, s.mixer_edits);
     let (path, dirty, stepped) = (s.path.clone(), s.dirty, s.scripts.stepped);
@@ -525,6 +526,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             crate::hosting::carry_removed(s, &base, &mut restored);
             (s.project, (s.pattern, s.channel, s.insert), s.undo, s.redo, s.last_drag, s.path) = (restored, selected, undo, redo, None, path);
             s.pattern_ids = pattern_ids;
+            s.restore_files(bank, kept_out);
             s.view.arrange.armed = armed;
             s.controllers.program = program;
             s.controllers.outbox.truncate(pending);
@@ -618,9 +620,9 @@ fn audit(lines: &[Line], known: &mut BTreeSet<String>, looped: bool, errors: &mu
     }
 }
 
-fn check(_: &mut Session, p: &Value) -> Result<Value> {
+fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut errors, mut warnings) = (Vec::new(), Vec::new());
-    match parse(&source(p)?) {
+    match parse(&source(s, p)?) {
         Ok(script) => audit(&script.lines, &mut BTreeSet::new(), false, &mut errors, &mut warnings),
         Err((at, why)) => errors.push(format!("line {at}: {why}")),
     }

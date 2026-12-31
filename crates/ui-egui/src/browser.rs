@@ -256,7 +256,7 @@ fn find(app: &mut LoopcraftApp, query: String, roots: Vec<String>) -> model::Fou
     // Opening the folder of a vanished result refreshes the same query over the same roots.
     app.browser.tree = None;
     let reply = app.exec("browser.search", json!({"query": query, "limit": model::MAX_FOUND})).unwrap_or_default();
-    model::Found::new(query, roots, &reply)
+    model::Found::new(query, roots, app.session.grants().is_some(), &reply)
 }
 
 /// The tree of this pass. The search's files are brought up to date first: the folders are walked
@@ -265,7 +265,10 @@ fn find(app: &mut LoopcraftApp, query: String, roots: Vec<String>) -> model::Fou
 fn build(app: &mut LoopcraftApp) -> Arc<Tree> {
     let query = app.browser.query.trim().to_lowercase();
     let roots = library::folders();
-    if !query.is_empty() && matches!(app.browser.tab, Tab::All | Tab::Files) && !app.browser.found.as_ref().is_some_and(|found| found.is_for(&query, &roots)) {
+    if !query.is_empty()
+        && matches!(app.browser.tab, Tab::All | Tab::Files)
+        && !app.browser.found.as_ref().is_some_and(|found| found.is_for(&query, &roots, app.session.grants().is_some()))
+    {
         app.browser.found = Some(find(app, query.clone(), roots.clone()));
     }
     model::build(app, query, roots)
