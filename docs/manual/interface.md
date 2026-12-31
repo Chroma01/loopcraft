@@ -101,7 +101,8 @@ the size of the app window. Drag the divider between them to resize the column.
 
 - Tiled, the keys at the right of a window's title bar **float** it, **minimise** it to its title
   bar and **close** it; double-click a title bar to **maximise** the window in the workspace, and
-  again to put it back. A floating window can be moved anywhere; the same key docks it again.
+  again to put it back. A floating window can be moved anywhere on the desktop (on Wayland it stays
+  inside the main LoopCraft window); the same key docks it again.
 - Double-click a pattern clip in the playlist, or a pattern in the list beside it, to open that
   pattern in the piano roll, or in the channel rack when the rack can show it as steps (see
   [Playlist](playlist.md#layout)).
