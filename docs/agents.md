@@ -34,6 +34,8 @@ in `recordings/` beside it. These are held to the roots like the files you name:
 - Only the user can add or remove folders to look for installed plugins in, or start the search
   (`plugin.rescan`).
 - A listing or search of files leaves out what is outside the read roots, also behind a link.
+- The file manager opens only on a file or folder whose containing folder is in the read roots, since
+  its window lists that folder. It is asked for by clicks and keys alone.
 - Save the project inside a write root before a command that writes beside it.
 - Presets, templates and scripts in the user data folder are listed and read only if the folder they
   are in is in the read roots (each plugin's presets have a folder of their own). They are saved

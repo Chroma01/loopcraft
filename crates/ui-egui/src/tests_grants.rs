@@ -13,7 +13,7 @@ use craft_mcp::roots::Roots;
 use egui_kittest::kittest::Queryable as _;
 use loopcraft_automation::Backend;
 use loopcraft_automation::access::Scoped;
-use loopcraft_engine::{Session, autosave};
+use loopcraft_engine::{Session, autosave, jobs};
 use serde_json::{Value, json};
 
 use crate::rig::{Rig, sandbox};
@@ -938,4 +938,65 @@ fn input_that_waits_for_a_hidden_window_keeps_nothing_else_waiting() {
     assert!(saved.try_recv().unwrap()["ok"] == true && copy.exists());
     rig.frames(30);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Everything in the app that opens the file manager, for the user and for an agent, on what is in the
+/// read root and on what is not.
+#[test]
+fn the_file_manager_opens_for_an_agent_only_on_what_it_may_read() {
+    for place in ["inside", "outside"] {
+        let dir = sandbox("grants-reveal");
+        let inside = dir.join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        // (Made absolute as the read root is.)
+        let data = dir.canonicalize().unwrap().join(place).join("data");
+        let (scripts, backups, loops) = (data.join("scripts"), data.join("backups"), data.join("loops"));
+        for folder in [&scripts, &backups, &loops] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let kick = loops.join("kick.wav");
+        std::fs::write(&kick, "").unwrap();
+        autosave::set_data_dir(data.clone());
+        let mut session = Session::default();
+        session.execute("browser.addFolder", &json!({"path": loops})).unwrap();
+        session.execute("options.files", &json!({"open": true})).unwrap();
+        let render = data.join("song.wav");
+        session.jobs.finished.push(jobs::Finished { id: 1, label: "Export song.wav".into(), result: Ok(json!({"path": render})) });
+        session.jobs.ended += 1;
+        let (rig, mut agent) = agent(session, &inside);
+        // The user has the folder open in the browser, with the file selected.
+        rig.borrow_mut().click("browser.tab.files");
+        rig.borrow_mut().click(&format!("browser.dir.{}", loops.display()));
+        let row = format!("browser.file.{}", kick.display());
+        rig.borrow_mut().click(&row);
+        let item = format!("{row}.menu.showInFileManager");
+        let ways: [(&[&str], &str, &Path); 6] = [
+            (&["menu.tools", "menu.tools.sub.scripts"], "menu.scripts.folder", &scripts),
+            (&[], "files.data.open", &data),
+            (&[], "files.backup.open", &backups),
+            (&[], "browser.reveal", &kick),
+            (&[&row], &item, &kick),
+            (&[], "jobs.done.1.reveal", &render),
+        ];
+        for by_agent in [true, false] {
+            for (before, opens, shown) in ways {
+                let case = format!("{opens}, {place}, by the agent: {by_agent}");
+                for id in before.iter().chain([&opens]) {
+                    let click = json!({"id": id, "button": if **id == row { "secondary" } else { "primary" }});
+                    if by_agent {
+                        agent.call("ui.click", &click).unwrap();
+                    } else {
+                        rig.borrow_mut().send("ui.click", click);
+                    }
+                }
+                let revealed = std::mem::take(&mut rig.borrow_mut().h.state_mut().jobs.revealed);
+                let may = place == "inside" || !by_agent;
+                assert_eq!(revealed, if may { vec![shown.to_path_buf()] } else { Vec::new() }, "{case}");
+                let status = rig.borrow().app().status.clone();
+                assert_eq!(status.contains("outside the read root"), !may, "{case}: {status}");
+                rig.borrow_mut().h.state_mut().status.clear();
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

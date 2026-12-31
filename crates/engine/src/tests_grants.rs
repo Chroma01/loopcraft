@@ -1117,3 +1117,40 @@ fn a_kit_from_a_folder_leaves_out_links_that_lead_out_of_the_read_root() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The file manager's window lists the folder that what it shows is in.
+#[cfg(unix)]
+#[test]
+fn the_file_manager_shows_only_what_is_in_a_folder_in_the_read_root() {
+    let dir = autosave::data_dir().unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+    for folder in [&inside.join("deeper"), &outside] {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("pad.wav"), "").unwrap();
+    }
+    for (link, to) in [("out.wav", outside.join("pad.wav")), ("in.wav", inside.join("deeper/pad.wav")), ("whole", inside.clone())] {
+        std::os::unix::fs::symlink(to, inside.join(link)).unwrap();
+    }
+    let shown = [
+        ("inside/deeper", "inside/deeper"),
+        ("inside/deeper/pad.wav", "inside/deeper/pad.wav"),
+        ("inside/none.wav", "inside/none.wav"),
+        ("inside/in.wav", "inside/deeper/pad.wav"),
+    ];
+    let refused = ["inside", "inside/deeper/..", "inside/whole", "inside/out.wav", "outside/pad.wav", "outside/none.wav"];
+    let mut s = Session::default();
+    for path in shown.map(|(path, _)| path).iter().chain(&refused) {
+        assert_eq!(s.to_reveal(&dir.join(path)).unwrap(), dir.join(path), "{path}, for the user");
+    }
+    s.hold_to(Some(Roots::new(std::slice::from_ref(&inside), &[]).unwrap()));
+    for (path, found) in shown {
+        assert_eq!(s.to_reveal(&dir.join(path)).unwrap(), dir.join(found), "{path}");
+    }
+    for path in refused {
+        let why = s.to_reveal(&dir.join(path)).unwrap_err().to_string();
+        assert!(why.contains("outside the read root"), "{path}: {why}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

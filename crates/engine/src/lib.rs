@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use craft_mcp::roots::{Access, Roots};
+use craft_mcp::roots::{Access, Roots, display_path};
 use destination::Destination;
 use loopcraft_audio::{PlayMode, Renderer, SampleBank};
 pub use loopcraft_audio::{SPECTRUM_BINS, Snapshot};
@@ -1127,6 +1127,16 @@ impl Session {
     /// [`Self::finds_file`] for a folder.
     pub fn finds_folder(&self, path: impl AsRef<std::path::Path>) -> bool {
         self.may_read(&path).is_ok() && path.as_ref().is_dir()
+    }
+
+    /// What to show in the file manager for `path`. Its window lists the folder `path` is in, so where
+    /// [`Self::hold_to`] is in force that folder has to be readable too, with every link followed.
+    pub fn to_reveal(&self, path: &std::path::Path) -> Result<std::path::PathBuf> {
+        let Some(grants) = self.grants() else { return Ok(path.to_path_buf()) };
+        let found = grants.check(path, Access::Read).map_err(|e| Error::BadParam(e.to_string()))?;
+        let found = display_path(&found);
+        self.may_read(found.parent().unwrap_or(&found))?;
+        Ok(found)
     }
 
     /// [`read_file`] for a file that a command was given or found.
