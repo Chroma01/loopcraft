@@ -154,7 +154,9 @@ take away without writing a file.
   region or loop marker, a song with an End marker goes round the whole song, and each pass through
   it is a take the same way. A clip's
   menu then has **Use this take**, **Use next take**, **Use previous take** and **Delete other
-  takes**; the take that plays is drawn on top. With Loop record off, a loop region or loop marker
+  takes**; the take that plays is drawn on top. A clip's takes are the clips of its group that lie
+  over it on its track, so after cutting the stack each part keeps its own choice of take, and
+  neither item touches the other parts or clips grouped with it elsewhere. With Loop record off, a loop region or loop marker
   keeps only its first pass, while going round the whole song keeps the recording whole as one
   clip, as does a song with no End marker, which plays on.
   A sliver of a pass after the last wrap (under a quarter of a second) is not kept; at most the
