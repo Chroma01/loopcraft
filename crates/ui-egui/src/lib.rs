@@ -409,9 +409,14 @@ fn command_tables(defs: Vec<CommandDef>, generation: u64, prefs: &prefs::Prefs, 
     let keymap = Keymap::new(defs.clone(), scopes, platform).with_overrides(shortcut_overrides(prefs, platform));
     // A refused catalog leaves every engine shortcut and menu state out: the hint well says why.
     // Alt+F8 is the browser's key, as in every version of the app: the framework's keyboard
-    // resize of a floating window gives it up (its title-row menu still offers Size).
+    // resize of a floating window gives it up (its title-row menu still offers Size). Shift+Alt+T
+    // adds a time signature change: the framework's Saturation blend mode, which no panel here
+    // offers, gives it up too.
     match AppCatalog::new(defs, generation) {
-        Ok(catalog) => (keymap, Some(catalog.replace_defaults(WindowCommand::Size.id(), Vec::new())), String::new()),
+        Ok(catalog) => {
+            let catalog = catalog.replace_defaults(WindowCommand::Size.id(), Vec::new()).replace_defaults("blendMode.saturation", Vec::new());
+            (keymap, Some(catalog), String::new())
+        }
         Err(error) => (keymap, None, format!("The commands' shortcuts and menu states are not available: {error}")),
     }
 }
@@ -1321,6 +1326,14 @@ impl LoopcraftApp {
             let project = &self.session.project;
             let signature = format!("{}/{}", project.beats_per_bar, project.beat_unit);
             self.ask("Time signature", &signature, "pattern.timeSignature", json!({}));
+            return;
+        }
+        // A signature change without its signature asks for it, at the song's playhead (the start of the song in pattern mode, as the tempo lane reads).
+        if id == "marker.signature" && params.get("numerator").is_none() && params.get("name").is_none() {
+            let at = if self.session.song_mode { self.transport.tick as loopcraft_project::Tick } else { 0 };
+            let bars = self.session.project.bars();
+            let signature = format!("{}/{}", bars.at(at).beats, bars.at(at).unit);
+            self.ask("Time signature", &signature, "marker.signature", json!({"tick": at}));
             return;
         }
         if id == "file.saveAsTemplate" {

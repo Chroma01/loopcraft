@@ -263,7 +263,7 @@ pub const COMMANDS: &[Command] = &[
         "marker.signature",
         "Add time signature change",
         "",
-        "",
+        "Shift+Alt+T",
         "tick? or bar? (1 = the first, as the ruler counts; the playhead when both are omitted), numerator (1–32), denominator? (1, 2, 4, 8, 16 or 32; the one in \
          force there), or name ('7/8'): from the nearest bar line on the song is in that signature; it replaces a change already there, and at the start of the \
          song it is the project's own signature",
