@@ -197,7 +197,7 @@ fn recent(ui: &mut Ui, session: &Session, chosen: &RefCell<Vec<Chosen>>) {
 /// to its command, so that it shows the script's key and runs as that key does; and, where there is
 /// a file system to show, the folder they are kept in (`menu.scripts.folder`).
 fn scripts(ui: &mut Ui, session: &Session, files: bool, chosen: &RefCell<Vec<Chosen>>) {
-    let names = loopcraft_engine::scripts::names(session.viewer());
+    let names = widgets::listed_once(ui, "menu.scripts", || loopcraft_engine::scripts::names(session.viewer()));
     if !names.is_empty() {
         let _ = Divider::horizontal().show(ui);
     }
@@ -216,7 +216,7 @@ fn scripts(ui: &mut Ui, session: &Session, files: bool, chosen: &RefCell<Vec<Cho
 /// folder while the submenu is open, in the order `file.templates` lists them
 /// (`menu.file.template.<n>`). However many there are, the submenu scrolls inside the window.
 fn templates(ui: &mut Ui, session: &Session, chosen: &RefCell<Vec<Chosen>>) {
-    let yours = loopcraft_engine::bounce::templates(session.viewer());
+    let yours = widgets::listed_once(ui, "menu.file.template", || loopcraft_engine::bounce::templates(session.viewer()));
     if !yours.is_empty() {
         let _ = Divider::horizontal().show(ui);
     }

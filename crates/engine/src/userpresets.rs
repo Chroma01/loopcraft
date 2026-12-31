@@ -41,10 +41,10 @@ struct Saved {
 }
 
 /// The presets on disk as last listed, with the folder they were listed from (tests and
-/// portable installs move it): asking costs a clone, not a walk through the folder.
+/// portable installs move it) and whom for: asking costs a clone, not a walk through the folder.
 #[derive(Default)]
 struct Listed {
-    presets: Option<(PathBuf, Vec<(PluginKind, String)>)>,
+    presets: Option<((PathBuf, Option<Roots>), Vec<(PluginKind, String)>)>,
     revision: u64,
 }
 
@@ -68,21 +68,19 @@ fn readable(kind: PluginKind, grants: Option<&Roots>) -> Result<PathBuf> {
 
 /// Every user preset that the `grants` let be read, by plugin and then by name.
 pub fn all(grants: Option<&Roots>) -> Vec<(PluginKind, String)> {
-    let named = |kind: PluginKind, names: Vec<String>| names.into_iter().map(move |name| (kind, name));
-    if grants.is_some() {
-        return PluginKind::ALL.iter().flat_map(|kind| named(*kind, of(*kind, grants))).collect();
-    }
     let Ok(folder) = folder() else { return Vec::new() };
-    if let Some(presets) = LISTED.with(|listed| listed.presets.as_ref().filter(|(of, _)| *of == folder).map(|(_, presets)| presets.clone())) {
+    let asked = (folder, grants.cloned());
+    if let Some(presets) = LISTED.with(|listed| listed.presets.as_ref().filter(|(of, _)| *of == asked).map(|(_, presets)| presets.clone())) {
         return presets;
     }
-    let presets: Vec<_> = PluginKind::ALL.iter().flat_map(|kind| named(*kind, names_in(&folder.join(kind.id()), None))).collect();
-    LISTED.with(|listed| listed.presets = Some((folder, presets.clone())));
+    let presets: Vec<_> = PluginKind::ALL.iter().flat_map(|kind| names_in(*kind, grants).into_iter().map(|name| (*kind, name))).collect();
+    LISTED.with(|listed| listed.presets = Some((asked, presets.clone())));
     presets
 }
 
-/// The presets kept in `folder` that the `grants` let be read, by name.
-fn names_in(folder: &std::path::Path, grants: Option<&Roots>) -> Vec<String> {
+/// [`of`], read from the disk.
+fn names_in(kind: PluginKind, grants: Option<&Roots>) -> Vec<String> {
+    let Ok(folder) = readable(kind, grants) else { return Vec::new() };
     let files = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path());
     let mut names: Vec<String> = files
         .filter(|path| path.extension().is_some_and(|ext| ext == "json") && crate::granted(grants, path, Access::Read).is_ok())
@@ -96,10 +94,7 @@ fn names_in(folder: &std::path::Path, grants: Option<&Roots>) -> Vec<String> {
 
 /// The user's presets of one plugin kind that the `grants` let be read, by name.
 pub fn of(kind: PluginKind, grants: Option<&Roots>) -> Vec<String> {
-    if grants.is_some() {
-        return readable(kind, grants).map(|folder| names_in(&folder, grants)).unwrap_or_default();
-    }
-    all(None).into_iter().filter(|(of, _)| *of == kind).map(|(_, name)| name).collect()
+    all(grants).into_iter().filter(|(of, _)| *of == kind).map(|(_, name)| name).collect()
 }
 
 /// The user's preset of `kind` that `name` names, as it is spelled on disk, where the `grants` let

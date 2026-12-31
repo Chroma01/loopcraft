@@ -636,6 +636,22 @@ fn what_the_user_keeps_behind_a_link_is_not_listed() {
         }
         std::fs::remove_dir_all(&data).unwrap();
     }
+    // Nor is a folder outside looked into where what it holds are links into the read root.
+    std::fs::rename(&outside, &data).unwrap();
+    autosave::set_data_dir(outside.clone());
+    for (folder, extension) in files {
+        let file = format!("{folder}/Mine.{extension}");
+        std::fs::create_dir_all(outside.join(folder)).unwrap();
+        std::os::unix::fs::symlink(data.join(&file), outside.join(&file)).unwrap();
+    }
+    for held in [true, false] {
+        let grants = held.then(|| Roots::new(std::slice::from_ref(&data), &[]).unwrap());
+        let grants = grants.as_ref();
+        let listed =
+            [crate::bounce::templates(grants), crate::userpresets::all(grants).into_iter().map(|(_, name)| name).collect(), crate::scripts::names(grants)];
+        assert!(listed.iter().all(|names| names.is_empty() == held), "held: {held}: {listed:?}");
+        assert_eq!(crate::scripts::all_names(grants).is_none(), held);
+    }
     autosave::set_data_dir(dir.clone());
     std::fs::remove_dir_all(&dir).unwrap();
 }

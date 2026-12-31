@@ -542,7 +542,7 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
             // (`Mixing.loopproj` for `Mixing.LOOPPROJ`) is not replaced.
             (Some(PromptChoice::Proceed), None, Some(Waiting { then: (command, ref params, _, ref file), .. }))
                 if command == "file.saveAsTemplate"
-                    && params["name"].as_str().map(|name| template_file_taken(name, app.session.grants())).as_ref() != Some(file) =>
+                    && params["name"].as_str().is_some_and(|name| template_file_taken(name, app.session.grants()).is_ok_and(|now| now != *file)) =>
             {
                 app.status = "The template you were asked about is gone: the template was not saved".into();
             }
@@ -582,7 +582,7 @@ fn name_given(app: &mut LoopcraftApp, command: &'static str, mut params: Value, 
         "file.saveAsTemplate" => params["name"]
             .as_str()
             .filter(|name| !name.is_empty())
-            .and_then(|name| template_file_taken(name, app.session.grants()))
+            .and_then(|name| template_file_taken(name, app.session.grants()).ok().flatten())
             .map(|file| (file.rsplit_once('.').map_or(file.as_str(), |(stem, _)| stem).to_owned(), Some(file))),
         _ => None,
     };

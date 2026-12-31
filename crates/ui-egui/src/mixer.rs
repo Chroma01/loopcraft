@@ -1360,7 +1360,7 @@ fn slot_menu(ui: &mut Ui, desk: &Desk<'_>, list: &Response, s: usize, effects: &
                 }
             }
             // The user's own, under the factory ones (renamed and deleted in the effect's window).
-            let own = userpresets::of(fx.plugin.kind, desk.session.viewer());
+            let own = widgets::listed_once(ui, &format!("{menu}.{}", fx.plugin.kind.id()), || userpresets::of(fx.plugin.kind, desk.session.viewer()));
             if !own.is_empty() {
                 Divider::horizontal().show(ui);
             }

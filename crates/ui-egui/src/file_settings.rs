@@ -37,6 +37,8 @@ pub(crate) struct State {
     /// When the list was read; `None` before the first read.
     read: Option<(f64, Option<Roots>)>,
     list: Arc<Vec<Backup>>,
+    /// Their folder is not for the viewer to see.
+    refused: bool,
     /// The chooser for the backup folder that is up.
     choosing: Option<Waiting<()>>,
 }
@@ -72,8 +74,10 @@ struct Asks {
 fn backups(app: &mut LoopcraftApp) -> Arc<Vec<Backup>> {
     let viewer = app.session.viewer();
     if app.file_settings.read.as_ref().is_none_or(|(at, of)| app.now - at >= 1.0 || of.as_ref() != viewer) {
-        app.file_settings.list = Arc::new(engine::workspace::backups_for(viewer).unwrap_or_default());
-        app.file_settings.read = Some((app.now, viewer.cloned()));
+        let (list, viewer) = (engine::workspace::backups_for(viewer), viewer.cloned());
+        app.file_settings.refused = list.is_err();
+        app.file_settings.list = Arc::new(list.unwrap_or_default());
+        app.file_settings.read = Some((app.now, viewer));
     }
     app.file_settings.list.clone()
 }
@@ -255,8 +259,13 @@ pub(crate) fn body(app: &mut LoopcraftApp, ui: &mut Ui) {
         // The backups under their caption, in a well of their own.
         Text::new("Backups, newest first").show(ui);
         {
+            let none = if app.file_settings.refused {
+                "Not listed: an agent that may not read them uses the app. Click to see them."
+            } else {
+                "None yet: each save keeps the version it replaces."
+            };
             let out = List::<usize>::new("Backups")
-                .empty("None yet: each save keeps the version it replaces.")
+                .empty(none)
                 .natural_height(true)
                 .surface(SurfaceKind::Well)
                 .pad(Pad::Control)

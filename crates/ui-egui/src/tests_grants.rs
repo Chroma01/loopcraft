@@ -442,15 +442,70 @@ fn lists_that_an_agent_opens_hold_only_what_it_may_read() {
                 rig.borrow_mut().key("Escape");
             }
         }
+        // An agent that leaves the screen alone changes no list, nor does any agent one in an open menu.
+        for id in &lists[0].0 {
+            rig.borrow_mut().click(id);
+        }
+        for (command, shown) in [("transport.stop", true), ("view.scriptOutput", data_is_inside)] {
+            execute(&mut agent, command, json!({}));
+            rig.borrow_mut().frames(5);
+            assert_eq!(rig.borrow().has("files.backup0"), shown, "{command}");
+            assert!(rig.borrow().has(&lists[0].1), "{command}");
+        }
         // What the user does with the mouse or the keyboard, and not through a client, counts too.
-        execute(&mut agent, "transport.stop", json!({}));
+        let key = egui::Event::Key { key: egui::Key::F15, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        rig.borrow_mut().h.event(key.clone());
         rig.borrow_mut().frames(5);
-        assert_eq!(rig.borrow().has("files.backup0"), data_is_inside);
-        rig.borrow_mut().h.event(egui::Event::Key { key: egui::Key::F15, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+        assert!(rig.borrow().has("files.backup0"));
+        // But not for what an agent looks for.
+        execute(&mut agent, "tools.browserFind", json!({"query": "pluck: mine"}));
+        rig.borrow_mut().h.event(key);
         rig.borrow_mut().frames(5);
+        assert!(rig.borrow().has("files.backup0"));
+        assert_eq!(rig.borrow().has("browser.preset.pluck.Mine"), data_is_inside);
+        execute(&mut agent, "channel.select", json!({"channel": 0}));
+        assert_eq!(rig.borrow().has("browser.preset.pluck.Mine"), data_is_inside, "the rows are made again");
         assert!(rig.borrow().has("files.backup0"));
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+/// The user types and scrolls while what an agent types is under way: that search stays the agent's.
+#[test]
+fn a_search_of_an_agent_stays_so_while_the_user_acts() {
+    let dir = sandbox("grants-typing");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
+    let within = |method: &str, params: Value| json!({"method": method, "params": params, "read_roots": [dir], "write_roots": [dir]});
+    rig.post("ui.actWithin", within("ui.click", json!({"id": "browser.search"})));
+    rig.post("ui.actWithin", within("ui.text", json!({"text": "kic"})));
+    for frame in 0..40 {
+        if rig.app().session.grants().is_some() {
+            rig.h.event(egui::Event::Key { key: egui::Key::F15, physical_key: None, pressed: frame % 2 == 0, repeat: false, modifiers: egui::Modifiers::NONE });
+        }
+        rig.frames(1);
+    }
+    let app = rig.app();
+    assert!(app.session.grants().is_none() && app.browser.query.as_str() == "kic");
+    assert!(app.browser.asked_by.is_some() && app.session.viewer().is_some());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A panel can be in a window of its own, where the main window does not see what the user does.
+#[test]
+fn a_click_in_a_panels_own_window_gives_the_user_the_lists_back() {
+    let dir = sandbox("grants-window");
+    std::fs::create_dir_all(&dir).unwrap();
+    let press = egui::Event::PointerButton { pos: egui::pos2(9.0, 9.0), button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+    let mut app = crate::LoopcraftApp::new(Session::default());
+    for (events, given_back) in [(vec![], false), (vec![egui::Event::PointerMoved(egui::pos2(9.0, 9.0))], false), (vec![press], true)] {
+        app.session.show_to(Some(Roots::new(std::slice::from_ref(&dir), &[]).unwrap()));
+        let mut input = egui::RawInput { viewport_id: egui::ViewportId::from_hash_of("panel"), events, ..Default::default() };
+        input.viewports.insert(input.viewport_id, egui::ViewportInfo::default());
+        egui::Context::default().run_ui(input, |ui| app.follow_user_in(ui)).textures_delta.clear();
+        assert_eq!(app.session.viewer().is_none(), given_back);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A command waits for an answer or for renders to end: the zip it opens is unpacked beside it. It

@@ -459,8 +459,8 @@ pub struct Session {
     pub(crate) exit_grants: Option<Roots>,
     /// Those of the last `tools.browserFind`, for [`Self::take_find`].
     pub(crate) find_grants: Option<Roots>,
-    /// Those of the agent that acted last, for [`Self::viewer`].
-    shown_to: Option<Roots>,
+    /// Those of the agent that last used the app's controls or changed what is on screen, for [`Self::viewer`].
+    viewer: Option<Roots>,
     pub project: Arc<Project>,
     /// Earlier states, oldest first, each with the label of the command that left it and whether
     /// that step put playlist tracks elsewhere: an undo or redo of such a step disarms the armed
@@ -594,7 +594,7 @@ impl Session {
             take_grants: None,
             exit_grants: None,
             find_grants: None,
-            shown_to: None,
+            viewer: None,
             renderer: Arc::new(Mutex::new(Renderer::new(project.clone(), bank.clone(), DEFAULT_SAMPLE_RATE))),
             project,
             pattern_ids: Arc::default(),
@@ -1246,12 +1246,22 @@ impl Session {
     /// The folders that what the app lists has to be in: a menu or window that an agent opened still
     /// shows once its command or click is over.
     pub fn viewer(&self) -> Option<&Roots> {
-        self.grants().or(self.shown_to.as_ref())
+        self.grants().or(self.viewer.as_ref())
     }
 
-    /// Whom the app shows its lists to from now on: an agent that acts, or the user.
+    /// Whom the app shows its lists to from now on: an agent, or the user.
     pub fn show_to(&mut self, agent: Option<Roots>) {
-        self.shown_to = agent;
+        self.viewer = agent;
+    }
+
+    /// Runs `act`; where it changes what is on screen, the app shows its lists to `agent` from then on.
+    fn shown_to<T>(&mut self, agent: Option<Roots>, act: impl FnOnce(&mut Self) -> T) -> T {
+        let view = self.view.clone();
+        let done = act(self);
+        if self.view != view {
+            self.show_to(agent);
+        }
+        done
     }
 
     /// While it plays with audio recording on, what decides when a take begins: whether the song
@@ -1469,7 +1479,7 @@ impl Session {
         // A host with no frames of its own (the headless MCP server) carries its jobs on here.
         self.poll_jobs();
         Some(match method {
-            "engine.execute" => self.execute_request(p),
+            "engine.execute" => self.shown_to(None, |s| s.execute_request(p)),
             // The bridge's `engine.execute`: this process finds and names files that the bridge cannot
             // know of. An app that does not know the method refuses, rather than runs unchecked.
             "engine.actWithin" => self.act_within(p),
@@ -1492,8 +1502,7 @@ impl Session {
     /// [`Session::execute_request`] with the request's `read_roots` and `write_roots` in force while it runs.
     fn act_within(&mut self, p: &Value) -> std::result::Result<Value, String> {
         let grants = grants_in(p)?;
-        self.show_to(Some(grants.clone()));
-        self.held_to(Some(grants), |s| s.execute_request(p))
+        self.shown_to(Some(grants.clone()), |s| s.held_to(Some(grants), |s| s.execute_request(p)))
     }
 
     /// [`Session::execute_request`] with the request's `read_roots` in force while it runs: it writes nothing.
@@ -1503,8 +1512,7 @@ impl Session {
             return Err("'read_roots' is required".into());
         }
         let roots = Roots::new(&folders, &[]).map_err(|e| e.to_string())?;
-        self.show_to(Some(roots.clone()));
-        self.held_to(Some(roots), |s| s.execute_request(p))
+        self.shown_to(Some(roots.clone()), |s| s.held_to(Some(roots), |s| s.execute_request(p)))
     }
 
     /// Why a requested half speed is temporarily inactive, if it is.

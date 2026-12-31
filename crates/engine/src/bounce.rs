@@ -685,14 +685,14 @@ fn template_name(name: &str) -> String {
 /// is spelled: the entry the file system opens for the name, listed or not (`Mixing.LOOPPROJ`,
 /// say), and only where there is none a listed one that differs in case or accent form.
 pub fn template_taken(name: &str) -> Option<String> {
-    template_file_taken(name, None).map(|file| stem(&file))
+    template_file_taken(name, None).ok()?.map(|file| stem(&file))
 }
 
 /// [`template_taken`] with its extension as the folder spells it (`Mixing.LOOPPROJ`): the file
-/// itself, which `Mixing.loopproj` is not. None where the `grants` keep from the folder.
-pub fn template_file_taken(name: &str, grants: Option<&Roots>) -> Option<String> {
-    crate::granted(grants, templates_dir()?, Access::Read).ok()?;
-    taken_among(&templates(None), name)
+/// itself, which `Mixing.loopproj` is not. An error where the `grants` keep from their folder.
+pub fn template_file_taken(name: &str, grants: Option<&Roots>) -> Result<Option<String>> {
+    templates_dir().map_or(Ok(()), |dir| crate::granted(grants, dir, Access::Read))?;
+    Ok(taken_among(&templates(None), name))
 }
 
 /// [`template_taken`] for `typed`, with `own` the templates listed: the name of the file it would

@@ -479,7 +479,7 @@ pub(super) fn build(app: &mut LoopcraftApp, query: String, folders: Vec<String>)
         history: session.history(),
         prefs: loopcraft_engine::prefs::revision(),
         presets: userpresets::revision(),
-        viewer: session.viewer().cloned(),
+        viewer: viewer(app).cloned(),
         favorites: library::favorites(),
         items: library::favorite_items(),
         tags: library::tags(),
@@ -513,6 +513,12 @@ pub(super) fn build(app: &mut LoopcraftApp, query: String, folders: Vec<String>)
     let tree = Arc::new(tree);
     app.browser.tree = Some(Arc::clone(&tree));
     tree
+}
+
+/// Whom the user's presets are listed for: what an agent looks for stays in its folders.
+fn viewer(app: &LoopcraftApp) -> Option<&Roots> {
+    let searching = !app.browser.query.trim().is_empty();
+    app.session.viewer().or(app.browser.asked_by.as_ref().filter(|_| searching))
 }
 
 /// The Favourites tab: the files starred, then the instruments, effects and presets, in the
@@ -608,7 +614,7 @@ fn nodes(app: &LoopcraftApp, browser: &Browser, tab: Tab, closed: &[&'static str
         if tree.folder("presets", 1, "Presets", Section::Plugins) {
             // The factory presets, then the user's own (marked: they are saved, renamed and
             // deleted in the plugin's window).
-            let own = userpresets::all(app.session.viewer());
+            let own = userpresets::all(viewer(app));
             let factory = presets::FACTORY.iter().map(|preset| (preset.kind, preset.name, ""));
             for (kind, name, mark) in factory.chain(own.iter().map(|(kind, name)| (*kind, name.as_str(), "  (yours)"))) {
                 // An instrument's preset goes to the selected channel, an effect's to the first

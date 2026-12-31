@@ -46,10 +46,13 @@ in `recordings/` beside it. These are held to the roots like the files you name:
 Over the bridge the app does these checks, for clicks and keys as well; an app too old to do so
 refuses the request. While clicks and keys play, the same holds for what the user does. What waits
 for a file chooser, a question, a render or a take keeps the roots it was asked for under, and so does
-a search in the browser. After an agent has acted, the menus and windows list presets, templates,
-scripts and backups in its read roots alone, until the user clicks, types or scrolls. A question
-that one agent's command raised can be answered by the user, but not by an agent with other roots.
-What the user already has open can be seen, played and edited, and rendered if its installed
+a search in the browser. A question that one agent's command raised can be answered by the user, but
+not by an agent with other roots.
+
+After an agent has clicked, typed or changed what is on screen, the menus and windows list presets,
+templates, scripts and backups in its read roots alone, until the user clicks, types or scrolls. An
+open menu keeps the list it opened with. What is on screen, and the names in LoopCraft's preferences,
+can be seen. The project the user has open can be played and edited, and rendered if its installed
 plugins are in the read roots.
 
 To drive the real window, start the app with a control port and bridge to it:
@@ -150,7 +153,7 @@ lists the built-in names, then the user's templates by file name.
 `file.newFromTemplate {"template"}` looks for the name in this order: `basic` and `empty` are
 always the built-in ones; then a template of the user's by that name (cleaned as saving cleans it);
 then a starter by its id or title. So a template of the user's saved as `Mixing` opens in place of
-the Mixing starter. With `"own": true` it opens only the user's template whose file is named
+the Mixing starter, where an agent may read it. With `"own": true` it opens only the user's template whose file is named
 exactly that, as `file.templates` lists it, even one called `basic` or `empty`: that is what the
 File menu runs for one of them.
 

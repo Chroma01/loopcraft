@@ -286,7 +286,7 @@ fn presets(app: &mut LoopcraftApp, ui: &mut Ui, place: Place, plugin: &Plugin, t
             Divider::horizontal().show(ui);
         }
         // The engine keeps the listing and refreshes it when a preset is saved, renamed or deleted.
-        let own = userpresets::of(kind, app.session.viewer());
+        let own = widgets::listed_once(ui, &format!("{menu}.{}", kind.id()), || userpresets::of(kind, app.session.viewer()));
         for (n, name) in own.iter().enumerate() {
             let _ = Menu::submenu_row_keyed(ui, name.clone(), format!("{menu}.own{n}"), true, None, |ui, _| {
                 if MenuItem::new("Load").automation_key(format!("{menu}.own{n}.load")).show(ui).ran {

@@ -551,7 +551,7 @@ impl LoopcraftApp {
     fn start(&mut self, asked: Asked, host: &WindowHost, ctx: &egui::Context, control: &mut Control) {
         let Asked { request, grants } = asked;
         self.session.hold_to(grants.clone());
-        if acts(&request.method) || request.method == "engine.execute" {
+        if acts(&request.method) {
             self.session.show_to(grants.clone());
         }
         let reply = self.answer(&request, host, ctx, control);

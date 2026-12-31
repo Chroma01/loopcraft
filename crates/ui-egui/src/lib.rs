@@ -312,10 +312,10 @@ fn end_of_pass(events: &[egui::Event]) -> Option<usize> {
     })
 }
 
-/// Whether the user presses, types or scrolls with `event`. (A pointer that only moves asks for nothing.)
+/// Whether `event` is a press, typing, scrolling or what a screen reader does. (A pointer that only moves asks for nothing.)
 fn is_deliberate(event: &egui::Event) -> bool {
-    use egui::Event::{Key, MouseWheel, PointerButton, Text, Touch};
-    matches!(event, PointerButton { .. } | Key { .. } | Text(_) | MouseWheel { .. } | Touch { .. })
+    use egui::Event::{AccessKitActionRequest, Key, MouseWheel, PointerButton, Text, Touch};
+    matches!(event, PointerButton { .. } | Key { .. } | Text(_) | MouseWheel { .. } | Touch { .. } | AccessKitActionRequest(_))
 }
 
 /// The binding a shortcut as the preferences spell it (`Ctrl+Shift+K`, see
@@ -850,15 +850,27 @@ impl LoopcraftApp {
         self.late_input || self.input_waits()
     }
 
+    /// The lists are the user's again once they use the app, but not while an agent's input is under way.
+    fn follow_user(&mut self, events: &[egui::Event]) {
+        if self.session.grants().is_none() && events.iter().any(is_deliberate) {
+            self.session.show_to(None);
+        }
+    }
+
+    /// [`Self::follow_user`] in a panel with a window of its own, whose input [`Self::before_input`] does not see.
+    fn follow_user_in(&mut self, ui: &egui::Ui) {
+        if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
+            ui.input(|input| self.follow_user(&input.events));
+        }
+    }
+
     /// The one pre-input step: runs the commands the last frame fired, hands the runtime this
     /// frame's root env, command states, bindings and host, then queues the control channel's
     /// input requests. Both the window and the eframe harness use `raw_input_hook` once per
     /// frame. The perf rig drives the context directly and calls this method itself.
     pub fn before_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        // From here on the lists are the user's again. (What a client asks for is queued below.)
-        if raw.events.iter().any(is_deliberate) {
-            self.session.show_to(None);
-        }
+        // (What a client asks for is queued below.)
+        self.follow_user(&raw.events);
         let platform = craft::keymap::egui::platform(ctx);
         embed::before_input(ctx, |output| {
             for fired in output.fired.iter() {
