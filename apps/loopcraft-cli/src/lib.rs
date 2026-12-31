@@ -302,7 +302,7 @@ fn convert_notes(args: &ConvertArgs, (input, output): (Kind, Kind), out: &mut dy
 /// A session whose commands read and write inside `roots` only.
 fn restricted(roots: craft_mcp::roots::Roots) -> Session {
     let grants = roots.clone();
-    Session::default().with_grants(grants).with_command_guard(move |id, params| access::check(&roots, id, params).map_err(loopcraft_engine::Error::BadParam))
+    Session::held(grants).with_command_guard(move |id, params| access::check(&roots, id, params).map_err(loopcraft_engine::Error::BadParam))
 }
 
 fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {

@@ -167,6 +167,29 @@ fn mcp_holds_the_project_it_starts_with_to_the_grants() {
     }
 }
 
+/// The server reads the preferences as it starts, and leaves the scripts named in them to the user.
+#[test]
+fn mcp_starts_without_a_look_at_the_users_scripts() {
+    let dir = crate::workdir("mcp-scripts");
+    let (granted, data) = (dir.join("granted"), dir.join("LoopCraft"));
+    std::fs::create_dir(&granted).unwrap();
+    std::fs::create_dir(&data).unwrap();
+    let prefs = data.join("prefs.json");
+    std::fs::write(&prefs, r#"{"script_shortcuts": {"Gone": "Alt+K"}}"#).unwrap();
+    let before = std::fs::read(&prefs).unwrap();
+    for by_agent in [true, false] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_loopcraft-cli"));
+        if by_agent {
+            command.arg("mcp").arg("--automation-read-root").arg(&granted).arg("--automation-write-root").arg(&granted);
+        } else {
+            command.args(["run", "-c", "transport.stop"]);
+        }
+        let result = command.env("LOCALAPPDATA", &dir).stdin(Stdio::null()).output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        assert_eq!(std::fs::read(&prefs).unwrap() == before, by_agent);
+    }
+}
+
 fn binary_with_grants(read: &std::path::Path, write: &std::path::Path) -> std::process::Child {
     Command::new(env!("CARGO_BIN_EXE_loopcraft-cli"))
         .args(["mcp", "--automation-read-root"])

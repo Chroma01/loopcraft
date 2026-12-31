@@ -952,7 +952,7 @@ fn presets_of_ones_own_are_saved_asked_about_loaded_renamed_and_deleted_in_the_p
 fn a_template_name_in_use_is_asked_about_before_it_is_replaced() {
     use loopcraft_engine::bounce;
     let mut rig = rig(bare());
-    let tempo = |name: &str| bounce::template_taken(name).and_then(|own| bounce::own_template(&own)).map(|project| project.tempo);
+    let tempo = |name: &str| bounce::template_taken(name, None).and_then(|own| bounce::own_template(&own, None).unwrap()).map(|project| project.tempo);
     let save = |rig: &mut Rig, name: &str| {
         choose(rig, &["menu.file", "menu.file.saveAsTemplate"]);
         assert!(rig.has("prompt.text"), "the name is asked for");
@@ -980,7 +980,7 @@ fn the_template_replace_asks_about_is_the_one_named_and_the_project_is_the_one_a
     use loopcraft_engine::bounce;
     let dir = sandbox("template-shown");
     let mut rig = rig(bare());
-    let tempo = |name: &str| bounce::own_template(name).map(|project| project.tempo);
+    let tempo = |name: &str| bounce::own_template(name, None).unwrap().map(|project| project.tempo);
     let ask = |rig: &mut Rig, name: &str| {
         choose(rig, &["menu.file", "menu.file.saveAsTemplate"]);
         rig.text(name);
@@ -1064,7 +1064,7 @@ fn replace_writes_a_template_spelled_with_a_decomposed_accent_in_its_own_file() 
     rig.key("Enter");
     assert!(rig.has("confirm.replace"), "{}", rig.app().status);
     rig.click("confirm.replace");
-    let tempo = bounce::own_template(decomposed).map(|project| project.tempo);
+    let tempo = bounce::own_template(decomposed, None).unwrap().map(|project| project.tempo);
     let mut expected = vec![decomposed.to_string(), "Cafe_".to_string()];
     expected.sort_by_key(|n| n.to_lowercase());
     assert_eq!((bounce::templates(None), tempo), (expected, Some(120.0)), "{}", rig.app().status);
@@ -1089,7 +1089,7 @@ fn replace_asks_about_a_template_an_earlier_version_saved_under_the_cleaned_name
     rig.key("Enter");
     assert!(rig.has("confirm.replace"), "{}", rig.app().status);
     rig.click("confirm.replace");
-    let tempo = bounce::own_template("Cafe_").map(|project| project.tempo);
+    let tempo = bounce::own_template("Cafe_", None).unwrap().map(|project| project.tempo);
     assert_eq!((bounce::templates(None), tempo), (vec!["Cafe_".to_string()], Some(120.0)), "{}", rig.app().status);
     assert!(file.exists());
     let _ = std::fs::remove_dir_all(dir);

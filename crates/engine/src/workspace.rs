@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::commands::{Command, cmd, flag, no_history, text};
-use crate::{Access, Error, PROJECT_EXTENSION, Result, Roots, Session, arrange, autosave, bounce, library, prefs};
+use crate::userfolder::UserFolder;
+use crate::{Error, PROJECT_EXTENSION, Result, Roots, Session, arrange, autosave, bounce, library, prefs};
 
 pub const COMMANDS: &[Command] = &[
     cmd("options.files", "File settings", "Options/File settings", "", "open? (toggles when omitted)", files),
@@ -309,18 +310,23 @@ fn newest_first(a: &Backup, b: &Backup) -> std::cmp::Ordering {
     b.saved.cmp(&a.saved).then(b.seq.cmp(&a.seq)).then_with(|| a.project.cmp(&b.project))
 }
 
-/// The backups in the backup folder, newest first.
-pub fn backups() -> Vec<Backup> {
-    let Some(entries) = backup_folder().and_then(|dir| std::fs::read_dir(dir).ok()) else { return Vec::new() };
-    let mut found: Vec<Backup> = entries.flatten().take(MAX_LISTED).filter_map(|e| parse(&e.file_name().to_string_lossy())).collect();
+/// The backups in `folder`, newest first.
+fn backups_in(folder: &UserFolder) -> Vec<Backup> {
+    let entries = folder.entries().into_iter().flatten().flatten().take(MAX_LISTED);
+    let mut found: Vec<Backup> = entries.filter_map(|path| parse(&path.file_name()?.to_string_lossy())).collect();
     found.sort_by(newest_first);
     found
 }
 
-/// [`backups`], where the `grants` let their folder be read.
+/// [`backups_for`] the user.
+#[cfg(test)]
+pub(crate) fn backups() -> Vec<Backup> {
+    backups_for(None).unwrap_or_default()
+}
+
+/// The backups in the backup folder, newest first, where the `grants` let it be read.
 pub fn backups_for(grants: Option<&Roots>) -> Result<Vec<Backup>> {
-    backup_folder().map_or(Ok(()), |folder| crate::granted(grants, folder, Access::Read))?;
-    Ok(backups())
+    backup_folder().map_or(Ok(Vec::new()), |folder| Ok(backups_in(&UserFolder::open(folder, grants)?)))
 }
 
 /// The list of the backups LoopCraft made, in the backup folder. Only those are ever removed, and
@@ -693,7 +699,9 @@ fn take_back(kept: &Made) -> std::result::Result<(), String> {
 /// the same second already there, so the newest always sorts first and none replaces another.
 fn publish(dir: &Path, project: &str, part: &Path, saved: Option<u64>) -> std::io::Result<String> {
     let saved = stamp(saved.unwrap_or_else(|| written(part)));
-    let after = backups().into_iter().filter(|b| b.project == project && b.saved == saved).map(|b| b.seq.saturating_add(1)).max().unwrap_or(0);
+    // LoopCraft's own look, for a name that is free: the answer tells no more of what is there.
+    let there = UserFolder::open(dir.to_path_buf(), None).map(|folder| backups_in(&folder)).unwrap_or_default();
+    let after = there.into_iter().filter(|b| b.project == project && b.saved == saved).map(|b| b.seq.saturating_add(1)).max().unwrap_or(0);
     for seq in after..after.saturating_add(u64::from(MAX_BACKUPS)) {
         let name = backup_name(project, &saved, seq);
         let to = dir.join(&name);

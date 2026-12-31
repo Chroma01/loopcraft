@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::commands::{Command, cmd, fits_track, flag, index, missing, no_history, num, text, tick};
 use crate::jobs::{self, RenderJob, Source};
 use crate::package::{Range, RenderOptions};
+use crate::userfolder::UserFolder;
 use crate::{Access, Error, PROJECT_EXTENSION, Result, Roots, Session, autosave};
 
 /// The pattern a render dialog was opened for, even if the user moves it or selects another.
@@ -611,67 +612,51 @@ fn project_info(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!(&s.project.info))
 }
 
-pub(crate) fn templates_dir() -> Option<PathBuf> {
+fn templates_dir() -> Option<PathBuf> {
     Some(autosave::data_dir()?.join("templates"))
+}
+
+/// The folder of the user's templates (none without a user data folder), where the `grants` let it be read.
+fn template_folder(grants: Option<&Roots>) -> Result<Option<UserFolder<'_>>> {
+    templates_dir().map(|dir| UserFolder::open(dir, grants)).transpose()
 }
 
 /// The names of the user's templates that the `grants` let be read (none where their folder cannot be).
 pub fn templates(grants: Option<&Roots>) -> Vec<String> {
-    let readable = |path: &Path| crate::granted(grants, path, Access::Read).is_ok();
-    let Some(dir) = templates_dir().filter(|dir| readable(dir)) else { return Vec::new() };
-    let mut names = listed_templates().unwrap_or_default();
-    names.retain(|name| readable(&dir.join(format!("{name}.{PROJECT_EXTENSION}"))));
+    let Ok(Some(folder)) = template_folder(grants) else { return Vec::new() };
+    let mut names = listed_templates(&folder);
+    names.retain(|name| folder.lets(&folder.file(name, PROJECT_EXTENSION)));
     names
 }
 
-/// All of [`templates`], or why their folder cannot be listed. One that is not there yet holds none.
-fn listed_templates() -> std::io::Result<Vec<String>> {
-    let Some(dir) = templates_dir() else { return Ok(Vec::new()) };
-    let entries = match std::fs::read_dir(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        entries => entries?,
-    };
-    let mut names = Vec::new();
-    for entry in entries {
-        let path = entry?.path();
-        if path.extension().and_then(|e| e.to_str()) == Some(PROJECT_EXTENSION) {
-            names.extend(path.file_stem().and_then(|n| n.to_str()).map(str::to_string));
-        }
-    }
-    names.sort_by_key(|n| n.to_lowercase());
-    Ok(names)
+/// Every template in `folder`, by name; none where it cannot be listed.
+fn listed_templates(folder: &UserFolder) -> Vec<String> {
+    folder.names(PROJECT_EXTENSION).unwrap_or_default()
 }
 
 /// The user template whose file is named exactly `stem` (one of [`templates`]), unlike
-/// [`template`], which cleans the name first as saving does.
-pub fn own_template(stem: &str) -> Option<Project> {
-    read_template(&own_template_file(stem)?)
-}
-
-/// The file of [`own_template`].
-pub(crate) fn own_template_file(stem: &str) -> Option<PathBuf> {
+/// [`template`], which cleans the name first as saving does. An error where the `grants` keep from it.
+pub fn own_template(stem: &str, grants: Option<&Roots>) -> Result<Option<Project>> {
+    let Some(folder) = template_folder(grants)? else { return Ok(None) };
     // Only a name the folder lists: no other path is read.
-    let listed = templates(None).into_iter().find(|name| name == stem)?;
-    Some(templates_dir()?.join(format!("{listed}.{PROJECT_EXTENSION}")))
+    let listed = listed_templates(&folder).into_iter().find(|name| name == stem);
+    listed.map_or(Ok(None), |name| read_template(&folder.file(&name, PROJECT_EXTENSION), grants))
 }
 
-fn read_template(file: &Path) -> Option<Project> {
-    Project::from_json(&crate::read_file(file).ok()?).ok()
+fn read_template(file: &Path, grants: Option<&Roots>) -> Result<Option<Project>> {
+    crate::granted(grants, file, Access::Read)?;
+    Ok(crate::read_file(file).ok().and_then(|bytes| Project::from_json(&bytes).ok()))
 }
 
 /// A user template by name, if there is one: the file the file system opens for the name
 /// ([`opened_in`]). A listed one that is only alike in case or accent form is not opened, so a
 /// name a starter has (`Mixing`) opens the starter beside a template of the user's `mixing` on a
-/// folder that tells them apart; saving under it still asks ([`template_taken`]).
-pub fn template(name: &str) -> Option<Project> {
-    read_template(&template_file(name)?)
-}
-
-/// The file of [`template`].
-pub(crate) fn template_file(name: &str) -> Option<PathBuf> {
-    let dir = templates_dir()?;
-    let file = opened_in(&Disk(dir.clone()), name)?;
-    Some(dir.join(file))
+/// folder that tells them apart; saving under it still asks ([`template_taken`]). An error where
+/// the `grants` keep from it.
+pub fn template(name: &str, grants: Option<&Roots>) -> Result<Option<Project>> {
+    let Some(folder) = template_folder(grants)? else { return Ok(None) };
+    let file = opened_in(&Disk(&folder), name).map(|file| folder.path().join(file));
+    file.map_or(Ok(None), |file| read_template(&file, grants))
 }
 
 /// The file name (without extension) a template saved as `name` gets: [`safe_name`] of its
@@ -684,25 +669,18 @@ fn template_name(name: &str) -> String {
 /// The user's template that saving under `name` would replace, as its file
 /// is spelled: the entry the file system opens for the name, listed or not (`Mixing.LOOPPROJ`,
 /// say), and only where there is none a listed one that differs in case or accent form.
-pub fn template_taken(name: &str) -> Option<String> {
-    template_file_taken(name, None).ok()?.map(|file| stem(&file))
+pub fn template_taken(name: &str, grants: Option<&Roots>) -> Option<String> {
+    template_file_taken(name, grants).ok()?.map(|file| stem(&file))
 }
 
 /// [`template_taken`] with its extension as the folder spells it (`Mixing.LOOPPROJ`): the file
 /// itself, which `Mixing.loopproj` is not. An error where the `grants` keep from their folder.
 pub fn template_file_taken(name: &str, grants: Option<&Roots>) -> Result<Option<String>> {
-    templates_dir().map_or(Ok(()), |dir| crate::granted(grants, dir, Access::Read))?;
-    Ok(taken_among(&templates(None), name))
+    Ok(template_folder(grants)?.and_then(|folder| taken_in(&Disk(&folder), &listed_templates(&folder), name)))
 }
 
-/// [`template_taken`] for `typed`, with `own` the templates listed: the name of the file it would
-/// replace, extension and all.
-fn taken_among(own: &[String], typed: &str) -> Option<String> {
-    taken_in(&Disk(templates_dir()?), own, typed)
-}
-
-/// [`taken_among`] in `folder`. The order a name is looked for in, so a name that selected a file
-/// before still selects it:
+/// [`template_file_taken`] for `typed` in `folder`, with `own` the templates listed. The order a
+/// name is looked for in, so a name that selected a file before still selects it:
 /// 1. the entry spelled exactly as typed (where saving could have made that name: the same as
 ///    [`template_name`] once composed), so `Å` and `Å`, or a composed and a decomposed `Café`,
 ///    each find their own;
@@ -733,17 +711,17 @@ trait Folder {
 }
 
 /// The folder on disk.
-struct Disk(PathBuf);
+struct Disk<'a>(&'a UserFolder<'a>);
 
-impl Folder for Disk {
+impl Folder for Disk<'_> {
     fn opens(&self, file: &str) -> Option<String> {
-        let path = self.0.join(file);
+        let path = self.0.path().join(file);
         // The entry itself: a link that leads nowhere still holds the name.
         std::fs::symlink_metadata(&path).ok()?;
         // A folder that cannot be listed: the path itself.
-        let Ok(entries) = std::fs::read_dir(&self.0) else { return Some(file.to_string()) };
-        let names: Vec<String> = entries.flatten().filter_map(|entry| entry.file_name().into_string().ok()).collect();
-        let entry = names.iter().find(|own| *own == file).or_else(|| names.iter().find(|own| is_entry(&path, &self.0.join(own))));
+        let Ok(entries) = self.0.entries() else { return Some(file.to_string()) };
+        let names: Vec<String> = entries.flatten().filter_map(|entry| entry.file_name()?.to_str().map(str::to_string)).collect();
+        let entry = names.iter().find(|own| *own == file).or_else(|| names.iter().find(|own| is_entry(&path, &self.0.path().join(own))));
         Some(entry.cloned().unwrap_or_else(|| file.to_string()))
     }
 }
@@ -802,13 +780,13 @@ fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
     let replace = flag(p, "replace")?.unwrap_or(false);
     let dir = templates_dir().ok_or_else(|| Error::Io("no user data folder to keep templates in".into()))?;
     s.may_write(&dir)?;
-    s.may_read(&dir)?;
-    let own = match listed_templates() {
+    let folder = UserFolder::open(dir.clone(), s.grants())?;
+    let own = match folder.names(PROJECT_EXTENSION) {
         // Not known which names are in use: only what may be replaced is written.
         Err(e) if !replace => return Err(Error::Io(format!("cannot tell whether you already have a template called '{name}': {e}"))),
         own => own.unwrap_or_default(),
     };
-    let taken = taken_among(&own, typed);
+    let taken = taken_in(&Disk(&folder), &own, typed);
     // The one replaced keeps its file, and its spelling (its extension's too).
     let replaced = taken.is_some();
     let file_name = taken.unwrap_or_else(|| format!("{name}.{PROJECT_EXTENSION}"));
@@ -1313,7 +1291,7 @@ mod tests {
         assert_eq!(std::fs::read(&capitals).unwrap(), b"mine");
         if same_file {
             // Replaced under another spelling, it is named, written and kept as the folder spells it.
-            assert_eq!(template_taken("capitals").as_deref(), Some("Capitals"));
+            assert_eq!(template_taken("capitals", None).as_deref(), Some("Capitals"));
             let replaced = s.execute("file.saveAsTemplate", &json!({"name": "capitals", "replace": true})).unwrap();
             assert_eq!((replaced["template"].as_str(), replaced["replaced"].as_bool()), (Some("Capitals"), Some(true)));
             assert_ne!(std::fs::read(&capitals).unwrap(), b"mine");
@@ -1381,7 +1359,8 @@ mod tests {
         for file in [&mixing, &cafe] {
             std::fs::write(dir.join(file), b"mine").unwrap();
         }
-        let folder = Disk(dir.clone());
+        let folder = UserFolder::open(dir.clone(), None).unwrap();
+        let folder = Disk(&folder);
         let found = [&mixing, &cafe, &format!("Mastering.{PROJECT_EXTENSION}")].map(|file| folder.opens(file));
         // Where the folder ignores case or normalisation, another spelling opens the same entry.
         let other = [format!("mixing.{PROJECT_EXTENSION}"), format!("Caf\u{e9}.{PROJECT_EXTENSION}")].map(|file| folder.opens(&file));
@@ -1439,7 +1418,7 @@ mod tests {
             let opened = s.project.tempo;
             s.execute("transport.tempo", &json!({"bpm": opened + 1.0})).unwrap();
             let replaced = s.execute("file.saveAsTemplate", &json!({"name": name, "replace": true})).map(|r| r["template"].clone()).ok();
-            heard.push((opened, replaced, template_taken(name), std::fs::read(other).unwrap() == before));
+            heard.push((opened, replaced, template_taken(name, None), std::fs::read(other).unwrap() == before));
         }
         let after = files.each_ref().map(tempo);
         for file in &files {
@@ -1463,8 +1442,8 @@ mod tests {
         let (decomposed, composed) = ("Cre\u{300}me", "cr\u{e8}me");
         let file = dir.join(format!("{decomposed}.{PROJECT_EXTENSION}"));
         std::fs::write(&file, b"mine").unwrap();
-        let shown = template_taken(composed);
-        let again = template_taken(decomposed);
+        let shown = template_taken(composed, None);
+        let again = template_taken(decomposed, None);
         let mut saved = Vec::new();
         for (name, bpm) in [(decomposed, 100), (composed, 110)] {
             s.execute("transport.tempo", &json!({"bpm": bpm})).unwrap();
@@ -1613,7 +1592,7 @@ mod tests {
         // The folder can be written to but not listed.
         let mode = std::fs::metadata(&dir).unwrap().permissions();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
-        let (listed, taken) = (templates(None), template_taken("Unlisted"));
+        let (listed, taken) = (templates(None), template_taken("Unlisted", None));
         let refused = s.execute("file.saveAsTemplate", &json!({"name": "Unlisted"}));
         // One spelled otherwise is another file here, but the same template.
         let other = s.execute("file.saveAsTemplate", &json!({"name": "unlisted"}));
@@ -1659,7 +1638,7 @@ mod tests {
         assert_eq!((std::fs::read(&file).unwrap(), templates(None)), (before, vec!["Jam".to_string()]));
         // Asked to, it replaces: still one template, now with the project as it is.
         assert_eq!(s.execute("file.saveAsTemplate", &json!({"name": "jam", "replace": true})).unwrap()["replaced"], true);
-        assert_eq!((templates(None), own_template("Jam").unwrap().tempo), (vec!["Jam".to_string()], 120.0));
+        assert_eq!((templates(None), own_template("Jam", None).unwrap().unwrap().tempo), (vec!["Jam".to_string()], 120.0));
     }
 
     #[test]
@@ -1672,7 +1651,7 @@ mod tests {
         assert_eq!(s.execute("file.saveAsTemplate", &json!({"name": format!("{name}/..")})).unwrap()["template"], format!("{name}___"));
         s.execute("file.saveAsTemplate", &json!({"name": name})).unwrap();
         assert!(templates(None).contains(&name));
-        assert_eq!(template(&name).unwrap().tempo, 87.0);
+        assert_eq!(template(&name, None).unwrap().unwrap().tempo, 87.0);
         let mut fresh = Session::default();
         fresh.execute("file.newFromTemplate", &json!({"template": name})).unwrap();
         assert_eq!((fresh.project.tempo, fresh.project.info.author.as_str(), fresh.path.is_none()), (87.0, "Ada", true));

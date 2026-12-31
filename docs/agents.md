@@ -35,8 +35,9 @@ in `recordings/` beside it. These are held to the roots like the files you name:
   (`plugin.rescan`).
 - A listing or search leaves out what is outside the read roots, also behind a link.
 - Save the project inside a write root before a command that writes beside it.
-- Presets, templates and scripts in the user data folder are listed and read only if it is in the
-  read roots, and are not written. Recovery copies are left for the user to open, recover or discard.
+- Presets, templates and scripts in the user data folder are listed and read only if the folder they
+  are in is in the read roots (each plugin's presets have a folder of their own), and are not written.
+  Recovery copies are left for the user to open, recover or discard.
 - LoopCraft's own preferences and backups are still written, but only the user can change
   `backup_folder`, `backups_keep`, `recent_projects` and `reopen_last`, also by `options.reset`.
   What an agent opens or saves does not go on the list of recent projects. A save over a file

@@ -603,6 +603,42 @@ fn what_the_user_keeps_is_listed_only_from_the_read_root() {
     }
 }
 
+/// An agent that is let into the presets of one plugin finds, saves and removes those, and none of the
+/// other folders of the user's is looked into for that.
+#[test]
+fn a_preset_is_looked_for_in_the_folder_of_its_plugin_alone() {
+    let presets = autosave::data_dir().unwrap().join("presets");
+    let mut user = Session::default();
+    run(&mut user, "channel.add", json!({"kind": "pluck"}));
+    run(&mut user, "preset.save", json!({"name": "Mine"}));
+    run(&mut user, "mixer.addEffect", json!({"insert": 1, "kind": "tuner"}));
+    run(&mut user, "preset.save", json!({"insert": 1, "slot": 0, "name": "Tuned"}));
+    let pluck = presets.join("pluck");
+    let mut s = Session::held(Roots::new(std::slice::from_ref(&pluck), std::slice::from_ref(&pluck)).unwrap());
+    run(&mut s, "channel.add", json!({"kind": "pluck"}));
+    let looked_into = || crate::userfolder::LOOKED_INTO.with(std::mem::take);
+    looked_into();
+    for (command, params) in [
+        ("preset.apply", json!({"name": "mine"})),
+        ("preset.save", json!({"name": "New"})),
+        ("preset.save", json!({"name": "new"})),
+        ("preset.rename", json!({"kind": "pluck", "from": "NEW", "name": "Other"})),
+        ("preset.delete", json!({"kind": "pluck", "name": "other"})),
+        ("preset.list", json!({})),
+    ] {
+        let answer = run(&mut s, command, params.clone());
+        let folders = looked_into();
+        assert!(!folders.is_empty() && folders.iter().all(|folder| *folder == pluck), "{command} {params}: {folders:?}");
+        assert!(!answer.to_string().contains("Tuned"), "{command}: {answer}");
+    }
+    for params in [json!({"name": "None"}), json!({"name": "Tuned"})] {
+        let refused = s.execute("preset.apply", &params).unwrap_err().to_string();
+        assert!(refused.contains("Mine") && !refused[refused.find("(it has").unwrap()..].contains("Tuned"), "{refused}");
+    }
+    assert_eq!(crate::userpresets::all(None).iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().len(), 2);
+    std::fs::remove_dir_all(presets).unwrap();
+}
+
 /// Folders of the user's that are links out of the read root are not looked into, and links among
 /// what they hold are not listed.
 #[cfg(unix)]

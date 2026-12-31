@@ -57,6 +57,7 @@ pub mod surface;
 pub mod templates;
 pub mod tempolane;
 mod unpack;
+mod userfolder;
 pub mod userpresets;
 pub mod views;
 pub mod workspace;
@@ -583,14 +584,25 @@ impl Default for Session {
 }
 
 impl Session {
-    pub fn new(mut project: Project) -> Self {
+    pub fn new(project: Project) -> Self {
+        // The user starts LoopCraft: the preferences are looked over against their scripts.
+        prefs::drop_gone_scripts();
+        Self::started(project, None)
+    }
+
+    /// An empty session, held to `grants` ([`Self::hold_to`]) from before it reads anything.
+    pub fn held(grants: Roots) -> Self {
+        Self::started(Project::default(), Some(grants))
+    }
+
+    fn started(mut project: Project, grants: Option<Roots>) -> Self {
         autoedit::restore_placement_modes(&mut project);
         let project = adopted(project);
         let saved_mixer = project.mixer.iter().map(|t| t.instance).collect();
         let bank = Arc::new(SampleBank::new());
         let mut s = Session {
             command_guard: None,
-            grants: None,
+            grants,
             take_grants: None,
             exit_grants: None,
             find_grants: None,
@@ -1293,12 +1305,6 @@ impl Session {
             Some(_) => Err(Error::BadParam("recovery copies are outside the agent's file grants: only the user can open, recover or discard one".into())),
             None => Ok(()),
         }
-    }
-
-    /// The session, held to `grants` ([`Self::hold_to`]).
-    pub fn with_grants(mut self, grants: Roots) -> Self {
-        self.hold_to(Some(grants));
-        self
     }
 
     /// What `run` answers with these grants in force, and no longer.

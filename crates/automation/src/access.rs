@@ -190,7 +190,7 @@ mod tests {
                     let mut agent: Box<dyn Backend> = if bridged {
                         Box::new(Scoped::new(Box::new(Headless(Session::default())), roots, &from, &to).unwrap())
                     } else {
-                        let session = Session::default().with_grants(roots);
+                        let session = Session::held(roots);
                         Box::new(Headless(session.with_command_guard(move |id, params| check(&guard, id, params).map_err(loopcraft_engine::Error::BadParam))))
                     };
                     let mut run = |command: &str, params: Value| agent.call("engine.execute", &json!({"command": command, "params": params}));
@@ -275,7 +275,7 @@ mod tests {
         let (from, to) = ([read.clone()], [write.clone()]);
         let roots = Roots::required(&from, &to).unwrap();
         let guard = roots.clone();
-        let headless = Session::default().with_grants(roots.clone());
+        let headless = Session::held(roots.clone());
         let headless = headless.with_command_guard(move |id, params| check(&guard, id, params).map_err(loopcraft_engine::Error::BadParam));
         // Over the bridge, once in the project the agent opens, and once in the one the user has open.
         let bridge = |app: Session| Scoped::new(Box::new(Headless(app)), roots.clone(), &from, &to).unwrap();
@@ -344,7 +344,7 @@ mod tests {
         run(&mut elsewhere, "mixer.addEffect", json!({"insert": 1, "kind": "delay", "preset": "Slapback"})).unwrap();
 
         // A headless session holds the same commands to its own grants.
-        let mut headless = Session::default().with_grants(grants(&other));
+        let mut headless = Session::held(grants(&other));
         assert!(headless.execute("mixer.addEffect", &json!({"insert": 1, "kind": "reverb", "preset": "Mine"})).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

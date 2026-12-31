@@ -29,7 +29,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::commands::{Command, cmd, flag, no_history, text, toggle};
-use crate::{Access, Error, Result, Roots, Session, UNDO_LIMIT, autosave, userpresets};
+use crate::userfolder::UserFolder;
+use crate::{Error, Result, Roots, Session, UNDO_LIMIT, autosave, userpresets};
 
 pub(crate) const LABEL: &str = "Run script";
 
@@ -715,6 +716,11 @@ pub fn folder() -> Result<PathBuf> {
     Ok(autosave::data_dir().ok_or_else(|| Error::Io("no user data folder to keep scripts in".into()))?.join("scripts"))
 }
 
+/// [`folder`], where the `grants` let it be read.
+fn opened(grants: Option<&Roots>) -> Result<UserFolder<'_>> {
+    UserFolder::open(folder()?, grants)
+}
+
 /// The file of the user's script `name`.
 fn file(name: &str) -> Result<PathBuf> {
     Ok(folder()?.join(format!("{}.{EXTENSION}", userpresets::file_name(name, "a script")?)))
@@ -737,26 +743,19 @@ pub struct Listing {
 /// to nothing, a file deleted meanwhile) is no script, any other trouble leaves it unsure, as does
 /// a link that leads out of the `grants`. Either way the others are listed.
 pub(crate) fn scan(grants: Option<&Roots>) -> Option<Listing> {
-    let folder = folder().ok()?;
-    crate::granted(grants, &folder, Access::Read).ok()?;
-    let entries = match std::fs::read_dir(folder) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Listing { whole: true, ..Listing::default() }),
-        Err(_) => return None,
-    };
+    let folder = opened(grants).ok()?;
     let mut listing = Listing { whole: true, ..Listing::default() };
-    for entry in entries {
-        let Ok(entry) = entry else {
+    for entry in folder.entries().ok()? {
+        let Ok(path) = entry else {
             // The rest of the folder cannot be read.
             listing.whole = false;
             break;
         };
-        let path = entry.path();
         if path.extension().is_none_or(|ext| ext != EXTENSION) {
             continue;
         }
         let Some(name) = path.file_stem().and_then(|stem| stem.to_str()).filter(|name| userpresets::file_name(name, "").is_ok()) else { continue };
-        if crate::granted(grants, &path, Access::Read).is_err() {
+        if !folder.lets(&path) {
             listing.unsure.insert(name.to_string());
             continue;
         }
@@ -789,11 +788,13 @@ pub(crate) fn gone(name: &str, listing: Option<&Listing>) -> bool {
 
 /// The user's scripts that the `grants` let be read, by name.
 pub fn names(grants: Option<&Roots>) -> Vec<String> {
-    let readable = |path: &std::path::Path| crate::granted(grants, path, Access::Read).is_ok();
-    let Some(folder) = folder().ok().filter(|folder| readable(folder)) else { return Vec::new() };
-    let files = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path());
-    let mut names: Vec<String> = files
-        .filter(|path| path.extension().is_some_and(|ext| ext == EXTENSION) && readable(path) && path.is_file())
+    let Ok(folder) = opened(grants) else { return Vec::new() };
+    let mut names: Vec<String> = folder
+        .entries()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|path| path.extension().is_some_and(|ext| ext == EXTENSION) && folder.lets(path) && path.is_file())
         .filter_map(|path| Some(path.file_stem()?.to_str()?.to_string()))
         .filter(|name| userpresets::file_name(name, "").is_ok())
         .take(MAX_LISTED)
