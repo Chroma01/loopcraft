@@ -79,13 +79,19 @@ fn relocate(then: &Project, now: &Project, source: &ClipSource) -> Option<ClipSo
     if std::ptr::eq(then, now) {
         return Some(source.clone());
     }
-    let has = |project: &Project, id: u32| project.channels.iter().any(|c| c.id == id);
+    let kind = |project: &Project, id: u32| project.channels.iter().find(|c| c.id == id).map(|c| c.plugin.kind);
     Some(match *source {
         ClipSource::Pattern { index } => {
             ClipSource::Pattern { index: find(&then.patterns, &now.patterns, index, |a, b| a.name == b.name || a.notes == b.notes)? }
         }
         ClipSource::Automation { index } => ClipSource::Automation { index: find(&then.automation, &now.automation, index, |a, b| a.target == b.target)? },
-        ClipSource::Audio { channel } => (has(now, channel) || !has(then, channel)).then(|| source.clone())?,
+        // A channel that took a removed sampler's id may be another instrument: an audio clip plays a
+        // sampler, or what its channel was when it was copied.
+        ClipSource::Audio { channel } => match (kind(then, channel), kind(now, channel)) {
+            (was, Some(is)) => is == loopcraft_project::PluginKind::Sampler || was == Some(is),
+            (was, None) => was.is_none(),
+        }
+        .then(|| source.clone())?,
     })
 }
 
@@ -2802,6 +2808,22 @@ mod tests {
         assert_eq!(s.project, before);
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(pasted(&mut s), [ClipSource::Pattern { index: 1 }]);
+    }
+
+    #[test]
+    fn a_pasted_audio_clip_skips_a_synth_that_took_its_samplers_id() {
+        let mut s = Session::default();
+        let sampler = run(&mut s, "channel.add", json!({"kind": "sampler"}))["channel"].clone();
+        let id = s.project.channels[sampler.as_u64().unwrap() as usize].id;
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 0, "audio": sampler}));
+        run(&mut s, "playlist.addClip", json!({"track": 1, "start": 0, "pattern": 0}));
+        run(&mut s, "playlist.copyClips", json!({"clips": [0, 1]}));
+        run(&mut s, "channel.remove", json!({"channel": sampler}));
+        let synth = run(&mut s, "channel.add", json!({"kind": "triple-osc"}))["channel"].clone();
+        assert_eq!(s.project.channels[synth.as_u64().unwrap() as usize].id, id, "the synth takes the sampler's id");
+        let clips = run(&mut s, "playlist.pasteClips", json!({"at": 768}))["clips"].as_array().unwrap().clone();
+        let sources = clips.iter().map(|i| s.project.clips[i.as_u64().unwrap() as usize].source.clone()).collect::<Vec<_>>();
+        assert_eq!(sources, [ClipSource::Pattern { index: 0 }], "the pattern clip still lands");
     }
 
     #[test]
