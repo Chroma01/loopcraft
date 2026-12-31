@@ -223,6 +223,9 @@ each of [your scripts](scripts.md#your-scripts), under **Tools > Scripts**.
 2. Click the key box of a command or a script.
 3. Press the new keys. <kbd>Esc</kbd> cancels, <kbd>Delete</kbd> clears the shortcut.
 
+Select the **Add time signature change** row to show its button above the list. Activate the
+button to enter the meter at the song playhead.
+
 If another command or script had those keys, it loses them and the hint bar says which one. The
 small button beside a changed shortcut gives the command its own key back, or leaves the script
 without one; **Reset all** does that for every command and script. The defaults are in
