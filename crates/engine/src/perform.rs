@@ -180,21 +180,26 @@ fn clip_of(s: &Session, p: &Value) -> Result<(usize, usize)> {
 
 /// Launches the clips (track, clip) together, or with `queue` each behind what its track waits
 /// for, and starts the transport when it stands. Answers the line they start at.
-fn go(s: &mut Session, clips: &[(usize, usize)], queue: bool) -> Option<f64> {
+fn go(s: &mut Session, clips: &[(usize, usize)], queue: bool) -> Result<Option<f64>> {
     s.song_mode = true;
     let launches: Vec<(usize, usize, LaunchMode)> = clips.iter().map(|&(track, clip)| (track, clip, s.perform.mode(clip))).collect();
     let quantize = s.perform.quantize;
     s.with_renderer(|r| {
         r.mode = PlayMode::Song;
-        let at = launches.iter().fold(None, |at, &(track, clip, mode)| {
-            if queue { r.enqueue(track, clip, mode, quantize) } else { r.launch(track, Some(clip), mode, quantize) }.or(at)
-        });
+        let mut at = None;
+        for &(track, clip, mode) in &launches {
+            let line = if queue { r.enqueue(track, clip, mode, quantize) } else { r.launch(track, Some(clip), mode, quantize) };
+            if queue && line.is_none() && r.lanes().get(track).is_some_and(|lane| lane.waits().count() >= MAX_QUEUED) {
+                return Err(Error::BadParam(format!("track {track} already waits for {MAX_QUEUED} launches")));
+            }
+            at = line.or(at);
+        }
         if !r.playing {
             r.play();
         }
         // The launch is the input a song that waits for input waits for.
         r.go();
-        at
+        Ok(at)
     })
 }
 
@@ -209,10 +214,7 @@ fn launch(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"clip": clip, "stopped": gate}));
     }
     let queue = s.perform.queue;
-    let Some(at) = go(s, &[(track, clip)], queue) else {
-        let full = s.with_renderer(|r| r.lanes().get(track).is_some_and(|lane| lane.waits().count() >= MAX_QUEUED));
-        return Err(if full { Error::BadParam(format!("track {track} already waits for {MAX_QUEUED} launches")) } else { missing("track", track) });
-    };
+    let at = go(s, &[(track, clip)], queue)?.ok_or_else(|| missing("track", track))?;
     Ok(json!({"clip": clip, "track": track, "at": at}))
 }
 
@@ -234,7 +236,7 @@ fn scene(s: &mut Session, p: &Value) -> Result<Value> {
     if clips.is_empty() {
         return Err(missing("slot", slot));
     }
-    let at = go(s, &clips, false);
+    let at = go(s, &clips, false)?;
     Ok(json!({"clips": clips.iter().map(|c| c.1).collect::<Vec<_>>(), "at": at}))
 }
 
@@ -497,6 +499,19 @@ mod tests {
         // A stop calls off a track's queue and leaves the other track's.
         run(&mut s, "perform.stop", json!({"track": 0}));
         assert!(lanes(&s)[0].waits().count() == 0 && lanes(&s)[1].queued.is_some_and(|q| q.clip == Some(2)));
+    }
+
+    #[test]
+    fn launch_attempt_keeps_its_queue_full_error_after_the_line() {
+        let mut s = session();
+        run(&mut s, "tools.performanceMode", json!({}));
+        for _ in 0..MAX_QUEUED {
+            go(&mut s, &[(0, 0)], true).unwrap();
+        }
+        let rejected = go(&mut s, &[(0, 1)], true);
+        play(&s, 1);
+        assert_eq!(lanes(&s)[0].waits().count(), MAX_QUEUED - 1);
+        assert!(matches!(rejected, Err(Error::BadParam(message)) if message == format!("track 0 already waits for {MAX_QUEUED} launches")));
     }
 
     #[test]

@@ -217,6 +217,24 @@ fn launches_on_one_lane_queue_in_their_order_bar_after_bar() {
 }
 
 #[test]
+fn repeated_queued_loop_plays_on_until_the_following_launch() {
+    let mut project = song();
+    project.clips[0].len = 2 * BAR;
+    for mode in [LaunchMode::Loop, LaunchMode::Retrigger] {
+        let mut r = performing(project.clone());
+        for clip in [0, 0, 1] {
+            r.enqueue(0, clip, mode, Quantize::Bar);
+        }
+        r.play();
+        render(&mut r, BAR_FRAMES + BLOCK);
+        let origin = if mode == LaunchMode::Loop { 0 } else { BAR };
+        assert_eq!(r.lanes()[0].playing.map(|p| (p.clip, p.origin)), Some((0, f64::from(origin))));
+        render(&mut r, BAR_FRAMES + BLOCK);
+        assert_eq!(r.lanes()[0].playing.map(|p| (p.clip, p.origin)), Some((1, f64::from(2 * BAR))));
+    }
+}
+
+#[test]
 fn a_stop_calls_off_its_lanes_queue_and_no_other() {
     let mut r = performing(three_on_one_track());
     for (track, clip) in [(0, 0), (1, 2), (0, 1), (0, 3)] {

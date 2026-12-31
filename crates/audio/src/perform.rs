@@ -248,16 +248,20 @@ impl Renderer {
                 }
             }
             // What is due happens in its order, the last of it left playing, so the line answered is a later one.
-            while let Some(queued) = self.perform.lanes.get(track).and_then(|lane| lane.queued) {
+            while let Some(lane) = self.perform.lanes.get_mut(track) {
+                let Some(queued) = lane.queued else { break };
                 if queued.at > at {
                     next = Some(next.map_or(queued.at, |next| next.min(queued.at)));
                     break;
                 }
+                let old = *lane;
+                lane.wait_for(old.waits().skip(1));
+                if lane.playing.is_some_and(|play| Some(play.clip) == queued.clip && !queued.mode.restarts()) {
+                    continue;
+                }
                 self.end_lane(track, queued.at, Some(frame));
                 if let Some(lane) = self.perform.lanes.get_mut(track) {
                     lane.playing = queued.clip.map(|clip| Play { clip, origin: queued.at, mode: queued.mode });
-                    let old = *lane;
-                    lane.wait_for(old.waits().skip(1));
                 }
             }
         }
