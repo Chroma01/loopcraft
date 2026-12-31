@@ -1,5 +1,6 @@
 //! The files that commands read and write, held to an agent's folders ([`Session::hold_to`]).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use craft_mcp::roots::Roots;
@@ -37,6 +38,7 @@ fn session(dir: &Path) -> Session {
     run(&mut s, "audio.edit", json!({"channel": channel}));
     run(&mut s, "audio.op", json!({"op": "reverse"}));
     run(&mut s, "audio.marker", json!({"at": 2000}));
+    run(&mut s, "script.record", json!({}));
     s
 }
 
@@ -49,13 +51,11 @@ fn finish(s: &mut Session, id: &str, p: Value) {
     assert!(s.jobs.finished.iter().all(|ended| ended.result.is_ok()), "{id}: {:?}", s.jobs.finished);
 }
 
-#[test]
-fn commands_write_only_in_the_write_roots() {
-    let dir = autosave::data_dir().unwrap();
-    let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+/// Every command that writes a file, with parameters for one in the folder `outside`.
+fn writers(outside: &Path) -> Vec<(&'static str, Value)> {
     let at = |name: &str| json!({"path": outside.join(name)});
     let in_background = json!({"background": true});
-    let commands = [
+    vec![
         ("file.save", json!({})),
         ("file.save", at("new.loopproj")),
         ("file.saveAs", at("new.loopproj")),
@@ -65,6 +65,10 @@ fn commands_write_only_in_the_write_roots() {
         ("file.export", json!({"path": outside.join("new.wav"), "background": true})),
         ("file.export", json!({"path": outside.join("stems"), "split": "channels"})),
         ("file.export", at("new.mid")),
+        ("file.exportFlac", at("new.flac")),
+        ("file.exportMp3", at("new.mp3")),
+        ("file.exportOgg", at("new.ogg")),
+        ("file.exportStems", at("stems")),
         ("file.exportMidi", at("new.mid")),
         ("file.exportZip", at("new.zip")),
         ("file.exportData", at("data")),
@@ -76,6 +80,7 @@ fn commands_write_only_in_the_write_roots() {
         ("preset.rename", json!({"kind": "sampler", "from": "Mine", "name": "Other"})),
         ("preset.delete", json!({"kind": "sampler", "name": "Mine"})),
         ("script.save", json!({"name": "Mine", "text": "transport.play"})),
+        ("script.stop", json!({"name": "Mine"})),
         ("audio.batch", json!({"folder": outside, "out": outside.join("processed"), "ops": ["normalize"]})),
         ("audio.commit", json!({})),
         ("audio.apply", json!({"op": "reverse"})),
@@ -91,8 +96,14 @@ fn commands_write_only_in_the_write_roots() {
         ("playlist.freezeTrack", json!({"track": 0})),
         ("mixer.renderTracks", json!({"inserts": [0]})),
         ("mixer.renderTracks", json!({"inserts": [0], "background": true})),
-    ];
-    for (command, params) in commands {
+    ]
+}
+
+#[test]
+fn commands_write_only_in_the_write_roots() {
+    let dir = autosave::data_dir().unwrap();
+    let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+    for (command, params) in writers(&outside) {
         for held in [true, false] {
             std::fs::create_dir_all(&inside).unwrap();
             std::fs::create_dir_all(&outside).unwrap();
@@ -110,6 +121,84 @@ fn commands_write_only_in_the_write_roots() {
             }
             drop(s);
             std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
+/// Every folder in `dir`.
+fn folders(dir: &Path) -> Vec<PathBuf> {
+    let inside = std::fs::read_dir(dir).unwrap().map(|file| file.unwrap().path()).filter(|path| path.is_dir());
+    inside.flat_map(|folder| [vec![folder.clone()], folders(&folder)].concat()).collect()
+}
+
+/// Runs every command there is, each on a [`session`] of its own in `folder`, that `prepare` makes
+/// ready. Each of `ways` has parameters for all commands: one takes those it knows. Answers the
+/// commands for which what `look` answers was another afterwards.
+fn commands_that_change<T: PartialEq>(folder: &Path, ways: &[Value], prepare: impl Fn(&mut Session), look: impl Fn() -> T) -> BTreeSet<&'static str> {
+    let mut found = BTreeSet::new();
+    for command in crate::COMMANDS.iter().map(|command| command.id) {
+        for params in ways {
+            std::fs::create_dir_all(folder).unwrap();
+            let mut s = session(folder);
+            prepare(&mut s);
+            let before = look();
+            let _ = s.execute(command, params);
+            while s.jobs.busy() {
+                s.poll_jobs();
+            }
+            if look() != before {
+                found.insert(command);
+            }
+            drop(s);
+            std::fs::remove_dir_all(autosave::data_dir().unwrap()).unwrap();
+        }
+    }
+    found
+}
+
+/// Parameters that name `path` in each way a command takes a file or a folder to write.
+fn naming(path: &Path) -> Value {
+    json!({
+        "path": path, "folder": path.parent(), "out": path, "name": "Other", "from": "Mine", "kind": "sampler", "text": "transport.play",
+        "ops": ["normalize"], "op": "reverse", "open": false, "inserts": [0], "clips": [0], "track": 0,
+    })
+}
+
+/// One that writes with parameters as these has to have a row in [`writers`].
+#[test]
+fn every_command_that_writes_is_held_to_the_write_roots() {
+    let dir = autosave::data_dir().unwrap();
+    let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+    let ways = [json!({}), naming(&outside.join("new")), naming(&outside.join("song.zip")), json!({"kind": "sampler", "name": "Mine"})];
+    // (Its preferences, library and backups LoopCraft writes whoever runs a command.)
+    let kept = |file: &Path| ["prefs.json", "library.json", "backups"].iter().any(|own| file.starts_with(dir.join(own)));
+    let look = || {
+        let files: Vec<_> = contents(&dir).into_iter().filter(|(file, _)| !kept(file)).collect();
+        let folders: BTreeSet<_> = folders(&dir).into_iter().filter(|folder| !kept(folder)).collect();
+        (files, folders)
+    };
+    let hold = |s: &mut Session| {
+        std::fs::create_dir_all(&inside).unwrap();
+        s.hold_to(Some(Roots::new(std::slice::from_ref(&dir), std::slice::from_ref(&inside)).unwrap()));
+    };
+    assert_eq!(commands_that_change(&outside, &ways, hold, look), BTreeSet::new());
+    assert_eq!(commands_that_change(&outside, &ways, |_| {}, look), writers(&outside).into_iter().map(|(command, _)| command).collect());
+}
+
+/// Whose session it is, and whatever folders are granted.
+#[test]
+fn no_command_writes_over_a_recovery_copy() {
+    let dir = autosave::data_dir().unwrap();
+    for (name, kept) in [("autosave-0123456789abcdef0123456789abcdef.loopproj", true), ("autosave.loopproj", true), ("song.loopproj", false)] {
+        for held in [true, false] {
+            let file = dir.join(name);
+            let prepare = |s: &mut Session| {
+                std::fs::write(&file, "of another session").unwrap();
+                s.hold_to(held.then(|| Roots::new(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap()));
+            };
+            let changed = commands_that_change(&dir.join("songs"), &[naming(&file)], prepare, || std::fs::read(&file).ok());
+            let others: &[_] = if kept { &[] } else { &["file.save", "file.saveAs", "file.export", "file.exportMidi", "file.exportZip", "channel.saveState"] };
+            assert!(changed.is_empty() == kept && others.iter().all(|command| changed.contains(command)), "{name}, held: {held}: {changed:?}");
         }
     }
 }
@@ -988,6 +1077,25 @@ fn no_file_is_written_through_a_link() {
         drop(s);
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+/// Also a name that is taken by something the agent may not write.
+#[cfg(unix)]
+#[test]
+fn a_new_version_takes_the_next_free_number() {
+    let dir = autosave::data_dir().unwrap();
+    let inside = dir.join("inside");
+    std::fs::create_dir_all(&inside).unwrap();
+    std::os::unix::fs::symlink(dir.join("nowhere.loopproj"), inside.join("song_2.loopproj")).unwrap();
+    std::fs::create_dir(inside.join("song_3.loopproj")).unwrap();
+    let version = inside.join("song_4.loopproj");
+    for held in [true, false] {
+        let mut s = session(&inside);
+        s.hold_to(held.then(|| Roots::new(std::slice::from_ref(&inside), std::slice::from_ref(&inside)).unwrap()));
+        assert_eq!(run(&mut s, "file.saveNewVersion", json!({}))["path"], json!(version), "held: {held}");
+        std::fs::remove_file(&version).unwrap();
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A folder in the read root can hold links to files that are not: they are no pads.

@@ -36,16 +36,18 @@ in `recordings/` beside it. These are held to the roots like the files you name:
 - A listing or search of files leaves out what is outside the read roots, also behind a link.
 - Save the project inside a write root before a command that writes beside it.
 - Presets, templates and scripts in the user data folder are listed and read only if the folder they
-  are in is in the read roots (each plugin's presets have a folder of their own), and are not written.
-  Recovery copies are left for the user to open, recover or discard.
-- LoopCraft's own preferences and backups are still written, but only the user can change
-  `backup_folder`, `backups_keep`, `recent_projects` and `reopen_last`, also by `options.reset`.
+  are in is in the read roots (each plugin's presets have a folder of their own). They are saved
+  by clicks and keys alone, and changed only in a write root.
+- Recovery copies are left for the user to open, recover or discard. Nothing is written over one,
+  whatever the roots.
+- LoopCraft's own preferences, browser library and backups are still written, but only the user can
+  change `backup_folder`, `backups_keep`, `recent_projects` and `reopen_last`, also by `options.reset`.
   What an agent opens or saves does not go on the list of recent projects. A save over a file
   outside the read roots keeps no backup if the backup folder is in a read or write root, and the
   answer says so.
 
-Over the bridge the app does these checks, for clicks and keys as well; an app too old to do so
-refuses the request. While clicks and keys play, the same holds for what the user does. What waits
+Over the bridge the app does these checks, for clicks, keys and screenshots as well; an app too old
+to do so refuses the request. While clicks and keys play, the same holds for what the user does. What waits
 for a file chooser, a question, a render or a take keeps the roots it was asked for under, and so does
 a search in the browser. A question that one agent's command raised can be answered by the user, but
 not by an agent with other roots.

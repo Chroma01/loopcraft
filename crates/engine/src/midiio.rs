@@ -43,6 +43,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::commands::{Command, cmd, describe_target, flag, free_track, index, missing, no_history, num, path_of, text, tick};
+use crate::destination::Destination;
 use crate::package::choice;
 use crate::{Error, Result, Session, prefs};
 
@@ -2184,16 +2185,16 @@ fn separate_score_notes(smf: &mut midi::Smf) -> Result<()> {
 }
 
 pub(crate) fn export_midi(s: &mut Session, p: &Value) -> Result<Value> {
-    export_midi_with(s, p, craft_atomic::atomic_write)
+    export_midi_with(s, p, Destination::write)
 }
 
 /// How the bytes of a MIDI file get to their path.
-pub(crate) type Publish = fn(&std::path::Path, &[u8]) -> std::io::Result<()>;
+pub(crate) type Publish = fn(&Destination, &[u8]) -> Result<()>;
 
 /// [`export_midi`], writing the file with `publish`.
 pub(crate) fn export_midi_with(s: &mut Session, p: &Value, publish: Publish) -> Result<Value> {
     let path = path_of(p)?;
-    s.may_write_file(path)?;
+    let to = s.destination(path)?;
     let project = &s.project;
     let (song, only) = match text(p, "what").or(text(p, "mode")) {
         Some("song") => (true, None),
@@ -2233,7 +2234,7 @@ pub(crate) fn export_midi_with(s: &mut Session, p: &Value, publish: Publish) -> 
     }
     let notes: usize = smf.tracks.iter().map(|t| t.notes.len()).sum();
     let bytes = midi::try_write(&smf).map_err(|e| Error::Io(format!("{path}: MIDI encoding failed: {e}")))?;
-    publish(std::path::Path::new(path), &bytes).map_err(|e| Error::Io(format!("{path}: {e}")))?;
+    publish(&to, &bytes)?;
     Ok(r.onto(json!({"path": path, "tracks": smf.tracks.len(), "notes": notes, "tempo_changes": smf.tempos.len().saturating_sub(1)})))
 }
 

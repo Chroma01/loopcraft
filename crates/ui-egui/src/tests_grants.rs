@@ -5,7 +5,9 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::mpsc::channel;
 
+use craft::automation::screenshot::{CaptureGeometry, Finished};
 use craft::host::{Files as _, Picked, ScriptedFiles};
 use craft_mcp::roots::Roots;
 use egui_kittest::kittest::Queryable as _;
@@ -777,6 +779,99 @@ fn write_roots_hold_only_the_request_they_came_with() {
     rig.frames(30);
     assert!(replies.iter().all(|reply| reply.try_recv().unwrap()["ok"] == true));
     assert!(!rig.app().session.dirty && tempo_saved() == Some(160.0), "{}", rig.app().status);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Its Run and its Save, by the user and by an agent with or without a grant for the scripts.
+#[test]
+fn a_macro_is_saved_from_the_script_window_only_in_the_write_root() {
+    let runs = |agent: &mut dyn FnMut(&str, Value)| {
+        agent("ui.focus", json!({"id": "scripts.prompt"}));
+        agent("ui.text", json!({"text": "script.stop {\"name\": \"Mine\"}"}));
+        agent("ui.click", json!({"id": "scripts.run"}));
+    };
+    for granted in [Some(false), Some(true), None] {
+        let dir = sandbox("grants-macro");
+        let (inside, data) = (dir.join("inside"), dir.join("data"));
+        for folder in [&inside, &data] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        autosave::set_data_dir(data.clone());
+        let (rig, mut agent) = agent(Session::default(), if granted == Some(true) { &data } else { &inside });
+        rig.borrow_mut().run("script.record", json!({}));
+        rig.borrow_mut().run("transport.tempo", json!({"bpm": 141}));
+        rig.borrow_mut().run("view.scriptOutput", json!({}));
+        if granted.is_some() {
+            runs(&mut |method, params| _ = agent.call(method, &params).unwrap());
+        } else {
+            runs(&mut |method, params| _ = rig.borrow_mut().send(method, params));
+        }
+        let saved = std::fs::read_to_string(data.join("scripts/Mine.loopscript")).ok();
+        let refused = granted == Some(false);
+        assert_eq!(saved.is_some_and(|text| text.contains("141")), !refused, "granted: {granted:?}");
+        assert_eq!(rig.borrow().app().session.scripts().recording().is_some(), refused, "granted: {granted:?}: what is refused goes on");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// It is written passes after it was asked for, and then for whoever asked.
+#[test]
+fn a_screenshot_is_written_in_the_write_root_and_over_no_recovery_copy() {
+    let dir = sandbox("grants-screenshot");
+    let (inside, data) = (dir.join("inside"), dir.join("data"));
+    for folder in [&inside, &data] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    autosave::set_data_dir(data.clone());
+    let copy = data.join("autosave-0123456789abcdef0123456789abcdef.loopproj");
+    std::fs::write(&copy, "of another session").unwrap();
+    let shoot = |path: &Path, root: Option<&Path>| {
+        let mut rig = Rig::hosted(Session::default(), 1.0 / 60.0, |app| app);
+        let params = json!({"path": path});
+        let _asked = match root {
+            Some(root) => rig.post("ui.actWithin", json!({"method": "ui.screenshot", "params": params, "read_roots": [root], "write_roots": [root]})),
+            None => rig.post("ui.screenshot", params),
+        };
+        let ctx = rig.h.ctx.clone();
+        rig.h.state_mut().serve_control(&ctx);
+        assert!(rig.app().session.grants().is_none(), "only the screenshot is held to them");
+        // (The rig has no graphics card to draw the picture with.)
+        let (reply, replies) = channel();
+        let picture = Arc::new(egui::ColorImage::filled([8, 8], egui::Color32::GRAY));
+        let taken = Finished::new(1, Some(path.to_str().unwrap().into()), None, CaptureGeometry::new([8.0, 8.0], 64), Some(reply), Ok(picture));
+        rig.h.state_mut().control.as_mut().unwrap().finish_shots(vec![taken]);
+        replies.try_recv().unwrap()
+    };
+    for (path, root, why) in [
+        (copy.clone(), Some(&data), Some("kept for a recovery copy")),
+        (copy.clone(), None, Some("kept for a recovery copy")),
+        (data.join("shot.png"), Some(&inside), Some("outside the write root")),
+        (inside.join("shot.png"), Some(&inside), None),
+        (inside.join("shot.png"), None, None),
+    ] {
+        let _ = std::fs::remove_file(inside.join("shot.png"));
+        let reply = shoot(&path, root.map(PathBuf::as_path));
+        match why {
+            Some(why) => assert!(reply["ok"] == false && reply["error"].as_str().unwrap().contains(why), "{path:?} within {root:?}: {reply}"),
+            None => assert!(reply["ok"] == true && std::fs::read(&path).unwrap().starts_with(b"\x89PNG"), "{path:?} within {root:?}: {reply}"),
+        }
+        assert!(std::fs::read(&copy).unwrap() == b"of another session" && contents(&data).len() == 1);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Whoever's input that is.
+#[test]
+fn a_screenshot_waits_for_no_input() {
+    let dir = sandbox("grants-screenshot-input");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut rig = Rig::hosted(Session::default(), 1.0 / 60.0, |app| app);
+    let key = rig.post("ui.key", json!({"key": "K"}));
+    let _shot = rig.post("ui.actWithin", json!({"method": "ui.screenshot", "params": {}, "read_roots": [dir], "write_roots": [dir]}));
+    let behind = rig.post("engine.inspect", json!({}));
+    let ctx = rig.h.ctx.clone();
+    rig.h.state_mut().serve_control(&ctx);
+    assert!(key.try_recv().is_err() && behind.try_recv().unwrap()["ok"] == true);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

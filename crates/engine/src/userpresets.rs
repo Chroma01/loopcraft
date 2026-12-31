@@ -177,22 +177,20 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         &s.project.channels.get(channel).ok_or_else(|| missing("channel", channel))?.plugin
     };
     let (kind, name) = (plugin.kind, name_of(plugin.kind, p)?);
-    let path = file(kind, name)?;
-    s.may_write(&path)?;
+    let to = s.destination(file(kind, name)?)?;
     // One spelled otherwise is the same preset: where file names tell them apart, it goes first.
     let replaced = look_up(kind, name, s.grants())?;
     let params = kind.params().iter().enumerate().map(|(i, d)| (d.id.to_string(), plugin.get(i))).collect();
     let pads = if kind == PluginKind::DrumPads { plugin.samples.clone() } else { Vec::new() };
     let saved = Saved { kind, params, sample: if kind.takes_sample() { plugin.sample.clone() } else { String::new() }, samples: pads };
     let json = serde_json::to_vec_pretty(&saved).map_err(|e| Error::Io(e.to_string()))?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(io(&path))?;
-    }
+    to.make_folder()?;
     if let Some(old) = replaced.as_deref().filter(|old| *old != name) {
-        let _ = std::fs::remove_file(file(kind, old)?);
+        let old = file(kind, old)?;
+        s.may_write(&old)?;
+        let _ = std::fs::remove_file(old);
     }
-    // Atomic: a failed save never truncates the preset that was there.
-    craft_atomic::atomic_write(&path, &json).map_err(io(&path))?;
+    to.write(&json)?;
     changed();
     Ok(json!({"kind": kind.id(), "name": name, "replaced": replaced.is_some()}))
 }

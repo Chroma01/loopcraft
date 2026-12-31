@@ -592,7 +592,7 @@ fn save_path(s: &Session, p: &Value) -> Result<String> {
     if std::path::Path::new(&path).extension().is_none() {
         path = format!("{path}.{PROJECT_EXTENSION}");
     }
-    s.may_write_file(&path)?;
+    s.destination(&path)?;
     Ok(path)
 }
 
@@ -1484,10 +1484,14 @@ fn file_save_new_version(s: &mut Session, _: &Value) -> Result<Value> {
     let json = project_bytes(s)?;
     for n in (version..u32::MAX).map(|n| n + 1) {
         let next = path.with_file_name(format!("{base}_{n}.{ext}"));
-        match craft_atomic::write_new(&next, &json) {
-            Ok(()) => return Ok(finish_save(s, next.to_string_lossy().into_owned(), json!({"backup": null}))),
+        if !crate::recording::is_free(&next) {
+            continue;
+        }
+        let next = s.destination(next)?;
+        match next.write_new(&json) {
+            Ok(()) => return Ok(finish_save(s, next.path().to_string_lossy().into_owned(), json!({"backup": null}))),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(Error::Io(format!("{}: {e}", next.display()))),
+            Err(e) => return Err(next.failed(e)),
         }
     }
     Err(Error::BadParam("no version number is free".into()))

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use craft_mcp::roots::{Access, Roots};
+use destination::Destination;
 use loopcraft_audio::{PlayMode, Renderer, SampleBank};
 pub use loopcraft_audio::{SPECTRUM_BINS, Snapshot};
 use loopcraft_dsp::{AudioBuffer, SoundFont};
@@ -32,6 +33,7 @@ mod commands;
 pub mod composer;
 pub mod controllers;
 pub mod demo;
+pub mod destination;
 pub mod gridkeys;
 pub mod hosting;
 pub mod jobs;
@@ -1211,28 +1213,15 @@ impl Session {
             .try_for_each(|(plugin, path)| self.may_have(plugin, path))
     }
 
-    /// Whether a command may write to `path`: not where [`Self::hold_to`] keeps it from (asked first:
-    /// nothing is looked up there, which can be another computer's), nor over a recovery copy.
+    /// Whether a command may make new files in the folder `path`, or move or remove the file there:
+    /// not where [`Self::hold_to`] keeps it from. A file is written through [`Self::destination`].
     pub(crate) fn may_write(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
-        let path = path.as_ref();
-        granted(self.grants(), path, Access::Write)?;
-        if autosave::is_recovery_file(path) {
-            let path = path.display();
-            return Err(Error::BadParam(format!(
-                "{path} is kept for a recovery copy, which goes once its work is recovered or discarded: choose another name"
-            )));
-        }
-        Ok(())
+        destination::check(path.as_ref(), self.grants())
     }
 
-    /// [`Self::may_write`] for a file. Over a folder it cannot be written, but its temporary file is
-    /// made beside that folder: with a write root, outside of it.
-    pub(crate) fn may_write_file(&self, path: &str) -> Result<()> {
-        self.may_write(path)?;
-        if self.grants.is_some() && std::path::Path::new(path).is_dir() {
-            return Err(Error::BadParam(format!("{path} is a folder: name a file in it")));
-        }
-        Ok(())
+    /// The file `path` for a command to write, or an error where it may not.
+    pub(crate) fn destination(&self, path: impl Into<std::path::PathBuf>) -> Result<Destination> {
+        Destination::new(path, self.grants())
     }
 
     /// Whether a save over `path` may keep what is there as a backup: a command that may not read it

@@ -22,7 +22,7 @@
 //! | `ui.find` | `name`, `role?`, `within?`, `index?` | the control's description from the access tree |
 //! | `ui.dock.apply` | `action` | the panels the action closed |
 //! | `ui.dialog.set`, `ui.dialog.confirm`, `ui.dialog.cancel` | `dialog` (`top` or an id), `field`/`value`, `choice?` | |
-//! | `ui.actWithin` | `method` (one of the `ui.*` above), `params?`, `read_roots`, `write_roots` | as that method; the files read and written while its input plays, and by what then waits for a chooser, a question or a render, are held to those folders; recovery copies are left to the user |
+//! | `ui.actWithin` | `method` (one of the `ui.*` above, or `ui.screenshot`), `params?`, `read_roots`, `write_roots` | as that method; the files read and written while its input plays, and by what then waits for a chooser, a question or a render, are held to those folders; recovery copies are left to the user |
 //! | `ui.pick` | one of `files`, `folder`, `save`, `cancel` | answers the open file chooser |
 //! | `ui.screenshot` | `path?`, `region?` | a PNG of the window, written to `path` or inlined as base64 |
 //! | `harness.advance` | `seconds` (up to 60) | plays that much of the song into nothing, and renders that much of each background job a frame is the clock of: `tick`, `playing` |
@@ -75,16 +75,19 @@
 //! (its Tools key and a right-click on empty space) `piano.menu.<item>`. The piano roll's View key
 //! lists its entries as `piano.view.<item>`.
 
+use std::collections::HashMap;
+
 use craft::automation::access::{NO_TREE, NodeTarget, access_method, node_rect, resolve};
 use craft::automation::control::{ControlChannel, ControlRequest, Reply};
 use craft::automation::dialogs::dialog_reply;
 use craft::automation::files::pick_method;
-use craft::automation::screenshot::{ScreenshotParams, settle_ms};
+use craft::automation::screenshot::{Finished, ScreenshotParams, settle_ms};
 use craft::automation::synthetic::{Click, ClickTarget, Move, input_method, is_input_method};
 use craft::ui::runtime::egui::access::{Declared, is_control};
 use craft::ui::runtime::motion;
 use craft::ui::runtime::windows::WindowHost;
 use egui::{Modifiers, ViewportId};
+use loopcraft_engine::destination::Destination;
 use serde_json::{Value, json};
 
 use craft_mcp::roots::Roots;
@@ -103,6 +106,8 @@ pub(crate) struct Control {
     acting: Option<Acting>,
     /// Counts the screenshots admitted, so each `Reply::screenshot` token differs from every pending capture's.
     shots: u64,
+    /// The folders each pending screenshot, by its token, is held to: it is written in a later pass.
+    shot_grants: HashMap<u64, Option<Roots>>,
 }
 
 /// A request, and the folders that what it does may read from and write to: `ui.actWithin` names them.
@@ -131,6 +136,12 @@ fn acts(method: &str) -> bool {
     method.starts_with("ui.") && !matches!(method, "ui.widgets" | "ui.screenshot" | "ui.find")
 }
 
+/// Whether `ui.actWithin` can carry `method`. An answer of `ui.pick` waits for the next chooser,
+/// whoever opens that and whenever.
+fn is_held(method: &str) -> bool {
+    method == "ui.screenshot" || acts(method) && !matches!(method, ACT_WITHIN | "ui.pick")
+}
+
 /// The folders `request` is held to, where it names them.
 fn grants(request: &ControlRequest) -> Result<Option<Roots>, String> {
     if request.method != ACT_WITHIN {
@@ -143,7 +154,8 @@ fn grants(request: &ControlRequest) -> Result<Option<Roots>, String> {
 /// until input with others is done with.
 fn may_start(request: &ControlRequest, acting: Option<&Acting>) -> bool {
     let same = |acting: &Acting| grants(request).is_ok_and(|own| own == acting.grants);
-    !acts(&request.method) || acting.is_none_or(same)
+    let carried = request.params["method"].as_str().filter(|_| request.method == ACT_WITHIN);
+    !acts(carried.unwrap_or(&request.method)) || acting.is_none_or(same)
 }
 
 impl Asked {
@@ -154,10 +166,9 @@ impl Asked {
             Ok(grants) => grants,
             Err(why) => return Err((request, why)),
         };
-        // An answer of `ui.pick` waits for the next chooser, whoever opens that and whenever.
-        let method = request.params["method"].as_str().filter(|method| acts(method) && !matches!(*method, ACT_WITHIN | "ui.pick"));
+        let method = request.params["method"].as_str().filter(|method| is_held(method));
         let Some(method) = method.map(str::to_owned) else {
-            return Err((request, "'method' must be a ui method that acts at once".into()));
+            return Err((request, "'method' must be a ui method that acts at once, or ui.screenshot".into()));
         };
         (request.method, request.params) = (method, request.params["params"].take());
         Ok(Asked { request, grants })
@@ -413,11 +424,6 @@ fn widgets(host: &WindowHost, p: &Value) -> Result<Value, String> {
     Ok(listed.collect())
 }
 
-/// Writes a screenshot's PNG where its request asked.
-fn write_png(path: &str, bytes: &[u8]) -> Result<(), String> {
-    std::fs::write(path, bytes).map_err(|e| format!("{path}: {e}"))
-}
-
 /// The settle delay of a screenshot admitted now: popups that animate in have finished.
 fn settle_delay(ctx: &egui::Context) -> f64 {
     settle_ms(ctx.global_style().animation_time)
@@ -433,6 +439,19 @@ impl Control {
             held: None,
             acting: None,
             shots: 0,
+            shot_grants: HashMap::new(),
+        }
+    }
+
+    /// Answers the screenshots that are over. A file is written as a command's is, for whoever asked.
+    pub(crate) fn finish_shots(&mut self, finished: Vec<Finished>) {
+        for shot in finished {
+            let grants = self.shot_grants.remove(&shot.token);
+            let mut write = |path: &str, png: &[u8]| {
+                let grants = grants.as_ref().ok_or("it is not known who asked for the screenshot")?;
+                Destination::new(path, grants.as_ref()).and_then(|to| to.write(png)).map_err(|e| e.to_string())
+            };
+            self.channel.finish_captures(vec![shot], &mut write);
         }
     }
 
@@ -501,7 +520,7 @@ impl LoopcraftApp {
         let (host, settle) = (WindowHost::of(ctx), settle_delay(ctx));
         control.channel.captures.note_windows(&host, None);
         let finished = control.channel.captures.drain(motion::now(), None);
-        control.channel.finish_captures(finished, &mut write_png);
+        control.finish_shots(finished);
         control.channel.poll_held(&self.dialogs);
         control.channel.poll_access_trees(ctx);
         if let Some(asked) = control.held.take() {
@@ -586,10 +605,13 @@ impl LoopcraftApp {
         let host = WindowHost::of(ctx);
         control.channel.captures.note_pass();
         let finished = control.channel.captures.issue(&host, motion::now(), None);
-        control.channel.finish_captures(finished, &mut write_png);
+        control.finish_shots(finished);
         control.channel.poll_input(&host);
         if control.channel.captures.any_pending() {
             ctx.request_repaint();
+        } else {
+            // (Of those that the framework refused.)
+            control.shot_grants.clear();
         }
     }
 
@@ -606,6 +628,7 @@ impl LoopcraftApp {
                 return match ScreenshotParams::from_params(p) {
                     Ok(params) => {
                         control.shots += 1;
+                        control.shot_grants.insert(control.shots, self.session.grants().cloned());
                         Reply::screenshot(control.shots, params, WINDOW)
                     }
                     Err(error) => Reply::from_result(Err(error)),

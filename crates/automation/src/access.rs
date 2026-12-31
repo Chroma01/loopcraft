@@ -56,12 +56,13 @@ impl Backend for Scoped {
         let params = &absolute(params);
         // Commands find and name files that are not in the request (a preset, a new WAV beside the
         // project), and what a click or a key does is known only to the running app. So the roots go
-        // with the request, and the app checks each file where it opens it.
+        // with the request, and the app checks each file where it opens it (a screenshot's too, which
+        // can be of a name that is kept for a recovery copy).
         if method == "engine.execute" {
             let held = json!({"command": id, "params": params, "read_roots": listed(&self.read)?, "write_roots": listed(&self.write)?});
             return self.backend.call("engine.actWithin", &held);
         }
-        if method.starts_with("ui.") && !matches!(method, "ui.widgets" | "ui.screenshot") {
+        if method.starts_with("ui.") && method != "ui.widgets" {
             let held = json!({"method": method, "params": params, "read_roots": listed(&self.read)?, "write_roots": listed(&self.write)?});
             return self.backend.call("ui.actWithin", &held);
         }
@@ -228,15 +229,14 @@ mod tests {
     /// An app too old to hold what it runs to the write roots would run it unchecked: it must
     /// be sent nothing that it knows.
     #[test]
-    fn commands_clicks_and_keys_go_with_the_write_roots() {
+    fn commands_clicks_keys_and_screenshots_go_with_the_write_roots() {
         let folder = [std::env::temp_dir()];
         let mut scoped = Scoped::new(Box::new(App), Roots::required(&folder, &folder).unwrap(), &folder, &folder).unwrap();
         let params = json!({"id": "confirm.save"});
         for tool in crate::tools().iter().filter(|tool| tool.method.starts_with("ui.")) {
             let sent = scoped.call(tool.method, &params).unwrap();
-            let looks = matches!(tool.name, "ui_widgets" | "ui_screenshot");
             let held = json!(["ui.actWithin", {"method": tool.method, "params": params, "read_roots": folder, "write_roots": folder}]);
-            assert_eq!(sent, if looks { json!([tool.method, params]) } else { held }, "{}", tool.name);
+            assert_eq!(sent, if tool.name == "ui_widgets" { json!([tool.method, params]) } else { held }, "{}", tool.name);
         }
         for request in [json!({"command": "audio.commit", "params": {}}), json!({"command": "audio.commit"})] {
             let sent = scoped.call("engine.execute", &request).unwrap();
@@ -250,7 +250,7 @@ mod tests {
         let folder = [std::env::current_dir().unwrap()];
         let mut scoped = Scoped::new(Box::new(App), Roots::required(&folder, &folder).unwrap(), &folder, &folder).unwrap();
         let sent = scoped.call("ui.screenshot", &json!({"path": "shot.png"})).unwrap();
-        assert_eq!(sent, json!(["ui.screenshot", {"path": folder[0].join("shot.png")}]));
+        assert_eq!((&sent[0], &sent[1]["params"]), (&json!("ui.actWithin"), &json!({"path": folder[0].join("shot.png")})));
         let sent = scoped.call("engine.execute", &json!({"command": "audio.batch", "params": {"folder": "a", "out": "b", "ops": ["mono"]}})).unwrap();
         assert_eq!(sent[1]["params"], json!({"folder": folder[0].join("a"), "out": folder[0].join("b"), "ops": ["mono"]}));
     }

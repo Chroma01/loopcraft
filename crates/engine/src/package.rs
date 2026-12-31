@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::commands::{Command, cmd, flag, no_history, path_of};
+use crate::destination::Destination;
 use crate::jobs::{self, Part, RenderJob, Source};
 use crate::unpack::Unpack;
 use crate::{Error, Result, Session};
@@ -361,7 +362,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, format: Format, split: Split) -
     s.may_write(path)?;
     let o = RenderOptions { format, split, ..RenderOptions::default() }.with(p)?;
     if o.split == Split::Single {
-        s.may_write_file(path)?;
+        s.destination(path)?;
     }
     if o.format == Format::Midi {
         if flag(p, "background")? == Some(true) {
@@ -372,7 +373,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, format: Format, split: Split) -
         let split = if o.one_track { "single" } else { "byChannel" };
         let notes = json!({"path": path, "mode": mode, "expand": o.expand, "split": split});
         // Without a `format` the name is replaced, as by audio; asking for MIDI writes through a link.
-        let publish: crate::midiio::Publish = if p["format"].is_null() { jobs::replace_name } else { craft_atomic::atomic_write };
+        let publish: crate::midiio::Publish = if p["format"].is_null() { Destination::replace } else { Destination::write };
         return crate::midiio::export_midi_with(s, &notes, publish);
     }
     let (mode, span) = o.span(s)?;
@@ -548,9 +549,7 @@ fn export_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
     }
     let bytes = zip::write(&entries).map_err(|e| Error::Io(format!("{path}: {e}")))?;
     check_package_size(bytes.len() as u64, limit).map_err(|e| Error::Io(format!("{path}: {e}")))?;
-    s.may_write_file(&path)?;
-    // Atomic: a failed export never truncates an existing package.
-    craft_atomic::atomic_write(std::path::Path::new(&path), &bytes).map_err(|e| Error::Io(format!("{path}: {e}")))?;
+    s.destination(&path)?.write(&bytes)?;
     Ok(json!({"path": path, "samples": entries.len() - 1, "bytes": bytes.len(), "warnings": warnings}))
 }
 

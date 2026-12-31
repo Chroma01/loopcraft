@@ -29,6 +29,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::commands::{Command, cmd, flag, no_history, text, toggle};
+use crate::destination::Destination;
 use crate::userfolder::UserFolder;
 use crate::{Error, Result, Roots, Session, UNDO_LIMIT, autosave, userpresets};
 
@@ -695,18 +696,18 @@ fn record(s: &mut Session, _: &Value) -> Result<Value> {
 }
 
 fn stop(s: &mut Session, p: &Value) -> Result<Value> {
-    let path = text(p, "name").map(file).transpose()?;
+    let to = text(p, "name").map(|name| s.destination(file(name)?)).transpose()?;
     let calls = s.scripts.recording.as_ref().ok_or_else(|| Error::BadParam("no macro is being recorded: script.record starts one".into()))?;
     let lines: Vec<String> = calls.iter().map(|(id, params)| line(id, params)).collect();
     let text = lines.join("\n");
-    if let Some(path) = &path {
-        write(path, &text)?;
+    if let Some(to) = &to {
+        write(to, &text)?;
     } else {
         s.view.tools.script_output = true;
     }
     s.scripts.recording = None;
     s.scripts.draft = lines;
-    Ok(json!({"text": text, "commands": s.scripts.draft.len(), "path": path}))
+    Ok(json!({"text": text, "commands": s.scripts.draft.len(), "path": to.as_ref().map(Destination::path)}))
 }
 
 // ---- the user's scripts ----
@@ -803,12 +804,9 @@ pub fn names(grants: Option<&Roots>) -> Vec<String> {
     names
 }
 
-fn write(path: &std::path::Path, text: &str) -> Result<()> {
-    let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
-    if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder).map_err(io)?;
-    }
-    std::fs::write(path, format!("{text}\n")).map_err(io)
+fn write(to: &Destination, text: &str) -> Result<()> {
+    to.make_folder()?;
+    to.write(format!("{text}\n").as_bytes())
 }
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
@@ -821,9 +819,9 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     if text.len() > MAX_BYTES {
         return Err(Error::BadParam(format!("a script holds {MAX_BYTES} bytes at most")));
     }
-    s.may_write(&path)?;
-    write(&path, &text)?;
-    Ok(json!({"name": name.trim(), "path": path}))
+    let to = s.destination(path)?;
+    write(&to, &text)?;
+    Ok(json!({"name": name.trim(), "path": to.path()}))
 }
 
 fn output(s: &mut Session, p: &Value) -> Result<Value> {
