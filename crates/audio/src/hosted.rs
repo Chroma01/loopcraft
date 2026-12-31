@@ -321,8 +321,12 @@ impl Hosts {
     /// new rate) or else in the state the project keeps. Never call it from the audio callback.
     pub fn build(project: &Project, rate: f32, old: &Hosts) -> Hosts {
         let mut hosts = Hosts { rate, ..Hosts::default() };
-        for entry in project.hosted() {
+        for (plugin, entry) in project.plugins().filter_map(|plugin| Some((plugin, plugin.hosted.as_deref()?))) {
             let identity = Identity::of(entry);
+            if plugin.kept_out.contains(&entry.path) {
+                hosts.failed.insert(entry.uid, (identity, loopcraft_project::LEFT_OUT.to_string()));
+                continue;
+            }
             let kept = old.live.get(&entry.uid).filter(|(was, _)| *was == identity);
             if let Some((_, shared)) = kept.filter(|_| old.rate == rate) {
                 hosts.live.insert(entry.uid, (identity, shared.clone()));

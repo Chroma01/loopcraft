@@ -232,8 +232,12 @@ fn files_that_a_project_names_are_held_to_the_grants() {
         assert_eq!(zipped["samples"], used, "{case}");
         // What is loaded next, for whom ever, brings in none of them, until the user opens the project.
         s.hold_to(None);
-        let added = run(&mut s, "channel.add", json!({"kind": "sampler", "sample": files[0]}));
         let left_out = if opened == Opened::User { 0 } else { 6 - used };
+        let copied = run(&mut s, "file.exportData", json!({"path": write.join("data of the user")}));
+        assert_eq!(copied["missing"].as_array().unwrap().len(), left_out, "{case}: {copied}");
+        let zipped = run(&mut s, "file.exportZip", json!({"path": write.join("song of the user.zip")}));
+        assert_eq!(zipped["warnings"].to_string().matches("open it again").count(), left_out, "{case}: {zipped}");
+        let added = run(&mut s, "channel.add", json!({"kind": "sampler", "sample": files[0]}));
         assert_eq!(added["warnings"].to_string().matches("open it again").count(), left_out, "{case}: {added}");
         assert_eq!(loaded(&s), 6 - left_out, "{case}");
         run(&mut s, "file.open", song);
@@ -343,6 +347,113 @@ fn a_project_that_comes_back_plays_the_files_it_did() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// What an agent may not read is exported as it was loaded: what is in the file by now is not its to see.
+#[test]
+fn an_export_reads_no_file_from_outside_the_read_root() {
+    let dir = autosave::data_dir().unwrap();
+    let [read, write, out] = ["read", "write", "write/out"].map(|name| dir.join(name));
+    let level = |wav: Vec<u8>| loopcraft_audiofile::decode(wav, Some("wav")).unwrap().channels[0][0];
+    for held in [true, false] {
+        for changed in [Some(0.9), None] {
+            let case = format!("held: {held}, on the disk now: {changed:?}");
+            [&read, &out].into_iter().for_each(|folder| std::fs::create_dir_all(folder).unwrap());
+            let mut s = Session::default();
+            let files = [read.join("near.wav"), write.join("far.wav")];
+            for file in &files {
+                std::fs::write(file, wav(0.2)).unwrap();
+                run(&mut s, "channel.add", json!({"kind": "sampler", "sample": file}));
+            }
+            for file in &files {
+                changed.map_or_else(|| std::fs::remove_file(file), |level| std::fs::write(file, wav(level))).unwrap();
+            }
+            s.hold_to(held.then(|| Roots::new(std::slice::from_ref(&read), std::slice::from_ref(&write)).unwrap()));
+            // (A copy is of the file on the disk; a package has what is loaded where there is none.)
+            let copied = run(&mut s, "file.exportData", json!({"path": out}));
+            let copies: Vec<f32> = copied["copied"].as_array().unwrap().iter().map(|copy| level(std::fs::read(copy.as_str().unwrap()).unwrap())).collect();
+            let expected: Vec<f32> = changed.into_iter().chain(if held { Some(0.2) } else { changed }).collect();
+            assert!(copies.len() == expected.len() && copies.iter().zip(&expected).all(|(a, b)| (a - b).abs() < 0.01), "{case}: {copies:?}, not {expected:?}");
+            run(&mut s, "file.exportZip", json!({"path": write.join("song.zip")}));
+            let mut opened = Session::default();
+            run(&mut opened, "file.openZip", json!({"path": write.join("song.zip")}));
+            let packed: Vec<f32> =
+                opened.project.plugins().flat_map(loopcraft_project::Plugin::files).map(|file| opened.sample(file).unwrap().channels[0][0]).collect();
+            let expected = [changed.unwrap_or(0.2), changed.filter(|_| !held).unwrap_or(0.2)];
+            assert!(packed.len() == 2 && packed.iter().zip(expected).all(|(a, b)| (a - b).abs() < 0.01), "{case}: {packed:?}, not {expected:?}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
+/// A file that was left out of the project an agent opened is left out of nothing else: not of the
+/// user's next project, nor where the user names it.
+#[test]
+fn a_file_left_out_for_an_agent_loads_where_the_user_names_it() {
+    let dir = autosave::data_dir().unwrap();
+    let [read, other] = ["read", "other"].map(|name| dir.join(name));
+    [&read, &other].into_iter().for_each(|folder| std::fs::create_dir_all(folder).unwrap());
+    let (far, song) = (other.join("far.wav"), read.join("song.loopproj"));
+    std::fs::write(&far, wav(0.5)).unwrap();
+    let mut user = Session::default();
+    run(&mut user, "channel.add", json!({"kind": "sampler", "sample": far}));
+    run(&mut user, "note.add", json!({"channel": 0, "key": 60, "start": 0, "len": 96}));
+    let sampler = user.project.channels.len() - 1;
+    let kit = run(&mut user, "channel.add", json!({"kind": "drum-pads"}))["channel"].clone();
+    run(&mut user, "pads.load", json!({"channel": kit, "path": far}));
+    let slot = run(&mut user, "mixer.addEffect", json!({"insert": 1, "kind": "convolution"}))["slot"].clone();
+    run(&mut user, "mixer.effect", json!({"insert": 1, "slot": slot, "sample": far}));
+    run(&mut user, "file.save", json!({"path": song}));
+    run(&mut user, "file.exportMidi", json!({"path": read.join("song.mid")}));
+    let far = far.to_str().unwrap();
+
+    // What a project is made of again in it, or in one started anew, names the file no more than it did.
+    let same: [(&str, Value); 7] = [
+        ("edit.undo", json!({})),
+        ("channel.clone", json!({"channel": sampler})),
+        ("pads.swap", json!({"channel": kit, "a": 0, "b": 5})),
+        ("pads.copy", json!({"channel": kit, "from": 0, "to": 5})),
+        ("pads.toChannels", json!({"channel": kit})),
+        ("pads.fromChannels", json!({"channels": [sampler]})),
+        ("channel.add", json!({"kind": "sampler"})),
+    ];
+    let named: [(&str, Value); 6] = [
+        ("channel.add", json!({"kind": "sampler", "sample": far})),
+        ("file.importSample", json!({"path": far})),
+        ("channel.sample", json!({"channel": sampler, "path": far})),
+        ("pads.load", json!({"channel": kit, "path": far})),
+        ("pads.fromFolder", json!({"channel": kit, "path": other})),
+        ("mixer.effect", json!({"insert": 1, "slot": slot, "sample": far})),
+    ];
+    let started: [Option<(&str, Value)>; 4] = [
+        None,
+        Some(("file.new", json!({}))),
+        Some(("file.openDemo", json!({}))),
+        Some(("file.importMidi", json!({"path": read.join("song.mid"), "mode": "newProject"}))),
+    ];
+    for start in &started {
+        for (naming, (command, params)) in same.iter().map(|way| (false, way)).chain(named.iter().map(|way| (true, way))) {
+            // (Another project has no channels like these.)
+            if start.is_some() && !matches!(*command, "channel.add" | "file.importSample") {
+                continue;
+            }
+            let case = format!("{start:?}, then {command}");
+            let mut s = Session::default();
+            s.hold_to(Some(Roots::new(std::slice::from_ref(&read), std::slice::from_ref(&read)).unwrap()));
+            run(&mut s, "file.open", json!({"path": song}));
+            run(&mut s, "transport.tempo", json!({"bpm": 99}));
+            s.hold_to(None);
+            if let Some((start, params)) = start {
+                run(&mut s, start, params.clone());
+            }
+            let answer = run(&mut s, command, params.clone());
+            assert_eq!(s.sample(far).is_some(), naming, "{case}: {answer}");
+            // What loads the project's files next leaves the same ones out.
+            run(&mut s, "channel.add", json!({"kind": "sampler"}));
+            assert_eq!(s.sample(far).is_some(), naming, "{case}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The temporary file of what is written is beside it: for a write root itself, outside of it.
 #[test]
 fn a_file_is_not_written_where_a_folder_is() {
@@ -382,6 +493,7 @@ fn a_command_that_fails_leaves_the_audio_editor_as_it_was() {
     let dir = autosave::data_dir().unwrap();
     let (inside, outside) = (dir.join("inside"), dir.join("outside"));
     let commands = [
+        ("audio.apply", json!({"op": "cut", "from": 100, "to": 200})),
         ("audio.apply", json!({"op": "normalize"})),
         ("audio.apply", json!({"op": "effect", "kind": "reverb"})),
         ("audio.commit", json!({})),
@@ -397,12 +509,13 @@ fn a_command_that_fails_leaves_the_audio_editor_as_it_was() {
             let mut s = session(&outside);
             run(&mut s, "audio.op", json!({"op": "fadeIn"}));
             run(&mut s, "audio.undo", json!({}));
+            run(&mut s, "audio.op", json!({"op": "copy", "from": 0, "to": 50}));
             if held {
                 s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap()));
             } else {
                 std::fs::write(outside.join("recordings"), "").unwrap();
             }
-            let editor = |s: &Session| (s.view.audio_editor.clone(), s.editor_edits(), s.editor_audio());
+            let editor = |s: &Session| (s.view.audio_editor.clone(), s.editor_edits(), s.editor_audio(), s.editing.clipboard.as_ref().map(|cut| cut.frames()));
             let (before, project) = (editor(&s), s.project.clone());
             let refused = s.execute(command, &params).unwrap_err().to_string();
             assert!(editor(&s) == before && s.project == project, "{command}, held: {held}: {refused}");

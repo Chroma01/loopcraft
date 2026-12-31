@@ -383,6 +383,114 @@ fn a_command_that_waits_is_held_to_the_write_root_it_was_asked_for_under() {
     }
 }
 
+/// What one agent asked for is not for another to answer, with folders that are not the same: its
+/// answer does nothing, not even what it could do itself.
+#[test]
+fn a_question_of_one_agent_is_not_answered_by_another() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum By {
+        Asker,
+        SameFolders,
+        Wider,
+        Narrower,
+        Other,
+        User,
+    }
+    // What is asked for, and the answer that has it done.
+    let questions = [
+        ("file.new", "confirm.dontSave"),
+        ("file.new", "confirm.save"),
+        ("file.new", "confirm.wait"),
+        ("file.new", "confirm.canceljob"),
+        ("mixer.set", "Enter"),
+        ("preset.save", "confirm.replace"),
+    ];
+    let all = [By::Asker, By::SameFolders, By::Wider, By::Narrower, By::Other, By::User];
+    for ((command, answer), by) in questions.into_iter().flat_map(|question| all.map(|by| (question, by))) {
+        let case = format!("{command}, {answer}, by: {by:?}");
+        let dir = sandbox("grants-two-agents");
+        let (own, inner, other) = (dir.join("own"), dir.join("own/inner"), dir.join("other"));
+        [&inner, &other].into_iter().for_each(|folder| std::fs::create_dir_all(folder).unwrap());
+        autosave::set_data_dir(own.join("data"));
+        let song = own.join("song.loopproj");
+        let mut session = changed(&song, false);
+        let channel = session.channel;
+        session.execute("preset.save", &json!({"channel": channel, "name": "Mine"})).unwrap();
+        session.execute("channel.param", &json!({"channel": channel, "param": "pitch", "value": 5})).unwrap();
+        if matches!(answer, "confirm.wait" | "confirm.canceljob") {
+            session.jobs.sliced = true;
+            session.execute("playlist.addClip", &json!({"start": loopcraft_project::PPQ * 4 * 200})).unwrap();
+            session.execute("file.export", &json!({"path": own.join("song.wav"), "background": true})).unwrap();
+            session.dirty = false;
+        }
+        let (rig, mut asker) = agent(session, &own);
+        let roots = |folder: &PathBuf| Roots::required(std::slice::from_ref(folder), std::slice::from_ref(folder)).unwrap();
+        {
+            let app = &mut *rig.borrow_mut();
+            let app = app.h.state_mut();
+            // The user asked for the same, or for something that waits for the renders by now: the agent's takes its place.
+            if answer == "confirm.wait" {
+                app.jobs.after = Some(crate::dialogs::Waiting::new(app, ("file.exit".into(), json!({}))));
+            }
+            for grants in [None, Some(roots(&own))] {
+                app.session.hold_to(grants);
+                match command {
+                    "file.new" => app.invoke_with(command, json!({})),
+                    "preset.save" => app.ask("Save preset", "Mine", command, json!({"channel": channel})),
+                    _ => app.ask("Rename", "Verse", command, json!({"insert": 1})),
+                }
+            }
+            app.session.hold_to(None);
+        }
+        rig.borrow_mut().frames(3);
+        if command == "preset.save" {
+            asker.call("ui.key", &json!({"key": "Enter"})).unwrap();
+            assert!(rig.borrow().has(answer), "{case}: {}", rig.borrow().app().status);
+        }
+        let files = contents(&dir);
+        let folder = match by {
+            By::Asker | By::SameFolders | By::User => &own,
+            By::Wider => &dir,
+            By::Narrower => &inner,
+            By::Other => &other,
+        };
+        let one = std::slice::from_ref(folder);
+        let mut second = Scoped::new(Box::new(App(rig.clone())), roots(folder), one, one).unwrap();
+        let give = |agent: &mut Scoped| match answer {
+            "Enter" => agent.call("ui.key", &json!({"key": "Enter"})),
+            _ => agent.call("ui.click", &json!({"id": answer})),
+        };
+        match by {
+            By::User if answer == "Enter" => drop(rig.borrow_mut().request("ui.key", json!({"key": "Enter"}))),
+            By::User => rig.borrow_mut().click(answer),
+            By::Asker => drop(give(&mut asker).unwrap()),
+            _ => drop(give(&mut second).unwrap()),
+        }
+        let mut rig = rig.borrow_mut();
+        rig.frames(5);
+        assert!(answer == "Enter" || !rig.has(answer), "{case}: it was answered");
+        let (app, now) = (rig.app(), contents(&dir));
+        let started_anew = app.session.project.tempo != 133.0;
+        let done = match (command, answer) {
+            ("file.new", "confirm.dontSave") => started_anew,
+            ("file.new", "confirm.save") => started_anew && now != files,
+            ("file.new", "confirm.wait") => app.jobs.after.as_ref().unwrap().then.0 == command,
+            ("file.new", _) => started_anew && !app.session.jobs.busy(),
+            ("mixer.set", _) => app.session.project.mixer[1].name == "Verse",
+            _ => now != files,
+        };
+        let may = matches!(by, By::Asker | By::SameFolders | By::User);
+        assert_eq!(done, may, "{case}: {}", app.status);
+        if !may {
+            assert!(!started_anew && now == files && app.status.contains("Another agent"), "{case}: {}", app.status);
+            assert_eq!(app.session.jobs.busy(), matches!(answer, "confirm.wait" | "confirm.canceljob"), "{case}");
+        }
+        assert!(app.session.grants().is_none(), "{case}");
+        drop(rig);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 #[test]
 fn work_to_recover_is_not_answered_for_by_clicks_or_keys() {
     fn centre(rig: &Rc<RefCell<Rig>>, label: &str) -> Value {

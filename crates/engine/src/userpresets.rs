@@ -202,11 +202,13 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
 fn take_files(plugin: &mut Plugin, saved: &Saved) {
     if !saved.sample.is_empty() {
         plugin.sample.clone_from(&saved.sample);
+        plugin.let_in(&saved.sample);
     }
     if saved.samples.iter().any(|path| !path.is_empty()) {
         plugin.samples.clear();
         for (pad, path) in saved.samples.iter().enumerate() {
             plugin.set_pad(pad, path);
+            plugin.let_in(path);
         }
     }
 }

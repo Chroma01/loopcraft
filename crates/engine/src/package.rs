@@ -7,7 +7,9 @@ use std::io::Read;
 use std::path::Path;
 
 use loopcraft_audio::{PlayMode, song_secs, ticks_to_secs};
-use loopcraft_audiofile::{MP3_BITRATES, MP3_RATES, OGG_BITRATES, WavFormat, dither, encode_flac, encode_mp3, encode_ogg, encode_wav, mark_wav, zip};
+use loopcraft_audiofile::{
+    MP3_BITRATES, MP3_RATES, OGG_BITRATES, WavFormat, dither, encode_flac, encode_mp3, encode_ogg, encode_wav, mark_wav, try_encode_wav, zip,
+};
 use loopcraft_dsp::{AudioBuffer, db_to_gain};
 use loopcraft_project::{ClipSource, Plugin, Project};
 use serde::{Deserialize, Serialize};
@@ -467,6 +469,13 @@ fn samplers(project: &mut Project) -> impl Iterator<Item = &mut String> {
     project.plugins_mut().flat_map(Plugin::files_mut)
 }
 
+/// The loaded audio of the file `path` as a float WAV, which loses nothing: the markers it was
+/// loaded with go into it as cue points. None where no audio of it is loaded.
+pub(crate) fn loaded_wav(s: &Session, path: &str) -> Option<std::result::Result<Vec<u8>, String>> {
+    let markers = s.bank.markers.get(path).map_or(&[][..], |at| &at[..]);
+    s.sample(path).map(|audio| try_encode_wav(audio, WavFormat::Float32).and_then(|wav| mark_wav(wav, markers)).map_err(|e| e.to_string()))
+}
+
 /// Points at `target` each sample that named the member `name` in the packaged project. It goes by
 /// what the samples were, not what they are now: with a relative package path, a sample already
 /// pointed at its unpacked file can read like a later member's name.
@@ -501,27 +510,20 @@ fn export_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
             .chars()
             .map(|c| if c.is_alphanumeric() || " -_.".contains(c) { c } else { '_' })
             .collect();
-        if let Err(refused) = s.may_use(sample) {
+        if let Err(refused) = s.may_export(sample) {
             warnings.push(format!("{refused} (left out of the package)"));
             continue;
         }
         // The file as it is on disk. A sample that only lives in memory (the web app), or whose
-        // file has gone since it was loaded, is written as a float WAV, which loses nothing: the
-        // markers it was loaded with go into it as cue points.
-        let bytes = match (crate::read_file(sample.as_str()), s.sample(sample)) {
-            (Ok(bytes), _) => bytes,
-            (Err(_), Some(audio)) => {
-                file += ".wav";
-                let markers = s.bank.markers.get(sample.as_str()).map_or(&[][..], |at| &at[..]);
-                match mark_wav(encode_wav(audio, WavFormat::Float32), markers) {
-                    Ok(bytes) => bytes,
-                    Err(e) => {
-                        warnings.push(format!("{sample}: {e} (left out of the package)"));
-                        continue;
-                    }
-                }
-            }
-            (Err(e), None) => {
+        // file has gone since it was loaded, or may not be read, is written as it was loaded.
+        let from_disk = s.may_read(sample.as_str()).map_err(|e| e.to_string()).and_then(|()| crate::read_file(sample.as_str()).map_err(|e| e.to_string()));
+        let bytes = from_disk.or_else(|unread| {
+            file += ".wav";
+            loaded_wav(s, sample).unwrap_or(Err(unread))
+        });
+        let bytes = match bytes {
+            Ok(bytes) => bytes,
+            Err(e) => {
                 warnings.push(format!("{sample}: {e} (left out of the package)"));
                 continue;
             }

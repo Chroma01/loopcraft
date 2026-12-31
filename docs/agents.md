@@ -23,9 +23,12 @@ checked against the same grants. The bridge cannot enforce those checks inside a
 Commands also read and write files that you did not name: the samples of a project, or edited audio
 in `recordings/` beside it. These are held to the roots like the files you name:
 
-- What a project you open names outside the read roots is not loaded, nor packed or copied by an
-  export, and the answer says so. Other commands that would bring such a file in are refused. Edits,
-  renders and takes that were put in a write root can be used while they are loaded.
+- What a project you open names outside the read roots, installed plugins too, is not loaded, nor
+  packed or copied by an export, and the answer says so. Other commands that would bring such a file
+  in are refused. Edits, renders and takes that were put in a write root can be used while they are
+  loaded, and are exported as they were loaded.
+- Folders to look for installed plugins in can only be added from the read roots. Only the user can
+  start the search (`plugin.rescan`).
 - Save the project inside a write root before a command that writes beside it.
 - Presets, templates and scripts in the user data folder are read only if it is in the read roots,
   and are not written. Recovery copies are left for the user to open, recover or discard.
@@ -34,8 +37,9 @@ in `recordings/` beside it. These are held to the roots like the files you name:
 
 Over the bridge the app does these checks, for clicks and keys as well; an app too old to do so
 refuses the request. While clicks and keys play, the same holds for what the user does. What waits
-for a file chooser, a question, a render or a take keeps the roots it was asked for under. What the
-user already has open can be seen, played, edited and rendered.
+for a file chooser, a question, a render or a take keeps the roots it was asked for under. A question
+that one agent's command raised can be answered by the user, but not by an agent with other roots.
+What the user already has open can be seen, played, edited and rendered.
 
 To drive the real window, start the app with a control port and bridge to it:
 

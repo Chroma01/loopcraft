@@ -313,6 +313,13 @@ pub(super) struct CopiedEffect {
     target_instance: Option<u64>,
 }
 
+impl CopiedEffect {
+    /// Its files are no longer left out ([`loopcraft_project::Plugin::kept_out`]).
+    pub(super) fn let_in(&mut self) {
+        self.effect.plugin.kept_out.clear();
+    }
+}
+
 fn copy_effect(s: &mut Session, p: &Value) -> Result<Value> {
     let (i, slot) = (index(p, "insert", s.insert)?, need_index(p, "slot")?);
     let fx = s.project.mixer.get(i).ok_or_else(|| missing("mixer track", i))?.effects.get(slot).ok_or_else(|| missing("effect slot", slot))?;

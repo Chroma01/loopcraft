@@ -542,15 +542,32 @@ fn export_data(s: &mut Session, p: &Value) -> Result<Value> {
     sources.sort_unstable();
     sources.dedup();
     for source in sources {
-        let name = Path::new(source).file_name().and_then(|n| n.to_str()).unwrap_or("sample.wav");
-        let target = (1..1000).map(|n| if n == 1 { dir.join(name) } else { dir.join(format!("{n}_{name}")) }).find(|t| crate::recording::is_free(t));
-        // (Only a file is copied: a device of that name would never end.)
-        match target.filter(|_| s.may_use(source).is_ok() && Path::new(source).is_file()).map(|t| std::fs::copy(source, &t).map(|_| t)) {
-            Some(Ok(t)) => copied.push(t.to_string_lossy().into_owned()),
-            _ => missing_files.push(source.to_string()),
+        match copy_into(s, source, &dir) {
+            Some(copy) => copied.push(copy.to_string_lossy().into_owned()),
+            None => missing_files.push(source.to_string()),
         }
     }
     Ok(json!({"copied": copied, "missing": missing_files}))
+}
+
+/// Copies the project's file `source` into `dir`. One that may not be read is written as it was
+/// loaded, as what is on the disk now may be something else.
+fn copy_into(s: &Session, source: &str, dir: &Path) -> Option<PathBuf> {
+    s.may_export(source).ok()?;
+    let path = Path::new(source);
+    if s.may_read(source).is_err() {
+        let wav = crate::package::loaded_wav(s, source)?.ok()?;
+        let target = free_place(dir, path.with_extension("wav").file_name()?.to_str()?)?;
+        return std::fs::write(&target, wav).ok().map(|()| target);
+    }
+    let target = free_place(dir, path.file_name().and_then(|n| n.to_str()).unwrap_or("sample.wav"))?;
+    // (Only a file is copied: a device of that name would never end.)
+    path.is_file().then(|| std::fs::copy(path, &target).ok()).flatten().map(|_| target)
+}
+
+/// Where a file `name` can be written in `dir`, with a number where there is one of that name.
+fn free_place(dir: &Path, name: &str) -> Option<PathBuf> {
+    (1..1000).map(|n| if n == 1 { dir.join(name) } else { dir.join(format!("{n}_{name}")) }).find(|t| crate::recording::is_free(t))
 }
 
 /// Removes sampler channels that nothing plays: no notes in any pattern, their own or those of a

@@ -151,6 +151,10 @@ pub(crate) fn mark(s: &mut Session, n: &Value, p: &Value) -> Result<Value> {
 }
 
 fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
+    // It goes through the standard plugin folders too, and replaces the list the user has.
+    if s.grants().is_some() {
+        return Err(Error::BadParam("plugin folders are outside the agent's file grants: only the user can look for installed plugins".into()));
+    }
     if !start_scan(s.prefs().workspace.plugin_folders) {
         return Err(Error::BadParam("this build of LoopCraft does not look for installed plugins".into()));
     }
@@ -160,6 +164,7 @@ fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
 fn folders(s: &mut Session, p: &Value) -> Result<Value> {
     let mut folders = s.prefs().workspace.plugin_folders;
     if let Some(add) = crate::commands::text(p, "add").map(str::trim).filter(|f| !f.is_empty()) {
+        s.may_read(add)?;
         if !std::path::Path::new(add).is_dir() {
             return Err(Error::BadParam(format!("{add} is no folder")));
         }

@@ -453,9 +453,6 @@ pub struct Session {
     grants: Option<Roots>,
     /// Those of the last command that changed when audio is recorded: the take can begin much later.
     take_grants: Option<Roots>,
-    /// The files that the open project names and the agent that opened it may not read. They stay
-    /// out whoever acts next, until the user opens a project that names them.
-    kept_out: std::collections::BTreeSet<String>,
     pub project: Arc<Project>,
     /// Earlier states, oldest first, each with the label of the command that left it and whether
     /// that step put playlist tracks elsewhere: an undo or redo of such a step disarms the armed
@@ -587,7 +584,6 @@ impl Session {
             command_guard: None,
             grants: None,
             take_grants: None,
-            kept_out: std::collections::BTreeSet::new(),
             renderer: Arc::new(Mutex::new(Renderer::new(project.clone(), bank.clone(), DEFAULT_SAMPLE_RATE))),
             project,
             pattern_ids: Arc::default(),
@@ -764,19 +760,20 @@ impl Session {
     /// [`Session::load_samples`] for the files of `plugins` alone.
     fn load_files<'a>(&mut self, plugins: impl Iterator<Item = &'a Plugin>) -> Vec<String> {
         let (mut problems, mut tried) = (Vec::new(), std::collections::BTreeSet::new());
-        for (plugin, path) in plugins.flat_map(|plugin| plugin.files().map(move |path| (plugin, path))) {
+        // (A file left out for one plugin may be another's to load.)
+        let files = plugins.flat_map(|plugin| plugin.files().map(move |path| (plugin, path)));
+        let (left_out, own): (Vec<_>, Vec<_>) = files.partition(|(plugin, path)| plugin.kept_out.contains(*path));
+        for (plugin, path) in own.into_iter().chain(left_out) {
             let font = plugin.kind == PluginKind::SoundFont;
             // (A file that several pads or channels play is read, and reported, once.)
             if if font { self.bank.fonts.contains_key(path) } else { self.bank.contains_key(path) } || !tried.insert((path, font)) {
                 continue;
             }
-            if self.grants.is_none() && self.kept_out.contains(path) {
-                problems.push(format!("{path}: left out, as an agent that may not read it opened the project: open it again to play it"));
-                continue;
-            }
             let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
             let loaded = if let Err(refused) = self.may_read(path) {
                 Err(refused.to_string())
+            } else if plugin.kept_out.contains(path) {
+                Err(loopcraft_project::LEFT_OUT.to_string())
             } else if font {
                 crate::read_file(path)
                     .map_err(|e| e.to_string())
@@ -885,10 +882,9 @@ impl Session {
         }
     }
 
-    /// Puts back the files loaded and kept out at an earlier time, `bank` and `kept_out` then, if the
-    /// project plays one that was forgotten since.
-    pub(crate) fn restore_files(&mut self, bank: Arc<SampleBank>, kept_out: std::collections::BTreeSet<String>) {
-        self.kept_out = kept_out;
+    /// Puts back the files loaded at an earlier time, `bank` then, if the project plays one that was
+    /// forgotten since.
+    pub(crate) fn restore_files(&mut self, bank: Arc<SampleBank>) {
         let had = |path: &String| bank.contains_key(path) || bank.fonts.contains_key(path);
         let lost: Vec<String> = self.project.plugins().flat_map(Plugin::files).filter(|path| had(path) && !self.has_loaded(path)).cloned().collect();
         if lost.is_empty() {
@@ -1008,14 +1004,13 @@ impl Session {
             hosting::let_go(self, &self.project.clone(), None, &project);
         }
         self.project = project;
-        let refused: Vec<String> = self.refused_files().cloned().collect();
-        self.forget_files(&refused);
-        // (Those of an earlier project stay out while an undo can bring it back.)
-        if self.grants.is_none() {
-            let named: std::collections::BTreeSet<&String> = self.project.plugins().flat_map(Plugin::files).collect();
-            self.kept_out.retain(|path| !named.contains(path));
+        warnings.extend(self.keep_out_refused());
+        // What the user pastes into this project is not of the one that an agent opened.
+        if self.grants.is_none()
+            && let Some(copied) = &mut self.effect_clip
+        {
+            copied.let_in();
         }
-        self.kept_out.extend(refused);
         self.saved_mixer = self.project.mixer.iter().map(|t| t.instance).collect();
         self.pattern_ids = Arc::default();
         self.view.composer.render = None;
@@ -1079,20 +1074,63 @@ impl Session {
         self.may_read(path).or_else(|refused| if self.has_loaded(path) && granted(self.grants(), path, Access::Write).is_ok() { Ok(()) } else { Err(refused) })
     }
 
-    /// The files of the project that a command may not use.
-    fn refused_files(&self) -> impl Iterator<Item = &String> {
-        self.project.plugins().flat_map(Plugin::files).filter(|path| self.may_use(path).is_err())
+    /// Whether a command may copy the file `path` of the project: [`Self::may_use`], and not left out.
+    /// (Copied from the disk, it has to be readable: what is there may not be what was loaded.)
+    pub(crate) fn may_export(&self, path: &str) -> Result<()> {
+        self.may_use(path)?;
+        if !self.has_loaded(path) && self.project.plugins().any(|plugin| plugin.kept_out.contains(path)) {
+            return Err(Error::BadParam(format!("{path}: {}", loopcraft_project::LEFT_OUT)));
+        }
+        Ok(())
     }
 
-    /// An error where `plugins` play a file that a command may not use, and `known` does not name it:
-    /// left in the project, it would be read by whatever loads files next.
+    /// Whether a command may have the file `path` read for `plugin`: [`Self::may_use`], but for an
+    /// installed plugin's own, which is loaded from the disk. (Named without its folder, the system
+    /// would look for that elsewhere.)
+    fn may_have(&self, plugin: &Plugin, path: &str) -> Result<()> {
+        if plugin.hosted.as_deref().is_none_or(|hosted| hosted.path != path) {
+            return self.may_use(path);
+        }
+        self.may_read(path)?;
+        match &self.grants {
+            Some(_) if !std::path::Path::new(path).is_absolute() => Err(Error::BadParam(format!("{path} is outside the read roots: it names no folder"))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Leaves out the files of the project just opened that the command may not have, whoever acts
+    /// next. Answers a warning for each installed plugin; the rest are reported as files are loaded.
+    fn keep_out_refused(&mut self) -> Vec<String> {
+        if self.grants.is_none() {
+            return Vec::new();
+        }
+        let mut project = self.project.clone();
+        let (mut files, mut warnings) = (Vec::new(), std::collections::BTreeSet::new());
+        for plugin in Arc::make_mut(&mut project).plugins_mut() {
+            for (path, why) in plugin.reads().filter_map(|path| Some((path.clone(), self.may_have(plugin, path).err()?))).collect::<Vec<_>>() {
+                if plugin.hosted.is_some() {
+                    warnings.insert(why.to_string());
+                }
+                plugin.kept_out.insert(path.clone());
+                files.push(path);
+            }
+        }
+        self.project = project;
+        self.forget_files(&files);
+        warnings.into_iter().collect()
+    }
+
+    /// An error where a file is read for `plugins` that a command may not use, and `known` does not
+    /// read it: left in the project, it would be read by whatever loads files next.
     pub(crate) fn may_bring_in<'a>(&self, known: &Project, plugins: impl Iterator<Item = &'a Plugin>) -> Result<()> {
         if self.grants.is_none() {
             return Ok(());
         }
-        // (Opening a project names those it leaves out.)
-        let known: std::collections::BTreeSet<&String> = known.plugins().flat_map(Plugin::files).chain(&self.kept_out).collect();
-        plugins.flat_map(Plugin::files).filter(|path| !known.contains(path)).try_for_each(|path| self.may_use(path))
+        let known: std::collections::BTreeSet<&String> = known.plugins().flat_map(Plugin::reads).collect();
+        plugins
+            .flat_map(|plugin| plugin.reads().map(move |path| (plugin, path)))
+            .filter(|(_, path)| !known.contains(path))
+            .try_for_each(|(plugin, path)| self.may_have(plugin, path))
     }
 
     /// Whether a command may write to `path`: not over a recovery copy, nor where
@@ -1205,7 +1243,7 @@ impl Session {
         patterns::identify_appended(self);
         let pattern_ids = self.pattern_ids.clone();
         let track_edits = self.track_edits;
-        let editor = (self.editing.work.clone(), self.view.audio_editor.clone());
+        let editor = (self.editing.work.clone(), self.editing.clipboard.clone(), self.view.audio_editor.clone());
         let drag = gesture_key(id, params);
         // A gesture-relative command applies its totals to the project as the gesture found it: a total clamps once.
         let mut from_base = false;
@@ -1235,8 +1273,8 @@ impl Session {
             // command made or moved before it failed. A save that failed stored nothing either.
             (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (unstored, selected, armed);
             self.pattern_ids = pattern_ids;
-            // So do the edits in the audio editor.
-            (self.editing.work, self.view.audio_editor) = editor;
+            // So do the edits in the audio editor, and what was cut or copied there.
+            (self.editing.work, self.editing.clipboard, self.view.audio_editor) = editor;
             return result;
         }
         // A script running starts its one step from what was saved too, the states it loaded aside.

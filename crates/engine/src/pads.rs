@@ -100,6 +100,7 @@ pub(crate) fn load(s: &mut Session, p: &Value) -> Result<Value> {
     if !plugin.set_pad(pad, &path) {
         return Err(Error::BadParam("that path is too long to be a file's".into()));
     }
+    plugin.let_in(&path);
     Ok(json!({"pad": pad, "warnings": s.load_samples()}))
 }
 
@@ -166,6 +167,7 @@ fn from_folder(s: &mut Session, p: &Value) -> Result<Value> {
     let plugin = kit(s, p)?;
     plugin.samples.clear();
     for (pad, file) in files.iter().enumerate() {
+        plugin.let_in(file);
         plugin.set_pad(pad, file);
     }
     Ok(json!({"pads": files.len(), "warnings": s.load_samples()}))
@@ -174,7 +176,7 @@ fn from_folder(s: &mut Session, p: &Value) -> Result<Value> {
 /// A sampler channel that plays what pad `pad` of the kit on `ch` does.
 fn channel_of(ch: &Channel, pad: usize) -> Channel {
     let (kit, base) = (&ch.plugin, pad * dp::STRIDE);
-    let mut plugin = Plugin { sample: kit.samples.get(pad).cloned().unwrap_or_default(), ..Plugin::new(PluginKind::Sampler) };
+    let mut plugin = Plugin { sample: kit.samples.get(pad).cloned().unwrap_or_default(), kept_out: kit.kept_out.clone(), ..Plugin::new(PluginKind::Sampler) };
     let level = gain_to_db(kit.get(base + dp::LEVEL) * kit.get(dp::MASTER));
     let carried = [
         (sampler::GAIN, level),
@@ -269,6 +271,7 @@ fn from_channels(s: &mut Session, p: &Value) -> Result<Value> {
             (dp::MUTE, ch.muted.into()),
         ];
         plugin.set_pad(pad, &from.sample);
+        plugin.kept_out.extend(from.kept_out.iter().cloned());
         for (param, value) in settings {
             plugin.set(pad * dp::STRIDE + param, value);
         }

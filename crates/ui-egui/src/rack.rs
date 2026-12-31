@@ -1106,6 +1106,9 @@ fn load_problem(session: &Session, plugin: &Plugin) -> Option<String> {
     }
     let path = missing_file(session, plugin)?;
     let file = std::path::Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path);
+    if plugin.kept_out.contains(path) {
+        return Some(format!("{file}: {}", loopcraft_project::LEFT_OUT));
+    }
     Some(format!("{file} not found"))
 }
 

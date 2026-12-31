@@ -716,6 +716,7 @@ fn channel_add(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(sample) = text(p, "sample") {
         plugin.sample = sample.to_string();
+        plugin.let_in(sample);
     }
     let name = text(p, "name").unwrap_or(kind.label()).chars().take(64).collect();
     let group = shown_group(s);
@@ -896,6 +897,7 @@ fn channel_sample(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(Error::BadParam(format!("channel '{}' does not play a sample", ch.name)));
     }
     // (Another file plays as it comes: what part of the last one played is not this one's.)
+    ch.plugin.let_in(&path);
     (ch.plugin.sample, ch.plugin.part) = (path, None);
     Ok(json!({"warnings": s.load_samples()}))
 }
@@ -1415,6 +1417,7 @@ fn mixer_effect(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let Some(path) = sample else { return Ok(Value::Null) };
     slot.plugin.sample = path.to_string();
+    slot.plugin.let_in(path);
     let given = [slot.plugin.clone()];
     Ok(json!({"warnings": s.load_impulses(&given)}))
 }
