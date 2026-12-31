@@ -1129,3 +1129,48 @@ fn an_edit_moves_the_revision_of_the_panels_that_show_it_and_no_other() {
     run(&mut s, "channel.set", json!({"channel": 0, "name": "Boom"}));
     assert_eq!(panels(&s), (s.revision, s.revision), "a channel shows in both");
 }
+
+#[test]
+fn undo_and_redo_keep_the_selected_mixer_track() {
+    let name = |s: &Session| s.project.mixer[s.insert].name.clone();
+    let named = || {
+        let mut s = Session::default();
+        for i in 1..=6 {
+            run(&mut s, "mixer.set", json!({"insert": i, "name": format!("T{i}")}));
+        }
+        s
+    };
+    // The track selected, the command, and the track it leaves selected (a new one is unnamed).
+    let cases = [
+        (3, "mixer.moveInsert", json!({"insert": 3, "to": 5}), "T3"),
+        (3, "mixer.moveInsert", json!({"insert": 1, "to": 5}), "T3"),
+        (4, "mixer.removeInsert", json!({"insert": 2}), "T4"),
+        (5, "mixer.addInsert", json!({"after": 1}), ""),
+    ];
+    for (selected, id, params, after) in cases {
+        let mut s = named();
+        run(&mut s, "mixer.select", json!({"insert": selected}));
+        let chosen = name(&s);
+        run(&mut s, id, params.clone());
+        let (at, now) = (s.insert, name(&s));
+        if !after.is_empty() {
+            assert_eq!(now, after, "{id} {params}");
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((s.insert, name(&s)), (selected, chosen), "undo {id} {params}");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!((s.insert, name(&s)), (at, now), "redo {id} {params}");
+    }
+    // A trim that deletes the selected track gives it back selected.
+    let mut s = named();
+    run(&mut s, "mixer.select", json!({"insert": 20}));
+    run(&mut s, "mixer.trimUnused", json!({}));
+    assert!(s.insert < 20);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.insert, 20);
+    // A step that leaves the tracks where they are leaves the selection where the user put it.
+    run(&mut s, "mixer.set", json!({"insert": 2, "volume": 0.5}));
+    run(&mut s, "mixer.select", json!({"insert": 4}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.insert, 4);
+}
