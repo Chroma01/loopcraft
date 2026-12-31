@@ -52,8 +52,6 @@ pub struct Pass<'a> {
     /// The last events of the window, which wait for the next pass.
     pub waiting: &'a [Event],
     pub focused: bool,
-    /// Whether a text field has the focus, which takes the presses it types from the pass.
-    pub in_field: bool,
 }
 
 impl Pass<'_> {
@@ -127,11 +125,13 @@ struct Arrived {
     at: f64,
     /// Whether it was the auto-repeat of a key that was down. None until it is followed once.
     is_repeat: Option<bool>,
+    /// Whether only the pass has it: the framework added it, or gives it later than it came.
+    is_late: bool,
 }
 
 impl Arrived {
     fn new(step: Step, at: f64) -> Self {
-        Self { step, at, is_repeat: None }
+        Self { step, at, is_repeat: None, is_late: false }
     }
 
     fn shows(&self, name: Name) -> bool {
@@ -195,8 +195,7 @@ impl TypingKeys {
         let keeps_focus = !pass.loses_focus();
         let own: Vec<_> = pending.iter().map(Arrived::delivered).collect();
         for (own, place) in side_by_side(&own, &delivered) {
-            let missing = if pass.in_field { Press::Other } else { Press::Framework };
-            let press = place.map_or(missing, |at| if to_piano[at] { Press::Piano } else { Press::Other });
+            let press = place.map_or(Press::Framework, |at| if to_piano[at] { Press::Piano } else { Press::Other });
             if let Some(arrived) = own.map(|at| &mut pending[at]) {
                 if keeps_focus && matches!(arrived.step, Step::Leaves) {
                     arrived.step = Step::LeavesForItsMenu;
@@ -204,7 +203,7 @@ impl TypingKeys {
                 self.follow(arrived, press, &mut changes);
             } else if let Some(place) = place {
                 // The key-ups the framework asked macOS for, the control channel's keys, and what it held back.
-                self.follow(&mut Arrived::new(delivered[place], now), press, &mut changes);
+                self.follow(&mut Arrived { is_late: true, ..Arrived::new(delivered[place], now) }, press, &mut changes);
             }
         }
         let to_come = std::mem::take(&mut self.pending);
@@ -261,7 +260,7 @@ impl TypingKeys {
             self.let_go(|held| held.name.is(name) && held.is_silent(arrived.at), changes);
         }
         let is_down = self.held.iter().any(|held| held.name.is(name));
-        let was_held_back = press == Press::Piano && self.held.iter().any(|held| held.name.is(name) && held.may_come);
+        let was_held_back = arrived.is_late && press == Press::Piano && self.held.iter().any(|held| held.name.is(name) && held.may_come);
         let is_repeat = arrived.is_repeat.unwrap_or(is_down) && !was_held_back;
         let may_come = press == Press::Framework;
         if !is_repeat && press != Press::Waits {
@@ -276,7 +275,7 @@ impl TypingKeys {
             for held in self.held.iter_mut().filter(|held| held.name.is(name)) {
                 // Its key-up will come.
                 held.up_by = None;
-                held.may_come &= matches!(press, Press::Waits | Press::Framework);
+                held.may_come &= !arrived.is_late;
             }
         }
         is_repeat
@@ -749,7 +748,7 @@ mod tests {
             } else {
                 let (delivered, waiting) = self.deliver();
                 let unclaimed = if self.in_field { &[][..] } else { &delivered };
-                let pass = Pass { events: &delivered, waiting: &waiting, focused: self.focused, in_field: self.in_field };
+                let pass = Pass { events: &delivered, waiting: &waiting, focused: self.focused };
                 let changes = self.typing.play(true, &pass, unclaimed, self.now);
                 let again = Pass { events: &[], ..pass };
                 assert_eq!(self.typing.play(true, &again, &[], self.now), [], "another pass of the frame");
@@ -926,7 +925,7 @@ mod tests {
     }
 
     fn all_of(events: &[Event]) -> Pass<'_> {
-        Pass { events, waiting: &[], focused: true, in_field: false }
+        Pass { events, waiting: &[], focused: true }
     }
 
     /// Runs a pass for each of `frames`, whose events all reach it, and gives the notes of each.
@@ -991,7 +990,7 @@ mod tests {
                 let focused = events != [Event::WindowFocused(false)];
                 typing.read(&events, focused, false, now);
                 let events = if focused || !hidden { events } else { Vec::new() };
-                changes.extend(typing.play(true, &Pass { events: &events, waiting: &[], focused: focused || hidden, in_field: false }, &events, now));
+                changes.extend(typing.play(true, &Pass { events: &events, waiting: &[], focused: focused || hidden }, &events, now));
             }
             if hidden {
                 typing.read(std::slice::from_ref(&down), true, false, 0.4);

@@ -297,12 +297,12 @@ pub(crate) struct Transport {
 }
 
 /// Where the first pass of `events` ends if they need more than one: after a pointer button, and before a Tab that comes
-/// after other keys, as it moves the focus.
+/// after other keys, as it moves the focus. The repeats of a held Tab share a pass.
 fn end_of_pass(events: &[egui::Event]) -> Option<usize> {
     let mut has_keys = false;
     events.iter().enumerate().find_map(|(at, event)| match event {
         egui::Event::PointerButton { .. } => Some(at + 1),
-        egui::Event::Key { key: egui::Key::Tab, pressed: true, .. } if has_keys => Some(at),
+        egui::Event::Key { key: egui::Key::Tab, pressed: true, .. } => has_keys.then_some(at),
         _ => {
             has_keys |= matches!(event, egui::Event::Key { .. } | egui::Event::Text(_));
             None
@@ -786,7 +786,7 @@ impl LoopcraftApp {
     /// Give each pointer press and release its own pass. Craft already defers
     /// events after the first press. Keep that tail here too, so the editors
     /// know while input waits and a release cannot share a pass with the next
-    /// press. A Tab after other keys waits too, as Craft would hold it back. Moves and modifier changes stay in their original order.
+    /// press. A Tab after other keys waits too. Moves and modifier changes stay in their original order.
     pub fn pace_input(&mut self, events: Vec<egui::Event>) -> Vec<egui::Event> {
         self.late_input = self.input_waits();
         let mut taken = std::mem::take(&mut self.waiting_input);
@@ -1979,11 +1979,10 @@ impl LoopcraftApp {
     /// first pass, so a pass run again plays no key twice.
     fn typing_keyboard(&mut self, ctx: &egui::Context) {
         self.unpassed_input.clear();
-        let in_field = ctx.text_edit_focused();
-        let unclaimed = if in_field { Vec::new() } else { craft::ui::runtime::keys::unclaimed_events(ctx) };
+        let unclaimed = if ctx.text_edit_focused() { Vec::new() } else { craft::ui::runtime::keys::unclaimed_events(ctx) };
         let on = self.session.typing_keyboard;
         let changes = ctx.input(|i| {
-            let pass = typing::Pass { events: &i.raw.events, waiting: &self.waiting_input, focused: i.raw.focused, in_field };
+            let pass = typing::Pass { events: &i.raw.events, waiting: &self.waiting_input, focused: i.raw.focused };
             self.typing.play(on, &pass, &unclaimed, self.now)
         });
         if self.input_waits() {
@@ -2721,6 +2720,43 @@ mod tests {
             let mut written: Vec<_> = written_notes(&rig).iter().map(|note| (note.start, note.key)).collect();
             written.sort_unstable();
             assert_eq!((written, rig.app().held.len()), (notes, held), "{keys:?}");
+        }
+    }
+
+    #[test]
+    fn a_typed_key_that_a_shortcut_took_is_silent_until_it_is_pressed_again() {
+        use egui::{Key as K, Modifiers as M};
+        let mut session = Session::default();
+        session.view.piano_roll = true;
+        let mut rig = rig::Rig::with(session, 1.0 / 60.0);
+        rig.run("note.add", json!({"start": 0, "key": 72}));
+        let over = rig.rect("piano").center();
+        rig.send("ui.move", json!({"x": over.x, "y": over.y}));
+        in_one_frame(&mut rig, [egui::Event::ModifiersChanged(M::SHIFT), typed_key(K::C, Some(K::C), true, M::SHIFT)]);
+        assert_eq!(rig.app().piano.selected, [0], "Shift+C selects by color");
+        in_one_frame(&mut rig, [egui::Event::ModifiersChanged(M::NONE)]);
+        for _ in 0..3 {
+            in_one_frame(&mut rig, [typed_key(K::C, Some(K::C), true, M::NONE)]);
+            assert!(rig.app().held.is_empty(), "the repeat of the shortcut's key plays");
+        }
+        in_one_frame(&mut rig, [false, true].map(|pressed| typed_key(K::C, Some(K::C), pressed, M::NONE)));
+        assert_eq!(rig.app().held.len(), 1, "the key plays again");
+    }
+
+    #[test]
+    fn a_tab_ends_a_pass_only_after_other_keys() {
+        use egui::{Key as K, Modifiers as M};
+        let key = |key, pressed| typed_key(key, Some(key), pressed, M::NONE);
+        let tab = key(K::Tab, true);
+        let cases = [
+            (vec![tab.clone(); 30], None),
+            (vec![egui::Event::PointerMoved(egui::Pos2::ZERO), tab.clone(), key(K::X, true)], None),
+            (vec![key(K::X, true), tab.clone(), key(K::C, true)], Some(1)),
+            (vec![egui::Event::Text("x".into()), tab.clone()], Some(1)),
+            (vec![tab.clone(), key(K::Tab, false), tab], Some(2)),
+        ];
+        for (events, end) in cases {
+            assert_eq!(end_of_pass(&events), end, "{events:?}");
         }
     }
 
