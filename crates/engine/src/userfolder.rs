@@ -1,11 +1,17 @@
-//! The folders the user's own templates, presets, scripts and backups are kept in. What is in one is
-//! looked at only through [`UserFolder`], which asks for the grants of whoever wants to know.
+//! The folders the user's own templates, presets, scripts and backups are kept in. What one
+//! holds is listed only through [`UserFolder`], which asks for the grants of whoever wants to know.
 
 use std::path::{Path, PathBuf};
 
 use craft_mcp::roots::{Access, Roots};
 
 use crate::Result;
+
+/// The name (without it) of `file`, one with `extension`.
+pub(crate) fn name_of(file: &Path, extension: &str) -> Option<String> {
+    file.extension().filter(|ext| *ext == extension)?;
+    Some(file.file_stem()?.to_str()?.to_string())
+}
 
 /// The folders looked into, for tests.
 #[cfg(test)]
@@ -44,10 +50,7 @@ impl<'a> UserFolder<'a> {
     pub(crate) fn names(&self, extension: &str) -> std::io::Result<Vec<String>> {
         let mut names = Vec::new();
         for entry in self.entries()? {
-            let path = entry?;
-            if path.extension().is_some_and(|ext| ext == extension) {
-                names.extend(path.file_stem().and_then(|name| name.to_str()).map(str::to_string));
-            }
+            names.extend(name_of(&entry?, extension));
         }
         names.sort_by_key(|name| name.to_lowercase());
         Ok(names)

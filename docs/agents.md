@@ -33,7 +33,7 @@ in `recordings/` beside it. These are held to the roots like the files you name:
   folder also needs the file inside it that is loaded in the read roots.
 - Only the user can add or remove folders to look for installed plugins in, or start the search
   (`plugin.rescan`).
-- A listing or search leaves out what is outside the read roots, also behind a link.
+- A listing or search of files leaves out what is outside the read roots, also behind a link.
 - Save the project inside a write root before a command that writes beside it.
 - Presets, templates and scripts in the user data folder are listed and read only if the folder they
   are in is in the read roots (each plugin's presets have a folder of their own), and are not written.
@@ -52,8 +52,9 @@ not by an agent with other roots.
 
 After an agent has clicked, typed or changed what is on screen, the menus and windows list presets,
 templates, scripts and backups in its read roots alone, until the user clicks, types or scrolls. An
-open menu keeps the list it opened with. What is on screen, and the names in LoopCraft's preferences,
-can be seen. The project the user has open can be played and edited, and rendered if its installed
+open menu keeps the list it opened with. What is on screen can be seen, and so can the installed
+plugins the app has found, the names in LoopCraft's preferences, and the browser's folders, favourites
+and tags. The project the user has open can be played and edited, and rendered if its installed
 plugins are in the read roots.
 
 To drive the real window, start the app with a control port and bridge to it:

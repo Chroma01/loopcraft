@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::commands::{Command, cmd, index, missing, text};
 use crate::scope::Scoped;
-use crate::userfolder::UserFolder;
+use crate::userfolder::{self, UserFolder};
 use crate::{Error, Result, Session, autosave, presets};
 
 pub const COMMANDS: &[Command] = &[
@@ -90,8 +90,9 @@ fn names_in(kind: PluginKind, grants: Option<&Roots>) -> Vec<String> {
 
 /// The names of all the presets in `folder`, those that may not be read as well.
 fn every_name(folder: &UserFolder) -> Vec<String> {
-    let mut names = folder.names(EXTENSION).unwrap_or_default();
-    names.retain(|name| file_name(name, "a preset").is_ok());
+    let files = folder.entries().into_iter().flatten().flatten().filter_map(|file| userfolder::name_of(&file, EXTENSION));
+    let mut names: Vec<String> = files.filter(|name| file_name(name, "a preset").is_ok()).collect();
+    names.sort_by_key(|name| name.to_lowercase());
     names
 }
 
@@ -106,10 +107,11 @@ pub fn find(kind: PluginKind, name: &str, grants: Option<&Roots>) -> Option<Stri
     look_up(kind, name, grants).ok()?
 }
 
-/// [`find`], or an error where the `grants` keep from the folder.
+/// [`find`], or an error where the `grants` keep from the folder. Of two that differ only in case, the
+/// one spelled as asked.
 fn look_up(kind: PluginKind, name: &str, grants: Option<&Roots>) -> Result<Option<String>> {
-    let folder = opened(kind, grants)?;
-    Ok(every_name(&folder).into_iter().find(|own| own.eq_ignore_ascii_case(name.trim())))
+    let (name, names) = (name.trim(), every_name(&opened(kind, grants)?));
+    Ok(names.iter().find(|own| *own == name).or_else(|| names.iter().find(|own| own.eq_ignore_ascii_case(name))).cloned())
 }
 
 fn changed() {
@@ -300,6 +302,16 @@ mod tests {
         s.execute("mixer.addEffect", &json!({"insert": 1, "kind": "tuner"})).unwrap();
         run(&mut s, "preset.save", json!({"insert": 1, "slot": 0, "name": "Baroque"})).unwrap();
         assert_eq!(find(PluginKind::Tuner, "baroque", None).as_deref(), Some("Baroque"));
+
+        // Where a folder keeps two names apart that differ only in case, each finds its own.
+        if !pluck.join("My Harp.json").exists() {
+            std::fs::write(pluck.join("My Harp.json"), r#"{"kind": "pluck"}"#).unwrap();
+            for name in ["my harp", "My Harp"] {
+                assert_eq!(find(PluginKind::Pluck, name, None).as_deref(), Some(name));
+            }
+            run(&mut s, "preset.delete", json!({"kind": "pluck", "name": "My Harp"})).unwrap();
+            assert!(pluck.join("my harp.json").is_file());
+        }
 
         // A file from another version: out-of-range values are clamped, unknown parameters ignored,
         // missing ones left at their defaults.

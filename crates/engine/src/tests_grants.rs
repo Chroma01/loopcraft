@@ -669,6 +669,11 @@ fn what_the_user_keeps_behind_a_link_is_not_listed() {
             let expected = if held { vec![] } else { vec!["Mine".to_string()] };
             assert!(listed.iter().all(|names| *names == expected), "whole folder: {whole_folder}, held: {held}: {listed:?}");
             assert_eq!(crate::userpresets::all(grants).len(), expected.len());
+            for own in [true, false] {
+                let mut s = grants.map_or_else(Session::default, |grants| Session::held(grants.clone()));
+                let refused = s.execute("file.newFromTemplate", &json!({"template": "Mine", "own": own})).unwrap_err().to_string();
+                assert_eq!(refused.contains("outside the read root"), held, "whole folder: {whole_folder}, own: {own}: {refused}");
+            }
         }
         std::fs::remove_dir_all(&data).unwrap();
     }
