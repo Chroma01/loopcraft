@@ -1443,9 +1443,11 @@ fn file_new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
     let said = |warnings: Vec<String>| if warnings.is_empty() { Value::Null } else { json!({"warnings": warnings}) };
     let name = text(p, "template").unwrap_or("empty");
     // A template of the user's, as File ▸ New from template lists them: whatever its name, never a built-in one.
+    let folder = crate::bounce::templates_dir().map_or(Ok(()), |folder| s.may_read(folder));
     if flag(p, "own")? == Some(true) {
+        folder?;
         crate::bounce::own_template_file(name).map_or(Ok(()), |file| s.may_read(file))?;
-        let yours = crate::bounce::templates();
+        let yours = crate::bounce::templates(s.grants());
         let project = crate::bounce::own_template(name).ok_or_else(|| {
             Error::NotFound(format!("template of yours '{name}' (yours are: {})", if yours.is_empty() { "none".into() } else { yours.join(", ") }))
         })?;
@@ -1454,16 +1456,20 @@ fn file_new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
     let project = match name {
         "basic" => prefs::new_project(),
         "empty" => Project { channels: Vec::new(), ..prefs::new_project() },
-        // One of the user's own wins over a starter of the same name.
+        // One of the user's own wins over a starter of the same name, where it may be looked for.
         other => {
-            crate::bounce::template_file(other).map_or(Ok(()), |file| s.may_read(file))?;
-            match (crate::bounce::template(other), templates::find(other)) {
+            let own = if folder.is_ok() { crate::bounce::template_file(other) } else { None };
+            own.as_ref().map_or(Ok(()), |file| s.may_read(file))?;
+            match (own.and_then(|_| crate::bounce::template(other)), templates::find(other)) {
                 (Some(own), _) => own,
                 (None, Some(starter)) => {
                     templates::start(s, starter)?;
                     return Ok(Value::Null);
                 }
-                (None, None) => return Err(Error::NotFound(format!("template '{other}' (there are: {})", templates::names().join(", ")))),
+                (None, None) => {
+                    folder?;
+                    return Err(Error::NotFound(format!("template '{other}' (there are: {})", templates::names(s.grants()).join(", "))));
+                }
             }
         }
     };

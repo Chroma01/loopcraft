@@ -24,6 +24,7 @@ use craft::ui::list::{CellStatus, List, ListRow, RowEvent};
 use craft::ui::runtime::env::Label;
 use craft::ui::style::TypeRole;
 use craft::ui::text::{SelectableText, TextField};
+use craft_mcp::roots::Roots;
 use egui::Ui;
 use loopcraft_engine::scripts::{Console, Entry};
 use loopcraft_engine::{COMMANDS, Session, prefs};
@@ -390,7 +391,7 @@ const RELIST_SECS: f64 = 1.0;
 pub(crate) struct Listed {
     names: Vec<String>,
     /// The preferences revision and the time (seconds) they were last read at.
-    read: Option<(u64, f64)>,
+    read: Option<(u64, f64, Option<Roots>)>,
     /// The Keyboard tab was open when they were last looked at.
     keyboard: bool,
 }
@@ -414,13 +415,13 @@ impl Listed {
         let revision = prefs::revision();
         let due = match self.read {
             None => true,
-            Some((seen, at)) => seen != revision || opened || (keyboard && now - at >= RELIST_SECS),
+            Some((seen, at, ref viewer)) => seen != revision || viewer.as_ref() != session.viewer() || opened || (keyboard && now - at >= RELIST_SECS),
         };
         if !due {
             return false;
         }
-        self.read = Some((revision, now));
-        let names = listed(session);
+        self.read = Some((revision, now, session.viewer().cloned()));
+        let names = listed(session.viewer());
         if names == self.names {
             return false;
         }
@@ -432,9 +433,9 @@ impl Listed {
 /// Every one of the user's scripts, however many (the menu lists so many; a key may be bound to
 /// any), and every script a key is bound to, in the order the menu lists them. A folder that
 /// cannot be read through gives the menu's.
-fn listed(session: &Session) -> Vec<String> {
+fn listed(grants: Option<&Roots>) -> Vec<String> {
     let mut names: BTreeSet<String> =
-        loopcraft_engine::scripts::all_names(session).unwrap_or_else(|| loopcraft_engine::scripts::names(session).into_iter().collect());
+        loopcraft_engine::scripts::all_names(grants).unwrap_or_else(|| loopcraft_engine::scripts::names(grants).into_iter().collect());
     names.extend(prefs::script_shortcuts().into_keys());
     let mut names: Vec<String> = names.into_iter().collect();
     names.sort_by_key(|name| name.to_lowercase());
@@ -498,7 +499,7 @@ mod tests {
         rig.click("scripts.save");
         rig.text("Tempo");
         rig.click("prompt.ok");
-        assert_eq!(loopcraft_engine::scripts::names(&rig.app().session), ["Tempo"]);
+        assert_eq!(loopcraft_engine::scripts::names(None), ["Tempo"]);
         assert!(rig.app().status.is_empty(), "{}", rig.app().status);
     }
 

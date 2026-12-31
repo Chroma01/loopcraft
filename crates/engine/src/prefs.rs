@@ -16,7 +16,7 @@ use crate::commands::{Command, cmd, flag, index, missing, no_history, text};
 use crate::controllers::{GlobalLink, Switches};
 use crate::recopts::RecordOptions;
 use crate::scope::Scoped;
-use crate::{COMMANDS as ALL, Error, Result, Session, Theme, autosave, bounce, gridkeys, views, workspace};
+use crate::{COMMANDS as ALL, Error, Result, Roots, Session, Theme, autosave, bounce, gridkeys, views, workspace};
 
 pub const COMMANDS: &[Command] = &[
     cmd("options.get", "Read the preferences", "", "", "", |s, _| Ok(json!(s.prefs()))),
@@ -657,10 +657,10 @@ fn reserved_shortcut(command: &Command, keys: &str) -> Option<&'static str> {
 
 impl Prefs {
     /// Without the shortcuts of the scripts known to be gone (a folder that cannot be read just now
-    /// loses nothing, nor does a script that `may_look` keeps from).
-    fn without_gone_scripts(mut self, may_look: impl Fn(&std::path::Path) -> bool) -> Self {
+    /// loses nothing, nor does a script that `grants` keep from).
+    fn without_gone_scripts(mut self, grants: Option<&Roots>) -> Self {
         if !self.script_shortcuts.is_empty() {
-            let all = crate::scripts::scan(may_look);
+            let all = crate::scripts::scan(grants);
             self.script_shortcuts.retain(|name, _| !crate::scripts::gone(name, all.as_ref()));
         }
         self
@@ -800,7 +800,7 @@ pub(crate) fn with<T>(read: impl FnOnce(&Prefs) -> T) -> T {
     STORE.with(|store| {
         read(store.prefs.get_or_insert_with(|| {
             let read = file().and_then(|path| crate::read_file(path).ok()).and_then(|bytes| serde_json::from_slice::<Prefs>(&bytes).ok()).unwrap_or_default();
-            let prefs = read.clone().without_gone_scripts(|_| true).clamped();
+            let prefs = read.clone().without_gone_scripts(None).clamped();
             // A script's shortcut that was dropped stays dropped: a script made again under its
             // name later does not get it back. (Unwritable, it is dropped again on the next read.)
             if prefs.script_shortcuts != read.script_shortcuts {
@@ -963,7 +963,7 @@ fn recent(s: &mut Session, p: &Value) -> Result<Value> {
     let i = index(p, "index", 0)?;
     let path = prefs.recent_projects.get(i).cloned().ok_or_else(|| missing("recent project", i))?;
     s.may_read(&path)?;
-    if s.is_gone(&path) {
+    if !s.finds_file(&path) {
         if s.grants().is_some() {
             return Err(Error::Io(format!("{path} is no longer there")));
         }
@@ -1036,7 +1036,7 @@ pub(crate) fn set(s: &mut Session, p: &Value) -> Result<Value> {
     }
     fields.extend(given.clone());
     let mut prefs = serde_json::from_value::<Prefs>(merged).map_err(|e| Error::BadParam(e.to_string()))?;
-    prefs = prefs.without_gone_scripts(|path| s.may_read(path).is_ok()).clamped();
+    prefs = prefs.without_gone_scripts(s.grants()).clamped();
     may_change(s, &prefs)?;
     if given.contains_key("monitor_track") {
         s.monitor_insert = s.choose_insert(prefs.monitor_track as i32);
@@ -1088,7 +1088,7 @@ fn shortcut(s: &mut Session, p: &Value) -> Result<Value> {
         (None, Some(name)) => {
             let name = name.trim();
             // Looked up in the whole folder, as it spells its files: however many scripts there are.
-            if !crate::scripts::all_names(s).is_some_and(|all| all.contains(name)) {
+            if !crate::scripts::all_names(s.grants()).is_some_and(|all| all.contains(name)) {
                 return Err(Error::NotFound(format!("you have no script called '{name}' (see script.list)")));
             }
             if let Some(keys) = p.get("shortcut").and_then(Value::as_str).and_then(spelled).filter(|keys| clipboard(keys)) {
@@ -1505,8 +1505,8 @@ pub(crate) mod tests {
             std::fs::write(folder.join(format!("Filler {n:04}.loopscript")), "transport.stop\n").unwrap();
         }
         store(None);
-        assert_eq!((crate::scripts::names(s).len(), stored().script_shortcut("Other")), (1000, "Alt+Y"));
-        assert_eq!(crate::scripts::all_names(s).map(|all| all.len()), Some(1003));
+        assert_eq!((crate::scripts::names(None).len(), stored().script_shortcut("Other")), (1000, "Alt+Y"));
+        assert_eq!(crate::scripts::all_names(None).map(|all| all.len()), Some(1003));
         for name in ["Filler 0000", "Filler 0999", "Faster", "Slower"] {
             assert_eq!(bind(s, json!({"script": name, "shortcut": "Alt+Q"})).unwrap()["script_shortcuts"]["Other"], "Alt+Y", "{name}");
             assert_eq!(stored().script_shortcut(name), "Alt+Q", "{name}");
@@ -1517,7 +1517,7 @@ pub(crate) mod tests {
         // An entry named like a script that is none (here a folder) is passed over; the scripts
         // beside it are listed, and can be bound.
         std::fs::create_dir_all(folder.join("Broken.loopscript")).unwrap();
-        let all = crate::scripts::scan(|_| true);
+        let all = crate::scripts::scan(None);
         assert!(all.as_ref().is_some_and(|all| all.whole && all.names.contains("Other") && !all.names.contains("Broken") && all.unsure.is_empty()));
         assert_eq!(bind(s, json!({"script": "Other", "shortcut": "Alt+Y"})).unwrap()["script_shortcuts"]["Other"], "Alt+Y");
         let gone = |name: &str| crate::scripts::gone(name, all.as_ref());
@@ -1540,7 +1540,7 @@ pub(crate) mod tests {
         #[cfg(not(any(unix, windows)))]
         let linked = false;
         if linked {
-            let listing = crate::scripts::scan(|_| true).unwrap();
+            let listing = crate::scripts::scan(None).unwrap();
             assert!(listing.whole && listing.names.contains("Other") && !listing.names.contains("Ghost") && !listing.unsure.contains("Ghost"), "{listing:?}");
             assert_eq!(bind(s, json!({"script": "Other", "shortcut": "Alt+Y"})).unwrap()["script_shortcuts"]["Other"], "Alt+Y");
             assert!(matches!(bind(s, json!({"script": "Ghost", "shortcut": "Alt+G"})), Err(Error::NotFound(_))));

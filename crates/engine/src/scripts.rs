@@ -29,7 +29,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::commands::{Command, cmd, flag, no_history, text, toggle};
-use crate::{Error, Result, Session, UNDO_LIMIT, autosave, userpresets};
+use crate::{Access, Error, Result, Roots, Session, UNDO_LIMIT, autosave, userpresets};
 
 pub(crate) const LABEL: &str = "Run script";
 
@@ -53,7 +53,7 @@ pub const COMMANDS: &[Command] = &[
         stop,
     ),
     cmd("script.save", "Save script", "", "", "name, text? (what was typed or recorded last when omitted)", save),
-    cmd("script.list", "List scripts", "", "", "", |s, _| Ok(json!({"folder": folder().ok(), "scripts": names(s)}))),
+    cmd("script.list", "List scripts", "", "", "", |s, _| Ok(json!({"folder": folder().ok(), "scripts": names(s.grants())}))),
     cmd("view.scriptOutput", "Script output", "View/Script output", "", "open? (toggles when omitted), clear?", output),
 ];
 
@@ -732,12 +732,13 @@ pub struct Listing {
 }
 
 /// Looks through the whole scripts folder, however many scripts it holds; `None` when the folder
-/// could not be opened just now (one that is not there holds none). An entry that cannot be
-/// looked at is told apart from the rest: one whose file is not there (a link to nothing, a file
-/// deleted meanwhile) is no script, any other trouble leaves it unsure. Either way the others are
-/// listed. One that `may_look` keeps from is taken at its name.
-pub(crate) fn scan(may_look: impl Fn(&std::path::Path) -> bool) -> Option<Listing> {
+/// is outside the `grants` or could not be opened just now (one that is not there holds none). An
+/// entry that cannot be looked at is told apart from the rest: one whose file is not there (a link
+/// to nothing, a file deleted meanwhile) is no script, any other trouble leaves it unsure, as does
+/// a link that leads out of the `grants`. Either way the others are listed.
+pub(crate) fn scan(grants: Option<&Roots>) -> Option<Listing> {
     let folder = folder().ok()?;
+    crate::granted(grants, &folder, Access::Read).ok()?;
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Listing { whole: true, ..Listing::default() }),
@@ -755,8 +756,8 @@ pub(crate) fn scan(may_look: impl Fn(&std::path::Path) -> bool) -> Option<Listin
             continue;
         }
         let Some(name) = path.file_stem().and_then(|stem| stem.to_str()).filter(|name| userpresets::file_name(name, "").is_ok()) else { continue };
-        if !may_look(&path) {
-            listing.names.insert(name.to_string());
+        if crate::granted(grants, &path, Access::Read).is_err() {
+            listing.unsure.insert(name.to_string());
             continue;
         }
         match std::fs::metadata(&path) {
@@ -771,8 +772,8 @@ pub(crate) fn scan(may_look: impl Fn(&std::path::Path) -> bool) -> Option<Listin
 
 /// Every one of the user's scripts that is surely there, by its name as its file spells it,
 /// however many there are; `None` when the folder could not be opened just now (see [`scan`]).
-pub fn all_names(s: &Session) -> Option<BTreeSet<String>> {
-    scan(|path| s.may_read(path).is_ok()).map(|listing| listing.names)
+pub fn all_names(grants: Option<&Roots>) -> Option<BTreeSet<String>> {
+    scan(grants).map(|listing| listing.names)
 }
 
 /// Whether the user's script `name` is known to be gone, `listing` being [`scan`]'s: the name is
@@ -786,12 +787,13 @@ pub(crate) fn gone(name: &str, listing: Option<&Listing>) -> bool {
         || listing.is_some_and(|listing| listing.whole && !listing.names.contains(name) && !listing.unsure.contains(name))
 }
 
-/// The user's scripts, by name.
-pub fn names(s: &Session) -> Vec<String> {
-    let Ok(folder) = folder() else { return Vec::new() };
+/// The user's scripts that the `grants` let be read, by name.
+pub fn names(grants: Option<&Roots>) -> Vec<String> {
+    let readable = |path: &std::path::Path| crate::granted(grants, path, Access::Read).is_ok();
+    let Some(folder) = folder().ok().filter(|folder| readable(folder)) else { return Vec::new() };
     let files = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path());
     let mut names: Vec<String> = files
-        .filter(|path| path.extension().is_some_and(|ext| ext == EXTENSION) && !s.is_gone(path))
+        .filter(|path| path.extension().is_some_and(|ext| ext == EXTENSION) && readable(path) && path.is_file())
         .filter_map(|path| Some(path.file_stem()?.to_str()?.to_string()))
         .filter(|name| userpresets::file_name(name, "").is_ok())
         .take(MAX_LISTED)

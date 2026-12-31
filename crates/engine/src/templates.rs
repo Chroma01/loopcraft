@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::commands::{Command, cmd, no_history};
 use crate::demo::{BLUE, GREEN, ORANGE, PURPLE, RED, TEAL, effect, hits, note};
 use crate::songs::{GREY, channel, name_tracks, pattern, strip};
-use crate::{Error, Result, Session, prefs};
+use crate::{Error, Result, Roots, Session, prefs};
 
 /// A built-in template: `id` is what the command line takes, `title` what the menu shows.
 pub struct Template {
@@ -60,8 +60,8 @@ pub fn find(name: &str) -> Option<&'static Template> {
 }
 
 /// Every template `file.newFromTemplate` takes: the two plain ones, the starters, then the user's own.
-pub fn names() -> Vec<String> {
-    ["basic", "empty"].into_iter().chain(TEMPLATES.iter().map(|t| t.title)).map(str::to_string).chain(crate::bounce::templates()).collect()
+pub fn names(grants: Option<&Roots>) -> Vec<String> {
+    ["basic", "empty"].into_iter().chain(TEMPLATES.iter().map(|t| t.title)).map(str::to_string).chain(crate::bounce::templates(grants)).collect()
 }
 
 /// Starts a project from a built-in template.

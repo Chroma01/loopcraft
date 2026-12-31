@@ -883,7 +883,7 @@ fn presets_of_ones_own_are_saved_asked_about_loaded_renamed_and_deleted_in_the_p
     let mut rig = rig(session);
     rig.h.state_mut().open_plugin(PluginTarget::Channel(id));
     rig.frames(3);
-    let (bar, own) = (format!("plugin.Channel({row}).presets"), || userpresets::of(PluginKind::Pluck));
+    let (bar, own) = (format!("plugin.Channel({row}).presets"), || userpresets::of(PluginKind::Pluck, None));
     let item = |item: &str| format!("plugin.Channel({row}).presets.menu.{item}");
     let decay = |rig: &Rig| rig.app().session.project.channels[row].plugin.get(PluginKind::Pluck.param_index("decay").unwrap());
     let set = |rig: &mut Rig, value: f32| rig.run("channel.param", json!({"channel": row, "param": "decay", "value": value}));
@@ -922,7 +922,7 @@ fn presets_of_ones_own_are_saved_asked_about_loaded_renamed_and_deleted_in_the_p
     choose(&mut rig, &["mixer.slot0.menu.presets", "mixer.slot0.menu.preset.save"]);
     rig.text("Baroque");
     rig.key("Enter");
-    assert_eq!(userpresets::of(PluginKind::Tuner), ["Baroque"], "{}", rig.app().status);
+    assert_eq!(userpresets::of(PluginKind::Tuner, None), ["Baroque"], "{}", rig.app().status);
     rig.run("mixer.effect", json!({"insert": 1, "slot": 0, "param": "reference", "value": 415}));
     rig.click_at(slot, json!({"button": "secondary"}));
     choose(&mut rig, &["mixer.slot0.menu.presets", "mixer.slot0.menu.preset.own0"]);
@@ -961,16 +961,16 @@ fn a_template_name_in_use_is_asked_about_before_it_is_replaced() {
     };
     rig.run("transport.tempo", json!({"bpm": 87}));
     save(&mut rig, "Jam");
-    assert_eq!((bounce::templates(), rig.has("confirm.replace")), (vec!["Jam".to_string()], false), "{}", rig.app().status);
+    assert_eq!((bounce::templates(None), rig.has("confirm.replace")), (vec!["Jam".to_string()], false), "{}", rig.app().status);
 
     rig.run("transport.tempo", json!({"bpm": 120}));
     save(&mut rig, "jam");
     assert!(rig.has("confirm.replace") && rig.has("confirm.cancel"));
     rig.key("Escape");
-    assert_eq!((bounce::templates().len(), tempo("Jam")), (1, Some(87.0)), "Cancel kept the first");
+    assert_eq!((bounce::templates(None).len(), tempo("Jam")), (1, Some(87.0)), "Cancel kept the first");
     save(&mut rig, "jam");
     rig.click("confirm.replace");
-    assert_eq!((bounce::templates().len(), tempo("Jam")), (1, Some(120.0)), "{}", rig.app().status);
+    assert_eq!((bounce::templates(None).len(), tempo("Jam")), (1, Some(120.0)), "{}", rig.app().status);
 }
 
 /// Guards the Replace template? question naming the template it replaces and replacing only that
@@ -1002,7 +1002,7 @@ fn the_template_replace_asks_about_is_the_one_named_and_the_project_is_the_one_a
     ask(&mut rig, "a_b");
     rig.run("transport.tempo", json!({"bpm": 140}));
     rig.click("confirm.replace");
-    assert_eq!((bounce::templates(), tempo("A_B")), (vec!["A_B".to_string()], Some(87.0)), "{}", rig.app().status);
+    assert_eq!((bounce::templates(None), tempo("A_B")), (vec!["A_B".to_string()], Some(87.0)), "{}", rig.app().status);
     assert!(rig.app().status.contains("not saved"), "{}", rig.app().status);
 
     // Replace replaces the template it named, though one spelled as typed came while it asked
@@ -1018,7 +1018,7 @@ fn the_template_replace_asks_about_is_the_one_named_and_the_project_is_the_one_a
     }
     rig.click("confirm.replace");
     assert_eq!(tempo("A_B"), Some(140.0), "{}", rig.app().status);
-    if bounce::templates().len() == 2 {
+    if bounce::templates(None).len() == 2 {
         assert_eq!(tempo("a_b"), Some(87.0), "the other one is left alone");
         std::fs::remove_file(&other).unwrap();
     }
@@ -1029,14 +1029,14 @@ fn the_template_replace_asks_about_is_the_one_named_and_the_project_is_the_one_a
     ask(&mut rig, "a_b");
     std::fs::rename(&named, &other).unwrap();
     rig.click("confirm.replace");
-    assert_eq!((bounce::templates(), tempo("a_b")), (vec!["a_b".to_string()], Some(140.0)), "{}", rig.app().status);
+    assert_eq!((bounce::templates(None), tempo("a_b")), (vec!["a_b".to_string()], Some(140.0)), "{}", rig.app().status);
     assert!(rig.app().status.contains("not saved"), "{}", rig.app().status);
 
     // The only one went while it asked: Replace makes no new one.
     ask(&mut rig, "a_b");
     std::fs::remove_file(&other).unwrap();
     rig.click("confirm.replace");
-    assert!(bounce::templates().is_empty(), "{:?}: {}", bounce::templates(), rig.app().status);
+    assert!(bounce::templates(None).is_empty(), "{:?}: {}", bounce::templates(None), rig.app().status);
     assert!(rig.app().status.contains("not saved"), "{}", rig.app().status);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1067,7 +1067,7 @@ fn replace_writes_a_template_spelled_with_a_decomposed_accent_in_its_own_file() 
     let tempo = bounce::own_template(decomposed).map(|project| project.tempo);
     let mut expected = vec![decomposed.to_string(), "Cafe_".to_string()];
     expected.sort_by_key(|n| n.to_lowercase());
-    assert_eq!((bounce::templates(), tempo), (expected, Some(120.0)), "{}", rig.app().status);
+    assert_eq!((bounce::templates(None), tempo), (expected, Some(120.0)), "{}", rig.app().status);
     assert_eq!(std::fs::read(&cleaned).unwrap(), b"mine");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1090,7 +1090,7 @@ fn replace_asks_about_a_template_an_earlier_version_saved_under_the_cleaned_name
     assert!(rig.has("confirm.replace"), "{}", rig.app().status);
     rig.click("confirm.replace");
     let tempo = bounce::own_template("Cafe_").map(|project| project.tempo);
-    assert_eq!((bounce::templates(), tempo), (vec!["Cafe_".to_string()], Some(120.0)), "{}", rig.app().status);
+    assert_eq!((bounce::templates(None), tempo), (vec!["Cafe_".to_string()], Some(120.0)), "{}", rig.app().status);
     assert!(file.exists());
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1121,7 +1121,7 @@ fn replace_leaves_alone_a_file_that_came_under_another_extension_case_while_it_a
         rig.click("confirm.replace");
         assert_eq!(std::fs::read(&lower).unwrap(), arrived, "{}", rig.app().status);
         assert!(rig.app().status.contains("not saved"), "{}", rig.app().status);
-        assert_eq!(bounce::templates(), vec!["Mixing".to_string()]);
+        assert_eq!(bounce::templates(None), vec!["Mixing".to_string()]);
     }
     let _ = std::fs::remove_dir_all(dir);
 }

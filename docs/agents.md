@@ -35,8 +35,8 @@ in `recordings/` beside it. These are held to the roots like the files you name:
   (`plugin.rescan`).
 - A listing or search leaves out what is outside the read roots, also behind a link.
 - Save the project inside a write root before a command that writes beside it.
-- Presets, templates and scripts in the user data folder are read only if it is in the read roots,
-  and are not written. Recovery copies are left for the user to open, recover or discard.
+- Presets, templates and scripts in the user data folder are listed and read only if it is in the
+  read roots, and are not written. Recovery copies are left for the user to open, recover or discard.
 - LoopCraft's own preferences and backups are still written, but only the user can change
   `backup_folder`, `backups_keep`, `recent_projects` and `reopen_last`, also by `options.reset`.
   What an agent opens or saves does not go on the list of recent projects. A save over a file
@@ -45,7 +45,9 @@ in `recordings/` beside it. These are held to the roots like the files you name:
 
 Over the bridge the app does these checks, for clicks and keys as well; an app too old to do so
 refuses the request. While clicks and keys play, the same holds for what the user does. What waits
-for a file chooser, a question, a render or a take keeps the roots it was asked for under. A question
+for a file chooser, a question, a render or a take keeps the roots it was asked for under, and so does
+a search in the browser. After an agent has acted, the menus and windows list presets, templates,
+scripts and backups in its read roots alone, until the user clicks, types or scrolls. A question
 that one agent's command raised can be answered by the user, but not by an agent with other roots.
 What the user already has open can be seen, played and edited, and rendered if its installed
 plugins are in the read roots.

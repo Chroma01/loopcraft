@@ -24,6 +24,7 @@ use craft::ui::shell::embed::CloseDecision;
 use craft::ui::text::TextField;
 use craft_mcp::roots::Roots;
 use egui::{Context, Ui};
+use loopcraft_engine::bounce::template_file_taken;
 use loopcraft_engine::{CHANNEL_STATE_EXTENSION, LINKS, MIXER_STATE_EXTENSION, PROJECT_EXTENSION, PendingEdits};
 use serde_json::{Value, json};
 
@@ -540,7 +541,8 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
             // The file it named went while it asked: it is not made anew, and one spelled otherwise
             // (`Mixing.loopproj` for `Mixing.LOOPPROJ`) is not replaced.
             (Some(PromptChoice::Proceed), None, Some(Waiting { then: (command, ref params, _, ref file), .. }))
-                if command == "file.saveAsTemplate" && params["name"].as_str().map(loopcraft_engine::bounce::template_file_taken).as_ref() != Some(file) =>
+                if command == "file.saveAsTemplate"
+                    && params["name"].as_str().map(|name| template_file_taken(name, app.session.grants())).as_ref() != Some(file) =>
             {
                 app.status = "The template you were asked about is gone: the template was not saved".into();
             }
@@ -580,7 +582,7 @@ fn name_given(app: &mut LoopcraftApp, command: &'static str, mut params: Value, 
         "file.saveAsTemplate" => params["name"]
             .as_str()
             .filter(|name| !name.is_empty())
-            .and_then(loopcraft_engine::bounce::template_file_taken)
+            .and_then(|name| template_file_taken(name, app.session.grants()))
             .map(|file| (file.rsplit_once('.').map_or(file.as_str(), |(stem, _)| stem).to_owned(), Some(file))),
         _ => None,
     };
@@ -620,7 +622,7 @@ fn replaces_preset(app: &LoopcraftApp, p: &Value) -> bool {
     } else {
         project.channels.get(at("channel", session.channel)).map(|channel| &channel.plugin)
     };
-    plugin.zip(p["name"].as_str()).is_some_and(|(plugin, name)| loopcraft_engine::userpresets::find(plugin.kind, name).is_some())
+    plugin.zip(p["name"].as_str()).is_some_and(|(plugin, name)| loopcraft_engine::userpresets::find(plugin.kind, name, session.grants()).is_some())
 }
 
 /// Sets `params[key]`, making `params` an object first when it is none.

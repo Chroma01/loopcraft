@@ -479,6 +479,7 @@ impl LoopcraftApp {
             let reply = input_reply(&request.method, &request.params, &host).unwrap_or_else(|| unknown(&request.method));
             control.channel.settle(request, reply, None, settle);
             control.acting = Some(Acting { grants: None, settled: 0 });
+            self.session.show_to(None);
         }
     }
 
@@ -550,6 +551,9 @@ impl LoopcraftApp {
     fn start(&mut self, asked: Asked, host: &WindowHost, ctx: &egui::Context, control: &mut Control) {
         let Asked { request, grants } = asked;
         self.session.hold_to(grants.clone());
+        if acts(&request.method) || request.method == "engine.execute" {
+            self.session.show_to(grants.clone());
+        }
         let reply = self.answer(&request, host, ctx, control);
         if acts(&request.method) {
             control.acting = Some(Acting { grants, settled: 0 });

@@ -260,7 +260,7 @@ fn grid(shape: &[usize], columns: usize, count: usize) -> Vec<(usize, usize)> {
 fn presets(app: &mut LoopcraftApp, ui: &mut Ui, place: Place, plugin: &Plugin, tag: &str) {
     let kind = plugin.kind;
     let factory: Vec<&'static str> = loopcraft_engine::presets::of(kind).map(|preset| preset.name).collect();
-    let count = factory.len() + userpresets::of(kind).len();
+    let count = factory.len() + userpresets::of(kind, app.session.viewer()).len();
     // The entire bar opens the menu, including its caption. Its centre follows the centre of the plot below.
     let value = format!("{count} to choose from");
     let opener = Button::new("Presets")
@@ -286,7 +286,7 @@ fn presets(app: &mut LoopcraftApp, ui: &mut Ui, place: Place, plugin: &Plugin, t
             Divider::horizontal().show(ui);
         }
         // The engine keeps the listing and refreshes it when a preset is saved, renamed or deleted.
-        let own = userpresets::of(kind);
+        let own = userpresets::of(kind, app.session.viewer());
         for (n, name) in own.iter().enumerate() {
             let _ = Menu::submenu_row_keyed(ui, name.clone(), format!("{menu}.own{n}"), true, None, |ui, _| {
                 if MenuItem::new("Load").automation_key(format!("{menu}.own{n}.load")).show(ui).ran {

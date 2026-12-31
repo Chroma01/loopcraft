@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::commands::{Command, cmd, fits_track, flag, index, missing, no_history, num, text, tick};
 use crate::jobs::{self, RenderJob, Source};
 use crate::package::{Range, RenderOptions};
-use crate::{Error, PROJECT_EXTENSION, Result, Session, autosave};
+use crate::{Access, Error, PROJECT_EXTENSION, Result, Roots, Session, autosave};
 
 /// The pattern a render dialog was opened for, even if the user moves it or selects another.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
@@ -115,7 +115,7 @@ pub const COMMANDS: &[Command] = &[
         }
         Ok(json!({"dock_all": true}))
     }),
-    no_history(cmd("file.templates", "List templates", "", "", "", |_, _| Ok(json!(crate::templates::names())))),
+    no_history(cmd("file.templates", "List templates", "", "", "", |s, _| Ok(json!(crate::templates::names(s.grants()))))),
 ];
 
 /// Runs another registered command inside this one, so both land in one undo step.
@@ -611,16 +611,20 @@ fn project_info(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!(&s.project.info))
 }
 
-fn templates_dir() -> Option<PathBuf> {
+pub(crate) fn templates_dir() -> Option<PathBuf> {
     Some(autosave::data_dir()?.join("templates"))
 }
 
-/// The names of the user's templates (none where their folder cannot be read).
-pub fn templates() -> Vec<String> {
-    listed_templates().unwrap_or_default()
+/// The names of the user's templates that the `grants` let be read (none where their folder cannot be).
+pub fn templates(grants: Option<&Roots>) -> Vec<String> {
+    let readable = |path: &Path| crate::granted(grants, path, Access::Read).is_ok();
+    let Some(dir) = templates_dir().filter(|dir| readable(dir)) else { return Vec::new() };
+    let mut names = listed_templates().unwrap_or_default();
+    names.retain(|name| readable(&dir.join(format!("{name}.{PROJECT_EXTENSION}"))));
+    names
 }
 
-/// [`templates`], or why their folder cannot be listed. One that is not there yet holds none.
+/// All of [`templates`], or why their folder cannot be listed. One that is not there yet holds none.
 fn listed_templates() -> std::io::Result<Vec<String>> {
     let Some(dir) = templates_dir() else { return Ok(Vec::new()) };
     let entries = match std::fs::read_dir(dir) {
@@ -647,7 +651,7 @@ pub fn own_template(stem: &str) -> Option<Project> {
 /// The file of [`own_template`].
 pub(crate) fn own_template_file(stem: &str) -> Option<PathBuf> {
     // Only a name the folder lists: no other path is read.
-    let listed = templates().into_iter().find(|name| name == stem)?;
+    let listed = templates(None).into_iter().find(|name| name == stem)?;
     Some(templates_dir()?.join(format!("{listed}.{PROJECT_EXTENSION}")))
 }
 
@@ -681,13 +685,14 @@ fn template_name(name: &str) -> String {
 /// is spelled: the entry the file system opens for the name, listed or not (`Mixing.LOOPPROJ`,
 /// say), and only where there is none a listed one that differs in case or accent form.
 pub fn template_taken(name: &str) -> Option<String> {
-    template_file_taken(name).map(|file| stem(&file))
+    template_file_taken(name, None).map(|file| stem(&file))
 }
 
 /// [`template_taken`] with its extension as the folder spells it (`Mixing.LOOPPROJ`): the file
-/// itself, which `Mixing.loopproj` is not.
-pub fn template_file_taken(name: &str) -> Option<String> {
-    taken_among(&templates(), name)
+/// itself, which `Mixing.loopproj` is not. None where the `grants` keep from the folder.
+pub fn template_file_taken(name: &str, grants: Option<&Roots>) -> Option<String> {
+    crate::granted(grants, templates_dir()?, Access::Read).ok()?;
+    taken_among(&templates(None), name)
 }
 
 /// [`template_taken`] for `typed`, with `own` the templates listed: the name of the file it would
@@ -797,6 +802,7 @@ fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
     let replace = flag(p, "replace")?.unwrap_or(false);
     let dir = templates_dir().ok_or_else(|| Error::Io("no user data folder to keep templates in".into()))?;
     s.may_write(&dir)?;
+    s.may_read(&dir)?;
     let own = match listed_templates() {
         // Not known which names are in use: only what may be replaced is written.
         Err(e) if !replace => return Err(Error::Io(format!("cannot tell whether you already have a template called '{name}': {e}"))),
@@ -1319,7 +1325,7 @@ mod tests {
                 .collect();
             assert_eq!(spelled, [capitals.file_name().unwrap()]);
         }
-        for name in templates().into_iter().filter(|name| name == "Capitals") {
+        for name in templates(None).into_iter().filter(|name| name == "Capitals") {
             std::fs::remove_file(dir.join(format!("{name}.{PROJECT_EXTENSION}"))).unwrap();
         }
         let _ = std::fs::remove_file(&capitals);
@@ -1607,7 +1613,7 @@ mod tests {
         // The folder can be written to but not listed.
         let mode = std::fs::metadata(&dir).unwrap().permissions();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
-        let (listed, taken) = (templates(), template_taken("Unlisted"));
+        let (listed, taken) = (templates(None), template_taken("Unlisted"));
         let refused = s.execute("file.saveAsTemplate", &json!({"name": "Unlisted"}));
         // One spelled otherwise is another file here, but the same template.
         let other = s.execute("file.saveAsTemplate", &json!({"name": "unlisted"}));
@@ -1650,10 +1656,10 @@ mod tests {
                 assert!(matches!(s.execute("file.saveAsTemplate", &p), Err(Error::BadParam(_))), "{p}");
             }
         }
-        assert_eq!((std::fs::read(&file).unwrap(), templates()), (before, vec!["Jam".to_string()]));
+        assert_eq!((std::fs::read(&file).unwrap(), templates(None)), (before, vec!["Jam".to_string()]));
         // Asked to, it replaces: still one template, now with the project as it is.
         assert_eq!(s.execute("file.saveAsTemplate", &json!({"name": "jam", "replace": true})).unwrap()["replaced"], true);
-        assert_eq!((templates(), own_template("Jam").unwrap().tempo), (vec!["Jam".to_string()], 120.0));
+        assert_eq!((templates(None), own_template("Jam").unwrap().tempo), (vec!["Jam".to_string()], 120.0));
     }
 
     #[test]
@@ -1665,7 +1671,7 @@ mod tests {
         let name = format!("Slow jam {}", std::process::id());
         assert_eq!(s.execute("file.saveAsTemplate", &json!({"name": format!("{name}/..")})).unwrap()["template"], format!("{name}___"));
         s.execute("file.saveAsTemplate", &json!({"name": name})).unwrap();
-        assert!(templates().contains(&name));
+        assert!(templates(None).contains(&name));
         assert_eq!(template(&name).unwrap().tempo, 87.0);
         let mut fresh = Session::default();
         fresh.execute("file.newFromTemplate", &json!({"template": name})).unwrap();

@@ -362,10 +362,10 @@ pub(super) fn search_requests(app: &mut LoopcraftApp) -> Asked {
     let mut asked = Asked::default();
     // Tools ▸ Browser find puts the caret in the search field, over everything, with what it was
     // asked to look for.
-    if let Some(query) = app.session.view.tools.find.take() {
+    if let Some((query, asked_by)) = app.session.take_find() {
         app.browser.tab = Tab::All;
         if !query.is_empty() {
-            *app.browser.query = query;
+            (*app.browser.query, app.browser.asked_by) = (query, asked_by);
         }
         asked.focus = true;
     }

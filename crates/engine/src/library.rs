@@ -215,6 +215,7 @@ fn tag(_: &mut Session, p: &Value) -> Result<Value> {
 fn find(s: &mut Session, p: &Value) -> Result<Value> {
     s.view.browser = true;
     s.view.tools.find = Some(text(p, "query").unwrap_or("").to_string());
+    s.find_grants = s.grants().cloned();
     Ok(Value::Null)
 }
 

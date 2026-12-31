@@ -270,21 +270,23 @@ fn a_preset_of_the_users_is_loaded_by_clicks_only_from_the_read_root() {
         session.execute("channel.add", &json!({"kind": "sampler"})).unwrap();
         let (row, id) = (session.channel, session.project.channels[session.channel].id);
         let (rig, mut agent) = agent(session, &inside);
-        rig.borrow_mut().h.state_mut().open_plugin(crate::PluginTarget::Channel(id));
-        rig.borrow_mut().frames(3);
         let menu = format!("plugin.Channel({row}).presets");
         let played =
             || (rig.borrow().app().session.project.channels[row].plugin.sample.clone(), rig.borrow().app().session.sample(sample.to_str().unwrap()).is_some());
         for by_agent in [true, false] {
+            rig.borrow_mut().h.state_mut().open_plugin(crate::PluginTarget::Channel(id));
+            rig.borrow_mut().frames(3);
             for item in ["", ".menu.own0", ".menu.own0.load"] {
                 let item = format!("{menu}{item}");
                 if by_agent {
-                    agent.call("ui.click", &json!({"id": item})).unwrap();
+                    // (One it may not read is not listed.)
+                    assert_eq!(agent.call("ui.click", &json!({"id": item})).is_ok(), data == "inside" || item == menu, "{case}: {item}");
                 } else {
                     rig.borrow_mut().click(&item);
                 }
             }
             rig.borrow_mut().frames(20);
+            rig.borrow_mut().key("Escape");
             let expected = if loads || !by_agent { (sample.to_str().unwrap().to_owned(), true) } else { Default::default() };
             assert_eq!(played(), expected, "{case}, by the agent: {by_agent}: {}", rig.borrow().app().status);
         }
@@ -322,6 +324,133 @@ fn the_browser_is_as_the_user_left_it_after_an_agent_rereads_it() {
         assert!(shown(if searching { "found" } else { "file" }), "searching: {searching}");
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// What an agent looks for is found in its folders alone, however it asks and also once its request is
+/// over; what the user looks for after it, in all of them.
+#[test]
+fn a_search_stays_within_the_grants_it_was_asked_for_under() {
+    let dir = sandbox("grants-search");
+    let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+    let mut session = Session::default();
+    for folder in [&inside, &outside] {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("kick.wav"), "").unwrap();
+        session.execute("browser.addFolder", &json!({"path": folder})).unwrap();
+    }
+    let (rig, mut agent) = agent(session, &inside);
+    let mut other = {
+        let read = [outside.clone()];
+        Scoped::new(Box::new(App(rig.clone())), Roots::required(&read, &read).unwrap(), &read, &read).unwrap()
+    };
+    let found = || [&inside, &outside].map(|folder| rig.borrow().has(&format!("browser.found.{}", folder.join("kick.wav").display())));
+    let steps: [(&str, [bool; 2]); 7] = [
+        ("command", [true, false]),
+        ("other", [false, true]),
+        ("user", [true, true]),
+        ("typed", [true, false]),
+        ("more", [true, true]),
+        ("agent more", [true, false]),
+        ("user", [true, true]),
+    ];
+    for (step, expected) in steps {
+        match step {
+            "command" => execute(&mut agent, "tools.browserFind", json!({"query": "kick"})),
+            "other" => execute(&mut other, "tools.browserFind", json!({"query": "kick"})),
+            "user" => drop(rig.borrow_mut().run("tools.browserFind", json!({"query": "kick"}))),
+            "typed" => {
+                agent.call("ui.click", &json!({"id": "browser.search"})).unwrap();
+                agent.call("ui.key", &json!({"key": "A", "ctrl": true})).unwrap();
+                agent.call("ui.text", &json!({"text": "kic"})).unwrap();
+            }
+            "more" => {
+                rig.borrow_mut().click("browser.search");
+                rig.borrow_mut().key("End");
+                rig.borrow_mut().text("k");
+            }
+            _ => {
+                agent.call("ui.click", &json!({"id": "browser.search"})).unwrap();
+                agent.call("ui.key", &json!({"key": "End"})).unwrap();
+                agent.call("ui.text", &json!({"text": ".wav"})).unwrap();
+            }
+        }
+        for frames in [0, 40] {
+            rig.borrow_mut().frames(frames);
+            assert_eq!(found(), expected, "{step}, {frames} frames later");
+        }
+        // The search is made anew where the folders are read again.
+        for item in ["browser.options", "browser.options.menu.reread"] {
+            rig.borrow_mut().click(item);
+        }
+        rig.borrow_mut().frames(3);
+        assert_eq!(found(), expected, "{step}, reread");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The menus, and the windows that stay open, list what the user keeps for whoever acted last: an
+/// agent's click still shows once its request is over.
+#[test]
+fn lists_that_an_agent_opens_hold_only_what_it_may_read() {
+    for data_is_inside in [true, false] {
+        let dir = sandbox("grants-lists");
+        let inside = dir.join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        let data = dir.join(if data_is_inside { "inside" } else { "outside" });
+        autosave::set_data_dir(data.clone());
+        let mut session = Session::default();
+        for (command, params) in [
+            ("channel.add", json!({"kind": "pluck"})),
+            ("preset.save", json!({"name": "Mine"})),
+            ("file.saveAsTemplate", json!({"name": "Mine"})),
+            ("script.save", json!({"name": "Mine", "text": "transport.stop"})),
+            ("options.files", json!({"open": true})),
+        ] {
+            session.execute(command, &params).unwrap();
+        }
+        let id = session.project.channels[session.channel].id;
+        let presets = format!("plugin.Channel({}).presets", session.channel);
+        std::fs::create_dir_all(data.join("backups")).unwrap();
+        std::fs::write(data.join("backups/song 2023-11-14 22-16-20.loopproj"), "").unwrap();
+        let (rig, mut agent) = agent(session, &inside);
+        rig.borrow_mut().run("tools.browserFind", json!({"query": "pluck: mine"}));
+        let (templates, scripts) = ("menu.file.sub.newFromTemplate", "menu.tools.sub.scripts");
+        let lists = [
+            (vec!["menu.file", templates], "menu.file.template.0".to_owned()),
+            (vec!["menu.tools", scripts], "menu.scripts.run.Mine".to_owned()),
+            (vec![presets.as_str()], format!("{presets}.menu.own0")),
+        ];
+        for by_agent in [true, false] {
+            let case = format!("data folder inside: {data_is_inside}, by the agent: {by_agent}");
+            for (clicks, row) in &lists {
+                rig.borrow_mut().h.state_mut().open_plugin(crate::PluginTarget::Channel(id));
+                rig.borrow_mut().frames(3);
+                for id in clicks {
+                    if by_agent {
+                        agent.call("ui.click", &json!({"id": id})).unwrap();
+                    } else {
+                        rig.borrow_mut().click(id);
+                    }
+                }
+                rig.borrow_mut().frames(5);
+                // What the menu holds, and what stays on screen beside it.
+                for shown in [row, "files.backup0", "browser.preset.pluck.Mine"] {
+                    assert_eq!(rig.borrow().has(shown), data_is_inside || !by_agent, "{shown}, {case}");
+                }
+                assert_eq!(rig.borrow().app().scripts.names() == ["Mine"], data_is_inside || !by_agent, "{case}");
+                rig.borrow_mut().key("Escape");
+                rig.borrow_mut().key("Escape");
+            }
+        }
+        // What the user does with the mouse or the keyboard, and not through a client, counts too.
+        execute(&mut agent, "transport.stop", json!({}));
+        rig.borrow_mut().frames(5);
+        assert_eq!(rig.borrow().has("files.backup0"), data_is_inside);
+        rig.borrow_mut().h.event(egui::Event::Key { key: egui::Key::F15, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+        rig.borrow_mut().frames(5);
+        assert!(rig.borrow().has("files.backup0"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 /// A command waits for an answer or for renders to end: the zip it opens is unpacked beside it. It

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::commands::{Command, cmd, flag, no_history, text};
-use crate::{Error, PROJECT_EXTENSION, Result, Session, arrange, autosave, bounce, library, prefs};
+use crate::{Access, Error, PROJECT_EXTENSION, Result, Roots, Session, arrange, autosave, bounce, library, prefs};
 
 pub const COMMANDS: &[Command] = &[
     cmd("options.files", "File settings", "Options/File settings", "", "open? (toggles when omitted)", files),
@@ -47,7 +47,7 @@ pub const COMMANDS: &[Command] = &[
     }),
     cmd("playlist.group", "Group clips", "", "", "clips (indexes, two or more; with groups enabled they then act as one)", |s, p| regroup(s, p, true)),
     cmd("playlist.ungroup", "Ungroup clips", "", "", "clips (indexes)", |s, p| regroup(s, p, false)),
-    cmd("file.backups", "List backups", "", "", "", |s, _| Ok(json!({"folder": backup_folder(), "backups": backups_for(s)?}))),
+    cmd("file.backups", "List backups", "", "", "", |s, _| Ok(json!({"folder": backup_folder(), "backups": backups_for(s.grants())?}))),
     no_history(cmd("file.restoreBackup", "Restore a backup", "", "", "name (a backup's file name: see file.backups)", restore)),
 ];
 
@@ -317,9 +317,9 @@ pub fn backups() -> Vec<Backup> {
     found
 }
 
-/// [`backups`], where a command may read their folder.
-pub fn backups_for(s: &Session) -> Result<Vec<Backup>> {
-    backup_folder().map_or(Ok(()), |folder| s.may_read(folder))?;
+/// [`backups`], where the `grants` let their folder be read.
+pub fn backups_for(grants: Option<&Roots>) -> Result<Vec<Backup>> {
+    backup_folder().map_or(Ok(()), |folder| crate::granted(grants, folder, Access::Read))?;
     Ok(backups())
 }
 

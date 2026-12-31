@@ -312,6 +312,12 @@ fn end_of_pass(events: &[egui::Event]) -> Option<usize> {
     })
 }
 
+/// Whether the user presses, types or scrolls with `event`. (A pointer that only moves asks for nothing.)
+fn is_deliberate(event: &egui::Event) -> bool {
+    use egui::Event::{Key, MouseWheel, PointerButton, Text, Touch};
+    matches!(event, PointerButton { .. } | Key { .. } | Text(_) | MouseWheel { .. } | Touch { .. })
+}
+
 /// The binding a shortcut as the preferences spell it (`Ctrl+Shift+K`, see
 /// [`control::parse_shortcut`]) stands for on `platform`; `None` for no shortcut, or one the
 /// keymap has no key for.
@@ -849,6 +855,10 @@ impl LoopcraftApp {
     /// input requests. Both the window and the eframe harness use `raw_input_hook` once per
     /// frame. The perf rig drives the context directly and calls this method itself.
     pub fn before_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // From here on the lists are the user's again. (What a client asks for is queued below.)
+        if raw.events.iter().any(is_deliberate) {
+            self.session.show_to(None);
+        }
         let platform = craft::keymap::egui::platform(ctx);
         embed::before_input(ctx, |output| {
             for fired in output.fired.iter() {

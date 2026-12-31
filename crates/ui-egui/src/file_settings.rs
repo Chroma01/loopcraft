@@ -19,6 +19,7 @@ use craft::ui::patterns::form_dialogs::{PathAction, PathRow, PathRowLook};
 use craft::ui::runtime::env::with_env;
 use craft::ui::style::SurfaceKind;
 use craft::ui::text::{NumberField, NumberLook};
+use craft_mcp::roots::Roots;
 use egui::Ui;
 use loopcraft_engine::{self as engine, library, workspace::Backup};
 use serde_json::{Value, json};
@@ -34,7 +35,7 @@ const EVERY: [u32; 6] = [5, 15, 30, 60, 120, 300];
 #[derive(Default)]
 pub(crate) struct State {
     /// When the list was read; `None` before the first read.
-    read: Option<f64>,
+    read: Option<(f64, Option<Roots>)>,
     list: Arc<Vec<Backup>>,
     /// The chooser for the backup folder that is up.
     choosing: Option<Waiting<()>>,
@@ -67,13 +68,12 @@ struct Asks {
     restore: Option<String>,
 }
 
-/// The backup files, read again when the list is a second old.
+/// The backup files that the viewer may see, read again when the list is a second old.
 fn backups(app: &mut LoopcraftApp) -> Arc<Vec<Backup>> {
-    if app.file_settings.read.is_none_or(|read| app.now - read >= 1.0)
-        && let Ok(list) = engine::workspace::backups_for(&app.session)
-    {
-        app.file_settings.list = Arc::new(list);
-        app.file_settings.read = Some(app.now);
+    let viewer = app.session.viewer();
+    if app.file_settings.read.as_ref().is_none_or(|(at, of)| app.now - at >= 1.0 || of.as_ref() != viewer) {
+        app.file_settings.list = Arc::new(engine::workspace::backups_for(viewer).unwrap_or_default());
+        app.file_settings.read = Some((app.now, viewer.cloned()));
     }
     app.file_settings.list.clone()
 }

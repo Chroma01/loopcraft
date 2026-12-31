@@ -455,6 +455,10 @@ pub struct Session {
     take_grants: Option<Roots>,
     /// Those of the last `file.exit`, for [`Self::take_exit`].
     pub(crate) exit_grants: Option<Roots>,
+    /// Those of the last `tools.browserFind`, for [`Self::take_find`].
+    pub(crate) find_grants: Option<Roots>,
+    /// Those of the agent that acted last, for [`Self::viewer`].
+    shown_to: Option<Roots>,
     pub project: Arc<Project>,
     /// Earlier states, oldest first, each with the label of the command that left it and whether
     /// that step put playlist tracks elsewhere: an undo or redo of such a step disarms the armed
@@ -587,6 +591,8 @@ impl Session {
             grants: None,
             take_grants: None,
             exit_grants: None,
+            find_grants: None,
+            shown_to: None,
             renderer: Arc::new(Mutex::new(Renderer::new(project.clone(), bank.clone(), DEFAULT_SAMPLE_RATE))),
             project,
             pattern_ids: Arc::default(),
@@ -1085,9 +1091,14 @@ impl Session {
         self.may_read(&path).is_ok() && path.as_ref().is_file()
     }
 
-    /// Whether the file `path` is known to be gone. Of one that a command may not read, nothing is.
+    /// Whether the app may look at `path` for its [`Self::viewer`].
+    pub fn may_show(&self, path: impl AsRef<std::path::Path>) -> bool {
+        granted(self.viewer(), path, Access::Read).is_ok()
+    }
+
+    /// Whether the app knows the file `path` to be gone. Of one that it may not show, nothing is known.
     pub fn is_gone(&self, path: impl AsRef<std::path::Path>) -> bool {
-        self.may_read(&path).is_ok() && !path.as_ref().is_file()
+        self.may_show(&path) && !path.as_ref().is_file()
     }
 
     /// [`Self::finds_file`] for a folder.
@@ -1216,6 +1227,22 @@ impl Session {
     /// File > Exit was run as a command: that it was, once, and the grants it was run under.
     pub fn take_exit(&mut self) -> Option<Option<Roots>> {
         std::mem::take(&mut self.view.tools.exit).then(|| self.exit_grants.take())
+    }
+
+    /// What `tools.browserFind` was asked to look for, once, and the grants it was asked under.
+    pub fn take_find(&mut self) -> Option<(String, Option<Roots>)> {
+        self.view.tools.find.take().map(|query| (query, self.find_grants.take()))
+    }
+
+    /// The folders that what the app lists has to be in: a menu or window that an agent opened still
+    /// shows once its command or click is over.
+    pub fn viewer(&self) -> Option<&Roots> {
+        self.grants().or(self.shown_to.as_ref())
+    }
+
+    /// Whom the app shows its lists to from now on: an agent that acts, or the user.
+    pub fn show_to(&mut self, agent: Option<Roots>) {
+        self.shown_to = agent;
     }
 
     /// While it plays with audio recording on, what decides when a take begins: whether the song
@@ -1455,7 +1482,9 @@ impl Session {
 
     /// [`Session::execute_request`] with the request's `read_roots` and `write_roots` in force while it runs.
     fn act_within(&mut self, p: &Value) -> std::result::Result<Value, String> {
-        self.held_to(Some(grants_in(p)?), |s| s.execute_request(p))
+        let grants = grants_in(p)?;
+        self.show_to(Some(grants.clone()));
+        self.held_to(Some(grants), |s| s.execute_request(p))
     }
 
     /// [`Session::execute_request`] with the request's `read_roots` in force while it runs: it writes nothing.
@@ -1465,6 +1494,7 @@ impl Session {
             return Err("'read_roots' is required".into());
         }
         let roots = Roots::new(&folders, &[]).map_err(|e| e.to_string())?;
+        self.show_to(Some(roots.clone()));
         self.held_to(Some(roots), |s| s.execute_request(p))
     }
 

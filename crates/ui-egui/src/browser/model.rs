@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::{Arc, Weak};
 
 use craft::behavior::{DisplayOrder, ItemSource};
+use craft_mcp::roots::Roots;
 use loopcraft_engine::{library, presets, userpresets};
 use loopcraft_project::{PluginKind, Project};
 use serde_json::{Value, json};
@@ -287,22 +288,22 @@ impl Listing {
 pub(crate) struct Found {
     query: String,
     roots: Vec<String>,
-    /// Searched for an agent, in its folders alone.
-    held: bool,
+    /// The agent it was made for, in whose folders alone.
+    grants: Option<Roots>,
     pub(super) files: Vec<Entry>,
     truncated: bool,
 }
 
 impl Found {
     /// What the `browser.search` `reply` found for `query` (trimmed and in lower case) over the
-    /// folders `roots`, or the ones among them that an agent may read (`held`).
-    pub(crate) fn new(query: String, roots: Vec<String>, held: bool, reply: &Value) -> Found {
-        Found { query, roots, held, files: entries(&reply["matches"]), truncated: reply["truncated"] == true }
+    /// folders `roots`, or what the `grants` let be read of them.
+    pub(crate) fn new(query: String, roots: Vec<String>, grants: Option<Roots>, reply: &Value) -> Found {
+        Found { query, roots, grants, files: entries(&reply["matches"]), truncated: reply["truncated"] == true }
     }
 
-    /// Whether this is the search for `query` (trimmed and in lower case) over `roots`, `held` alike.
-    pub(crate) fn is_for(&self, query: &str, roots: &[String], held: bool) -> bool {
-        self.query == query && self.roots == roots && self.held == held
+    /// Whether this is the search for `query` (trimmed and in lower case) over `roots`, under the same `grants`.
+    pub(crate) fn is_for(&self, query: &str, roots: &[String], grants: Option<&Roots>) -> bool {
+        self.query == query && self.roots == roots && self.grants.as_ref() == grants
     }
 }
 
@@ -328,6 +329,7 @@ struct Basis {
     history: (Vec<&'static str>, Vec<&'static str>),
     prefs: u64,
     presets: u64,
+    viewer: Option<Roots>,
     favorites: Vec<String>,
     items: Vec<String>,
     tags: BTreeMap<String, Vec<String>>,
@@ -477,6 +479,7 @@ pub(super) fn build(app: &mut LoopcraftApp, query: String, folders: Vec<String>)
         history: session.history(),
         prefs: loopcraft_engine::prefs::revision(),
         presets: userpresets::revision(),
+        viewer: session.viewer().cloned(),
         favorites: library::favorites(),
         items: library::favorite_items(),
         tags: library::tags(),
@@ -605,7 +608,7 @@ fn nodes(app: &LoopcraftApp, browser: &Browser, tab: Tab, closed: &[&'static str
         if tree.folder("presets", 1, "Presets", Section::Plugins) {
             // The factory presets, then the user's own (marked: they are saved, renamed and
             // deleted in the plugin's window).
-            let own = userpresets::all();
+            let own = userpresets::all(app.session.viewer());
             let factory = presets::FACTORY.iter().map(|preset| (preset.kind, preset.name, ""));
             for (kind, name, mark) in factory.chain(own.iter().map(|(kind, name)| (*kind, name.as_str(), "  (yours)"))) {
                 // An instrument's preset goes to the selected channel, an effect's to the first

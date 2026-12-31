@@ -536,16 +536,107 @@ fn a_link_out_of_the_read_root_is_left_out_of_what_a_command_finds() {
         std::fs::remove_dir_all(out).unwrap();
         assert_eq!(run(&mut s, "pads.fromFolder", json!({"channel": kit, "path": inside}))["pads"], if held { 1 } else { 2 });
     }
-    // A script that is a link to one that may not be read is taken at its name.
+    // A script that is a link to one that may not be read is not listed, but is not taken for gone.
     let scripts = dir.join("scripts");
     std::fs::create_dir_all(&scripts).unwrap();
     std::os::unix::fs::symlink(outside.join("gone"), scripts.join("Gone.loopscript")).unwrap();
-    for (held, listed) in [(true, json!(["Gone"])), (false, json!([]))] {
+    for held in [true, false] {
         s.hold_to(held.then(|| Roots::new(std::slice::from_ref(&scripts), &[]).unwrap()));
-        assert_eq!(run(&mut s, "script.list", json!({}))["scripts"], listed);
-        assert_eq!(s.execute("options.shortcut", &json!({"script": "Gone", "shortcut": "Alt+G"})).is_ok(), held);
+        assert_eq!(run(&mut s, "script.list", json!({}))["scripts"], json!([]));
+        assert!(s.execute("options.shortcut", &json!({"script": "Gone", "shortcut": "Alt+G"})).is_err());
         assert_eq!(run(&mut s, "options.set", json!({"script_shortcuts": {"Gone": "Alt+K"}}))["script_shortcuts"]["Gone"].is_null(), !held);
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The user's templates, presets and scripts are kept in the user data folder, which an agent may not
+/// be allowed to read: then nothing tells it what is there, or whether what it names is.
+#[test]
+fn what_the_user_keeps_is_listed_only_from_the_read_root() {
+    let dir = autosave::data_dir().unwrap();
+    let inside = dir.join("inside");
+    let named = |list: &Value| list.as_array().unwrap().iter().any(|entry| entry == "Mine" || entry["name"] == "Mine");
+    for data_is_inside in [true, false] {
+        autosave::set_data_dir(if data_is_inside { inside.clone() } else { dir.join("outside") });
+        let data = autosave::data_dir().unwrap();
+        std::fs::create_dir_all(&inside).unwrap();
+        let mut s = Session::default();
+        run(&mut s, "channel.add", json!({"kind": "pluck"}));
+        run(&mut s, "file.saveAsTemplate", json!({"name": "Mine"}));
+        run(&mut s, "transport.tempo", json!({"bpm": 171}));
+        run(&mut s, "file.saveAsTemplate", json!({"name": "Mixing"}));
+        run(&mut s, "preset.save", json!({"name": "Mine"}));
+        run(&mut s, "script.save", json!({"name": "Mine", "text": "transport.stop"}));
+        for held in [true, false] {
+            let case = format!("data folder inside: {data_is_inside}, held: {held}");
+            let shown = data_is_inside || !held;
+            // (What may be written is not to be read for that.)
+            s.hold_to(held.then(|| Roots::new(std::slice::from_ref(&inside), std::slice::from_ref(&dir)).unwrap()));
+            assert_eq!(named(&run(&mut s, "file.templates", json!({}))), shown, "{case}");
+            assert_eq!(named(&run(&mut s, "preset.list", json!({}))), shown, "{case}");
+            assert_eq!(named(&run(&mut s, "script.list", json!({}))["scripts"]), shown, "{case}");
+            assert_eq!(s.execute("options.shortcut", &json!({"script": "Mine", "shortcut": "Alt+M"})).is_ok(), shown, "{case}");
+            // The answer is the same whether what is named is there or not.
+            let asked = [
+                ("file.newFromTemplate", json!({"template": "Mine"}), json!({"template": "None"})),
+                ("file.newFromTemplate", json!({"template": "Mine", "own": true}), json!({"template": "None", "own": true})),
+                ("file.saveAsTemplate", json!({"name": "Mine"}), json!({"name": "None"})),
+                ("preset.save", json!({"name": "Mine"}), json!({"name": "None"})),
+                ("preset.apply", json!({"name": "Mine"}), json!({"name": "None"})),
+                ("preset.rename", json!({"kind": "pluck", "from": "Mine", "name": "New"}), json!({"kind": "pluck", "from": "None", "name": "New"})),
+                ("preset.delete", json!({"kind": "pluck", "name": "Mine"}), json!({"kind": "pluck", "name": "None"})),
+            ];
+            let before = contents(&data);
+            for (command, there, missing) in asked.into_iter().filter(|_| !shown) {
+                let [there, missing] = [there, missing].map(|params| s.execute(command, &params).unwrap_err().to_string());
+                assert!(there == missing && there.contains("outside the read root"), "{command}, {case}: {there} / {missing}");
+            }
+            assert_eq!(contents(&data), before, "{case}");
+            // A starter is no file of the user's: it opens where the user's of its name may not be looked for.
+            run(&mut s, "file.newFromTemplate", json!({"template": "Mixing"}));
+            assert_eq!(s.project.tempo == 171.0, shown, "{case}");
+            run(&mut s, "file.newFromTemplate", json!({"template": "empty"}));
+            run(&mut s, "channel.add", json!({"kind": "pluck"}));
+        }
+        autosave::set_data_dir(dir.clone());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// Folders of the user's that are links out of the read root are not looked into, and links among
+/// what they hold are not listed.
+#[cfg(unix)]
+#[test]
+fn what_the_user_keeps_behind_a_link_is_not_listed() {
+    let dir = autosave::data_dir().unwrap();
+    let (data, outside) = (dir.join("inside"), dir.join("outside"));
+    autosave::set_data_dir(data.clone());
+    let files = [("templates", "loopproj"), ("presets/pluck", "json"), ("scripts", "loopscript")];
+    for whole_folder in [true, false] {
+        for (folder, extension) in files {
+            let (folder, target) = (data.join(folder), outside.join(folder));
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::create_dir_all(folder.parent().unwrap()).unwrap();
+            std::fs::write(target.join(format!("Mine.{extension}")), "").unwrap();
+            if whole_folder {
+                std::os::unix::fs::symlink(&target, folder).unwrap();
+            } else {
+                std::fs::create_dir_all(&folder).unwrap();
+                std::os::unix::fs::symlink(target.join(format!("Mine.{extension}")), folder.join(format!("Mine.{extension}"))).unwrap();
+            }
+        }
+        for held in [true, false] {
+            let grants = held.then(|| Roots::new(std::slice::from_ref(&data), &[]).unwrap());
+            let grants = grants.as_ref();
+            let kind = loopcraft_project::PluginKind::Pluck;
+            let listed = [crate::bounce::templates(grants), crate::userpresets::of(kind, grants), crate::scripts::names(grants)];
+            let expected = if held { vec![] } else { vec!["Mine".to_string()] };
+            assert!(listed.iter().all(|names| *names == expected), "whole folder: {whole_folder}, held: {held}: {listed:?}");
+            assert_eq!(crate::userpresets::all(grants).len(), expected.len());
+        }
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+    autosave::set_data_dir(dir.clone());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

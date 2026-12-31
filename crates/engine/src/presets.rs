@@ -632,12 +632,12 @@ fn kind_param(p: &Value) -> Result<Option<PluginKind>> {
     text(p, "kind").map(|id| PluginKind::from_id(id).ok_or_else(|| Error::BadParam(format!("unknown plugin kind '{id}'")))).transpose()
 }
 
-fn list(_: &mut Session, p: &Value) -> Result<Value> {
+fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = kind_param(p)?;
     let wanted = |k: PluginKind| kind.is_none_or(|kind| kind == k);
     let entry = |kind: PluginKind, name: &str, user: bool| json!({"kind": kind.id(), "name": name, "user": user});
     let factory = FACTORY.iter().filter(|pr| wanted(pr.kind)).map(|pr| entry(pr.kind, pr.name, false));
-    Ok(factory.chain(userpresets::all().iter().filter(|(kind, _)| wanted(*kind)).map(|(kind, name)| entry(*kind, name, true))).collect())
+    Ok(factory.chain(userpresets::all(s.grants()).iter().filter(|(kind, _)| wanted(*kind)).map(|(kind, name)| entry(*kind, name, true))).collect())
 }
 
 /// Resets the plugin to its defaults (keeping the files it plays), then applies the preset: the

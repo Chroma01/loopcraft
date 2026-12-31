@@ -256,9 +256,9 @@ mod tests {
         }
         let there = |session: &Session| super::columns(session)[1].iter().map(|entry| !entry.dim).collect::<Vec<_>>();
         assert_eq!(there(&session), [false, false]);
-        session.hold_to(Some(craft_mcp::roots::Roots::new(&[dir.join("inside")], &[]).unwrap()));
+        session.show_to(Some(craft_mcp::roots::Roots::new(&[dir.join("inside")], &[]).unwrap()));
         assert_eq!(there(&session), [true, false]);
-        session.hold_to(None);
+        session.show_to(None);
         session.execute("file.recent", &json!({"clear": true})).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
