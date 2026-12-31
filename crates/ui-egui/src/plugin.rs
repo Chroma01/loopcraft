@@ -260,7 +260,7 @@ fn grid(shape: &[usize], columns: usize, count: usize) -> Vec<(usize, usize)> {
 fn presets(app: &mut LoopcraftApp, ui: &mut Ui, place: Place, plugin: &Plugin, tag: &str) {
     let kind = plugin.kind;
     let factory: Vec<&'static str> = loopcraft_engine::presets::of(kind).map(|preset| preset.name).collect();
-    let count = factory.len() + userpresets::of(kind).len();
+    let count = factory.len() + userpresets::of(kind, app.session.viewer()).len();
     // The entire bar opens the menu, including its caption. Its centre follows the centre of the plot below.
     let value = format!("{count} to choose from");
     let opener = Button::new("Presets")
@@ -286,7 +286,7 @@ fn presets(app: &mut LoopcraftApp, ui: &mut Ui, place: Place, plugin: &Plugin, t
             Divider::horizontal().show(ui);
         }
         // The engine keeps the listing and refreshes it when a preset is saved, renamed or deleted.
-        let own = userpresets::of(kind);
+        let own = widgets::listed_once(ui, &format!("{menu}.{}", kind.id()), || userpresets::of(kind, app.session.viewer()));
         for (n, name) in own.iter().enumerate() {
             let _ = Menu::submenu_row_keyed(ui, name.clone(), format!("{menu}.own{n}"), true, None, |ui, _| {
                 if MenuItem::new("Load").automation_key(format!("{menu}.own{n}.load")).show(ui).ran {
@@ -783,8 +783,9 @@ fn installed(app: &mut LoopcraftApp, ui: &mut Ui, place: Place, tag: &str, hoste
                 (None, _) => Err(format!("{} is not loaded", hosted.name)),
                 (_, None) => Err("this build of LoopCraft does not show plugin editors".to_string()),
             };
-            if let Err(why) = shown {
-                app.status = why;
+            match shown {
+                Ok(()) => app.session.plugin_editor_shown(hosted.uid),
+                Err(why) => app.status = why,
             }
         }
     });
