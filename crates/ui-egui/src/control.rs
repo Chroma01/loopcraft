@@ -83,9 +83,10 @@ use craft::automation::dialogs::dialog_reply;
 use craft::automation::files::pick_method;
 use craft::automation::screenshot::{Finished, ScreenshotParams, settle_ms};
 use craft::automation::synthetic::{Click, ClickTarget, Move, input_method, is_input_method};
+use craft::behavior::PointerButton;
 use craft::ui::runtime::egui::access::{Declared, is_control};
 use craft::ui::runtime::motion;
-use craft::ui::runtime::windows::WindowHost;
+use craft::ui::runtime::windows::{Released, WindowHost};
 use egui::{Modifiers, ViewportId};
 use loopcraft_engine::destination::Destination;
 use serde_json::{Value, json};
@@ -102,8 +103,12 @@ pub(crate) struct Control {
     #[cfg(not(target_arch = "wasm32"))]
     _listening: Option<craft::automation::server::Listening>,
     held: Option<Asked>,
-    /// The input being taken in, and what it leads to.
-    acting: Option<Acting>,
+    /// While input is taken in, and what it leads to: how many passes ran to their end since all of it
+    /// was processed.
+    settled: Option<u8>,
+    /// The folders that this input is held to, or the last there was: what it left held down is let go
+    /// under them too.
+    input_grants: Option<Roots>,
     /// Counts the screenshots admitted, so each `Reply::screenshot` token differs from every pending capture's.
     shots: u64,
     /// The folders each pending screenshot, by its token, is held to: it is written in a later pass.
@@ -114,13 +119,6 @@ pub(crate) struct Control {
 struct Asked {
     request: ControlRequest,
     grants: Option<Roots>,
-}
-
-/// Input that was started, one request or more with the same grants.
-struct Acting {
-    grants: Option<Roots>,
-    /// How many passes ran to their end since all of it was processed.
-    settled: u8,
 }
 
 /// The method that carries another and the folders it is held to. A bridge that holds an agent to
@@ -150,12 +148,18 @@ fn grants(request: &ControlRequest) -> Result<Option<Roots>, String> {
     loopcraft_engine::grants_in(&request.params).map(Some)
 }
 
-/// Whether `request` starts now: input is held to its own grants and to no others, so it waits
-/// until input with others is done with.
-fn may_start(request: &ControlRequest, acting: Option<&Acting>) -> bool {
-    let same = |acting: &Acting| grants(request).is_ok_and(|own| own == acting.grants);
+/// Whether `request`, or the one it carries, [`acts`] and is held to other folders than `roots`.
+fn acts_beside(request: &ControlRequest, roots: Option<&Roots>) -> bool {
     let carried = request.params["method"].as_str().filter(|_| request.method == ACT_WITHIN);
-    !acts(carried.unwrap_or(&request.method)) || acting.is_none_or(same)
+    acts(carried.unwrap_or(&request.method)) && !grants(request).is_ok_and(|own| own.as_ref() == roots)
+}
+
+/// Lets go of all that input holds down, and says whether that is still to be done.
+fn release_held(host: &WindowHost) -> bool {
+    if host.injected_idle() {
+        host.inject_release(WINDOW, None, Released::All);
+    }
+    !host.injected_idle()
 }
 
 impl Asked {
@@ -437,7 +441,8 @@ impl Control {
             #[cfg(not(target_arch = "wasm32"))]
             _listening: listening,
             held: None,
-            acting: None,
+            settled: None,
+            input_grants: None,
             shots: 0,
             shot_grants: HashMap::new(),
         }
@@ -453,6 +458,13 @@ impl Control {
             };
             self.channel.finish_captures(vec![shot], &mut write);
         }
+    }
+
+    /// The next request that starts now. Input is held to its own roots and to no others, so it waits
+    /// until input with others is done with, and lets go of what that still holds down.
+    fn next_request(&mut self, host: &WindowHost) -> Option<ControlRequest> {
+        let (settled, grants) = (self.settled, self.input_grants.as_ref());
+        self.channel.next_request_if(|request| !acts_beside(request, grants) || settled.is_none() && !release_held(host))
     }
 
     /// The key of the request held while its control is brought into the window. A list whose rows
@@ -489,16 +501,32 @@ impl LoopcraftApp {
     /// stays for [`Self::serve_control`], so requests run in the order they came.
     pub(crate) fn take_control_input(&mut self, ctx: &egui::Context) {
         let Some(control) = self.control.as_mut() else { return };
-        // Input with grants, and any after it, starts in `serve_control`.
-        if control.held.is_some() || control.acting.as_ref().is_some_and(|acting| acting.grants.is_some()) {
+        // Input with grants, and the first after it, starts in `serve_control`.
+        if control.held.is_some() || control.input_grants.is_some() {
             return;
         }
         let (host, settle) = (WindowHost::of(ctx), settle_delay(ctx));
         while let Some(request) = control.channel.next_request_if(|request| is_input(request) && needs_reveal(request, &host).is_none()) {
             let reply = input_reply(&request.method, &request.params, &host).unwrap_or_else(|| unknown(&request.method));
             control.channel.settle(request, reply, None, settle);
-            control.acting = Some(Acting { grants: None, settled: 0 });
+            control.settled = Some(0);
             self.session.show_to(None);
+        }
+    }
+
+    /// The user's mouse button, among the `events` of a window, would finish what an agent holds down with
+    /// it: that is let go for the agent. In the main window it is where the user pressed, so nothing the
+    /// user has hold of moves.
+    pub(crate) fn let_go_for_user(&self, ctx: &egui::Context, events: &[egui::Event]) {
+        let pressed_at = events.iter().find_map(|event| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, .. } => Some(*pos),
+            _ => None,
+        });
+        if let Some(at) = pressed_at
+            && self.control.as_ref().is_some_and(|control| control.input_grants.is_some())
+        {
+            let at = (ctx.viewport_id() == WINDOW).then_some(at);
+            WindowHost::of(ctx).inject_release(WINDOW, at, Released::Button(PointerButton::Primary));
         }
     }
 
@@ -513,7 +541,7 @@ impl LoopcraftApp {
     /// the requests that arrived since the one before, so a frame that runs a second pass applies
     /// nothing twice; the second pass only counts as the pass a held request waits.
     ///
-    /// The write roots that input came with are in force from its start until all it leads to is done
+    /// The roots that input came with are in force from its start until all it leads to is done
     /// ([`Self::settle_input`]). Input with others, or with none, stays in the channel until then.
     pub(crate) fn serve_control(&mut self, ctx: &egui::Context) {
         let Some(mut control) = self.control.take() else { return };
@@ -523,6 +551,11 @@ impl LoopcraftApp {
         control.finish_shots(finished);
         control.channel.poll_held(&self.dialogs);
         control.channel.poll_access_trees(ctx);
+        // No request asked for the input of this pass: what was held down is let go, for whoever pressed it.
+        if control.settled.is_none() && host.injected_pass() {
+            let grants = control.input_grants.clone();
+            self.begin_input(grants, &mut control);
+        }
         if let Some(asked) = control.held.take() {
             let strip =
                 matches!(NodeTarget::from_params(&asked.request.params), Ok(Some(NodeTarget::Key(key))) if matches!(Reveal::of(&key), Some(Reveal::Strip(_))));
@@ -533,7 +566,7 @@ impl LoopcraftApp {
             }
         }
         while control.held.is_none()
-            && let Some(request) = control.channel.next_request_if(|request| may_start(request, control.acting.as_ref()))
+            && let Some(request) = control.next_request(&host)
         {
             let asked = match Asked::of(request) {
                 Ok(asked) => asked,
@@ -555,6 +588,7 @@ impl LoopcraftApp {
                 None => false,
             };
             if held {
+                self.begin_input(asked.grants.clone(), &mut control);
                 control.held = Some(asked);
             } else {
                 self.start(asked, &host, ctx, &mut control);
@@ -569,29 +603,35 @@ impl LoopcraftApp {
     /// Runs a request through the method table, held to its grants. They stay in force for input.
     fn start(&mut self, asked: Asked, host: &WindowHost, ctx: &egui::Context, control: &mut Control) {
         let Asked { request, grants } = asked;
-        self.session.hold_to(grants.clone());
-        if acts(&request.method) {
-            self.session.show_to(grants.clone());
-        }
-        let reply = self.answer(&request, host, ctx, control);
-        if acts(&request.method) {
-            control.acting = Some(Acting { grants, settled: 0 });
+        let reply = if acts(&request.method) {
+            self.begin_input(grants, control);
+            self.answer(&request, host, ctx, control)
         } else {
-            self.session.hold_to(control.acting.as_ref().and_then(|acting| acting.grants.clone()));
-        }
+            self.session.hold_to(grants);
+            let reply = self.answer(&request, host, ctx, control);
+            self.session.hold_to(control.settled.and(control.input_grants.clone()));
+            reply
+        };
         control.channel.settle(request, reply, None, settle_delay(ctx));
+    }
+
+    /// Holds the session to the `grants` of input that starts now, until all it leads to is done.
+    fn begin_input(&mut self, grants: Option<Roots>, control: &mut Control) {
+        self.session.hold_to(grants.clone());
+        self.session.show_to(grants.clone());
+        (control.settled, control.input_grants) = (Some(0), grants);
     }
 
     /// At the end of a pass: once the input and what it leads to is done, the user is held to nothing
     /// and other input can start.
     fn settle_input(&mut self, ctx: &egui::Context) {
         let Some(control) = self.control.as_mut() else { return };
-        let Some(acting) = control.acting.as_mut() else { return };
-        acting.settled = if WindowHost::of(ctx).injected_idle_at_pass_end() { acting.settled + 1 } else { 0 };
-        if acting.settled >= SETTLING_PASSES {
-            control.acting = None;
+        let Some(settled) = control.settled else { return };
+        let settled = if WindowHost::of(ctx).injected_idle_at_pass_end() { settled + 1 } else { 0 };
+        control.settled = (settled < SETTLING_PASSES).then_some(settled);
+        if control.settled.is_none() {
             self.session.hold_to(None);
-        } else if acting.grants.is_some() {
+        } else if control.input_grants.is_some() {
             ctx.request_repaint();
         }
     }

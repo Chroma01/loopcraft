@@ -51,7 +51,9 @@ in `recordings/` beside it. These are held to the roots like the files you name:
 Over the bridge the app does these checks, for clicks, keys and screenshots as well; an app too old
 to do so refuses the request. While clicks and keys play, the same holds for what the user does. What waits
 for a file chooser, a question, a render or a take keeps the roots it was asked for under, and so does
-a search in the browser. A question that one agent's command raised can be answered by the user, but
+a search in the browser. What an agent holds down is let go under its roots, also when its connection
+ends, input with other roots comes or the user clicks. A file chooser is the user's to answer, and opens
+where they last chose a file. A question that one agent's command raised can be answered by the user, but
 not by an agent with other roots.
 
 After an agent has clicked, typed or changed what is on screen, the menus and windows list presets,

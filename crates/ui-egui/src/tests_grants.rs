@@ -9,6 +9,7 @@ use std::sync::mpsc::channel;
 
 use craft::automation::screenshot::{CaptureGeometry, Finished};
 use craft::host::{Files as _, Picked, ScriptedFiles};
+use craft::ui::runtime::windows::WindowHost;
 use craft_mcp::roots::Roots;
 use egui_kittest::kittest::Queryable as _;
 use loopcraft_automation::Backend;
@@ -997,6 +998,140 @@ fn the_file_manager_opens_for_an_agent_only_on_what_it_may_read() {
                 rig.borrow_mut().h.state_mut().status.clear();
             }
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// A button acts when it is let go: with the roots of whoever pressed it, whatever lets it go and when.
+#[test]
+fn what_an_agent_holds_down_is_let_go_under_its_own_grants() {
+    type Way = (&'static str, fn(&Rc<RefCell<Rig>>, &mut Scoped));
+    let release = json!({"button": "left"});
+    let ways: [Way; 4] = [
+        ("the connection ends", |rig, _| WindowHost::of(&rig.borrow().h.ctx).end_injection()),
+        ("a client with no roots", |rig, _| _ = rig.borrow_mut().request("ui.release", json!({"button": "left"}))),
+        ("a client with no roots that opens a menu", |rig, _| {
+            let reply = rig.borrow_mut().request("ui.click", json!({"id": "menu.tools.browserFind"}));
+            assert_eq!(reply["ok"], true, "{reply}");
+        }),
+        ("an agent with other roots", |_, other| _ = other.call("ui.release", &json!({"button": "left"}))),
+    ];
+    for place in ["inside", "outside"] {
+        for (way, let_go) in ways {
+            let case = format!("{place}, {way}");
+            let dir = sandbox("grants-held");
+            let (inside, folder) = (dir.join("inside"), dir.join(place));
+            for made in [&inside, &folder.join("data")] {
+                std::fs::create_dir_all(made).unwrap();
+            }
+            let song = folder.join("song.loopproj");
+            let mut session = changed(&song, false);
+            autosave::set_data_dir(folder.canonicalize().unwrap().join("data"));
+            session.execute("options.files", &json!({"open": true})).unwrap();
+            let before = std::fs::read(&song).unwrap();
+            let (rig, mut agent) = agent(session, &inside);
+            let whole = [dir.clone()];
+            let mut other = Scoped::new(Box::new(App(rig.clone())), Roots::required(&whole, &whole).unwrap(), &whole, &whole).unwrap();
+            let done = || (std::fs::read(&song).unwrap() != before, !rig.borrow().app().jobs.revealed.is_empty());
+            for held in ["file.save", "files.data.open"] {
+                agent.call("ui.click", &json!({"id": held, "hold": true})).unwrap();
+                // By now the user is held to nothing.
+                rig.borrow_mut().frames(20);
+                assert!(rig.borrow().app().session.grants().is_none(), "{case}");
+                assert!(!done().1, "{case}: {held} acts when it is pressed");
+                let_go(&rig, &mut other);
+                rig.borrow_mut().frames(20);
+                assert!(rig.borrow().app().session.grants().is_none(), "{case}");
+            }
+            let may = place == "inside";
+            assert_eq!(done(), (may, may), "{case}: {}", rig.borrow().app().status);
+            // Nothing is held down any more, and the user can.
+            agent.call("ui.release", &release).unwrap_or_default();
+            rig.borrow_mut().click("file.save");
+            rig.borrow_mut().click("files.data.open");
+            assert_eq!(done(), (true, true), "{case}: {}", rig.borrow().app().status);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}
+
+/// A file that the user drags is the user's to drop, also after an agent's input; one that an agent
+/// drags and does not let go is not dropped for it by the user's next click.
+#[test]
+fn a_drag_is_dropped_under_the_grants_of_whoever_began_it() {
+    let dir = sandbox("grants-drag");
+    let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+    for folder in [&inside, &outside] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let kick = outside.join("kick.wav");
+    let sound = loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![vec![0.5; 800]] };
+    std::fs::write(&kick, loopcraft_audiofile::encode_wav(&sound, loopcraft_audiofile::WavFormat::Pcm16)).unwrap();
+    for by_agent in [false, true] {
+        let mut session = Session::default();
+        session.execute("channel.add", &json!({"kind": "sampler"})).unwrap();
+        session.execute("browser.addFolder", &json!({"path": outside})).unwrap();
+        let (rig, mut agent) = agent(session, &inside);
+        let mouse = |pos: egui::Pos2, pressed: Option<bool>| {
+            let mut rig = rig.borrow_mut();
+            rig.h.event(egui::Event::PointerMoved(pos));
+            if let Some(pressed) = pressed {
+                rig.h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            }
+            rig.frames(3);
+        };
+        rig.borrow_mut().click("browser.tab.files");
+        rig.borrow_mut().click(&format!("browser.dir.{}", outside.display()));
+        let row = format!("browser.file.{}", kick.display());
+        let (from, to) = (rig.borrow().rect(&row).center(), rig.borrow().rect("rack.0.name").center());
+        let half = from + (to - from) / 2.0;
+        if by_agent {
+            agent.call("ui.click", &json!({"x": from.x, "y": from.y, "hold": true})).unwrap();
+            for at in [half, to] {
+                agent.call("ui.move", &json!({"x": at.x, "y": at.y})).unwrap();
+            }
+            rig.borrow_mut().frames(20);
+            mouse(to, Some(true));
+            mouse(to, Some(false));
+        } else {
+            agent.call("ui.move", &json!({"x": 5, "y": 5})).unwrap();
+            rig.borrow_mut().frames(20);
+            mouse(from, Some(true));
+            mouse(half, None);
+            mouse(to, None);
+            mouse(to, Some(false));
+        }
+        rig.borrow_mut().frames(20);
+        let rig = rig.borrow();
+        let taken = rig.app().session.project.channels.iter().any(|channel| channel.plugin.sample == kick.to_string_lossy());
+        assert_eq!(taken, !by_agent, "by the agent: {by_agent}: {}", rig.app().status);
+        assert_eq!(rig.app().status.contains("outside the read root"), by_agent, "{}", rig.app().status);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Whatever an agent left of its input, a modifier or a button that is down, the user's click is the user's.
+#[test]
+fn a_click_of_the_user_after_an_agents_input_is_held_to_no_grants() {
+    for (left, request) in [("a modifier", json!({"x": 5, "y": 5, "ctrl": true})), ("a button", json!({"x": 5, "y": 5, "hold": true}))] {
+        let dir = sandbox("grants-user-click");
+        let inside = dir.join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        let (rig, mut agent) = agent(changed(&dir.join("song.loopproj"), false), &inside);
+        agent.call(if left == "a button" { "ui.click" } else { "ui.move" }, &request).unwrap();
+        let mut rig = rig.borrow_mut();
+        rig.frames(20);
+        let pos = rig.rect("file.save").center();
+        // (The click that lets go of the agent's button is played with it.)
+        for _ in 0..if left == "a button" { 2 } else { 1 } {
+            rig.h.event(egui::Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                rig.h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+                rig.frames(2);
+            }
+            rig.frames(5);
+        }
+        assert!(!rig.app().session.dirty, "{left}: {}", rig.app().status);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

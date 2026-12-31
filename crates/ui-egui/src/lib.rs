@@ -860,7 +860,9 @@ impl LoopcraftApp {
     /// [`Self::follow_user`] in a panel with a window of its own, whose input [`Self::before_input`] does not see.
     fn follow_user_in(&mut self, ui: &egui::Ui) {
         if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
-            ui.input(|input| self.follow_user(&input.events));
+            let events = ui.input(|input| input.events.clone());
+            self.follow_user(&events);
+            self.let_go_for_user(ui.ctx(), &events);
         }
     }
 
@@ -947,6 +949,7 @@ impl LoopcraftApp {
             ctx.request_repaint();
         }
         self.unpassed_input.clone_from(&raw.events);
+        self.let_go_for_user(ctx, &raw.events);
         self.take_control_input(ctx);
     }
 
