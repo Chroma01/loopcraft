@@ -3067,6 +3067,35 @@ fn shared_midi_channel_omits_conflicting_automation_and_keeps_agreeing_curves() 
     assert_eq!(track_events(&smf3.tracks[0], What::Bend), [(96, 8191)]);
     assert!(track_events(&smf3.tracks[1], What::Control(DATA_ENTRY)).is_empty());
     assert!(track_events(&smf3.tracks[1], What::Bend).is_empty());
+
+    // Case 4: Agreeing volume/pan curves that change before the first note preserve the tick-48
+    // setup value on every track, so both drum channels re-import at the tick-48 settings.
+    let mut s4 = Session::default();
+    let k4 = run(&mut s4, "channel.add", json!({"kind": "drum-synth", "name": "K4"}))["channel"].as_u64().unwrap() as usize;
+    let sn4 = run(&mut s4, "channel.add", json!({"kind": "drum-synth", "name": "SN4"}))["channel"].as_u64().unwrap() as usize;
+    run(&mut s4, "note.add", json!({"channel": k4, "start": 96, "key": 60, "len": 96}));
+    run(&mut s4, "note.add", json!({"channel": sn4, "start": 96, "key": 60, "len": 96}));
+    run(&mut s4, "playlist.addClip", json!({"start": 0, "len": 192}));
+    let p4 = s4.edit();
+    let (k4_id, sn4_id) = (p4.channels[k4].id, p4.channels[sn4].id);
+    for (track_base, id) in [(1, k4_id), (3, sn4_id)] {
+        add_hold_curve(p4, track_base, 0, 192, Target::ChannelVolume { channel: id }, &[(0, 0.8), (48, 0.4), (144, 0.9)]);
+        add_hold_curve(p4, track_base + 1, 0, 192, Target::ChannelPan { channel: id }, &[(0, 0.25), (48, 0.75), (144, 0.5)]);
+    }
+    let out4 = run(&mut s4, "file.exportMidi", json!({"path": path, "what": "song"}));
+    assert_eq!(out4["dropped"], json!({}), "{out4}");
+    let smf4 = midi::read(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(track_events(&smf4.tracks[0], What::Control(cc::VOLUME)), [(0, 102), (48, 51), (144, 114)]);
+    assert_eq!(track_events(&smf4.tracks[1], What::Control(cc::VOLUME)), [(48, 51)]);
+    assert_eq!(track_events(&smf4.tracks[0], What::Control(cc::PAN)), [(0, 33), (48, 96), (144, 64)]);
+    assert_eq!(track_events(&smf4.tracks[1], What::Control(cc::PAN)), [(48, 96)]);
+    let mut back4 = Session::default();
+    let read4 = run(&mut back4, "file.importMidi", json!({"path": path, "mode": "newProject"}));
+    assert_eq!(read4["dropped"], json!({}), "{read4}");
+    for ch in 0..2 {
+        assert!((back4.project.channels[ch].volume - 51.0 / 127.0).abs() < 0.01, "ch {ch} vol={}", back4.project.channels[ch].volume);
+        assert!((back4.project.channels[ch].pan - (96.0 - 64.0) / 63.0).abs() < 0.02, "ch {ch} pan={}", back4.project.channels[ch].pan);
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -3095,6 +3124,20 @@ fn controller_restores_stored_value_in_gap_before_later_automation_or_end_marker
         let pan = track_events(&smf.tracks[0], What::Control(cc::PAN));
         assert_eq!(pan, [(0, 64), (240, 127)], "with_end_marker={with_end_marker}: {pan:?}");
     }
+
+    // Later time-signature change alone (no later automation, no end marker) also extends the horizon.
+    let mut s = Session::default();
+    let ch = run(&mut s, "channel.add", json!({"kind": "wavetable", "name": "Lead"}))["channel"].as_u64().unwrap() as usize;
+    run(&mut s, "note.add", json!({"channel": ch, "start": 0, "key": 60, "len": 96}));
+    run(&mut s, "playlist.addClip", json!({"start": 0, "len": 96}));
+    run(&mut s, "marker.signature", json!({"bar": 2, "name": "3/4"}));
+    let p = s.edit();
+    let id = p.channels[ch].id;
+    p.channels[ch].volume = 0.8;
+    add_hold_curve(p, 1, 0, 192, Target::ChannelVolume { channel: id }, &[(0, 0.25)]);
+    run(&mut s, "file.exportMidi", json!({"path": path, "what": "song"}));
+    let smf = midi::read(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(track_events(&smf.tracks[0], What::Control(cc::VOLUME)), [(0, 32), (192, 102)]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -3120,6 +3163,65 @@ fn oversized_pitch_export_preserves_the_destination() {
     let count = (midi::MAX_EVENTS / 128) + 2;
     for i in 0..count {
         p.clips.push(clip(1, i as u32 * 128, 128, ClipSource::Automation { index }));
+    }
+    let err = s.execute("file.exportMidi", &json!({"path": path, "what": "song"})).unwrap_err();
+    assert!(err.to_string().contains("events"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn sub_wheel_pitch_pulse_does_not_fail_event_limit() {
+    let dir = folder("sub-wheel-pitch");
+    let path = dir.join("song.mid").to_str().unwrap().to_string();
+    let mut s = Session::default();
+    let ch = run(&mut s, "channel.add", json!({"kind": "wavetable", "name": "Flat"}))["channel"].as_u64().unwrap() as usize;
+    run(&mut s, "note.add", json!({"channel": ch, "start": 0, "key": 60, "len": 96}));
+    run(&mut s, "playlist.addClip", json!({"start": 0, "len": 96}));
+    let p = s.edit();
+    let id = p.channels[ch].id;
+    let index = p.automation.len();
+    // Alternates between 0.5 and 0.500001 (both quantize to wheel 0 at range 2) more times than MAX_EVENTS.
+    p.automation.push(AutomationClip {
+        name: "Tiny pitch".into(),
+        target: Target::ChannelPitch { channel: id },
+        points: vec![AutoPoint { mode: CurveMode::Pulse, steps: 64, ..AutoPoint::at(0, 0.5) }, AutoPoint::at(128, 0.500001)],
+        ..AutomationClip::default()
+    });
+    let count = (midi::MAX_EVENTS / 128) + 2;
+    for i in 0..count {
+        p.clips.push(clip(1, i as u32 * 128, 128, ClipSource::Automation { index }));
+    }
+    run(&mut s, "file.exportMidi", json!({"path": path, "what": "song"}));
+    let smf = midi::read(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(track_events(&smf.tracks[0], What::Bend).is_empty());
+    assert!(track_events(&smf.tracks[0], What::Control(DATA_ENTRY)).is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn multi_track_controller_export_enforces_combined_event_budget() {
+    let dir = folder("combined-budget");
+    let path = dir.join("existing.mid");
+    std::fs::write(&path, b"existing").unwrap();
+    let mut s = Session::default();
+    let c1 = run(&mut s, "channel.add", json!({"kind": "wavetable", "name": "C1"}))["channel"].as_u64().unwrap() as usize;
+    let c2 = run(&mut s, "channel.add", json!({"kind": "wavetable", "name": "C2"}))["channel"].as_u64().unwrap() as usize;
+    run(&mut s, "note.add", json!({"channel": c1, "start": 0, "key": 60, "len": 96}));
+    run(&mut s, "note.add", json!({"channel": c2, "start": 0, "key": 64, "len": 96}));
+    run(&mut s, "playlist.addClip", json!({"start": 0, "len": 96}));
+    let p = s.edit();
+    let span = MAX_POINTS as u32;
+    // Each channel emits ~1.06M events (fits alone under MAX_EVENTS = 2.097M); together they exceed it.
+    let clips_per_channel = (midi::MAX_EVENTS / 2 / MAX_POINTS) + 2;
+    for (track, ch) in [(1, c1), (2, c2)] {
+        let id = p.channels[ch].id;
+        let points: Vec<AutoPoint> = (0..MAX_POINTS).map(|i| AutoPoint { mode: CurveMode::Hold, ..AutoPoint::at(i as u32, (i % 2) as f32) }).collect();
+        let index = p.automation.len();
+        p.automation.push(AutomationClip { name: "Dense".into(), target: Target::ChannelVolume { channel: id }, points, ..AutomationClip::default() });
+        for i in 0..clips_per_channel {
+            p.clips.push(clip(track, i as u32 * span, span, ClipSource::Automation { index }));
+        }
     }
     let err = s.execute("file.exportMidi", &json!({"path": path, "what": "song"})).unwrap_err();
     assert!(err.to_string().contains("events"), "{err}");

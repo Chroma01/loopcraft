@@ -1977,14 +1977,14 @@ fn event_limit_err() -> Error {
     Error::BadParam(format!("MIDI export exceeds the limit of {} events", midi::MAX_EVENTS))
 }
 
-fn visit_target(
+fn visit_target<E>(
     project: &Project,
     target: &Target,
     horizon: u32,
     fallback: f32,
     map: impl Fn(f32) -> f32,
-    mut emit: impl FnMut(u32, f32) -> Result<()>,
-) -> Result<()> {
+    mut emit: impl FnMut(u32, f32) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
     let mut last_tick: Option<u32> = None;
     for run in loopcraft_audio::automation_runs(project, target, 0.0, f64::from(horizon)) {
         let grid = run.placement.and_then(|(clip, auto)| {
@@ -2007,92 +2007,133 @@ fn visit_target(
     Ok(())
 }
 
-fn sample_cc_lane(project: &Project, target: &Target, horizon: u32, fallback: f32, budget: usize, quantize: impl Fn(f32) -> i16) -> Result<Vec<(u32, i16)>> {
-    let mut out = Vec::new();
-    let mut last: Option<i16> = None;
-    visit_target(
-        project,
-        target,
-        horizon,
-        fallback,
-        |v| v,
-        |tick, value| {
-            let byte = quantize(value);
-            if last == Some(byte) {
-                return Ok(());
-            }
-            if out.len() >= budget {
-                return Err(event_limit_err());
-            }
-            last = Some(byte);
-            out.push((tick, byte));
-            Ok(())
-        },
-    )?;
-    Ok(out)
+struct CcSpec {
+    target: Target,
+    controller: u8,
+    fallback: f32,
+    pan: bool,
 }
 
-fn sample_pitch_lane(project: &Project, target: &Target, horizon: u32, stored: f32, has_clip: bool, budget: usize) -> Result<Option<(u8, Vec<(u32, i16)>)>> {
-    let pitch_scale = Scale::linear(-PITCH_RANGE, PITCH_RANGE);
-    let mut raw = Vec::new();
-    let mut max_abs = 0.0f32;
-    if has_clip {
-        let mut last_semi: Option<f32> = None;
+impl CcSpec {
+    fn quantize(&self, value: f32) -> i16 {
+        if self.pan { pan_byte(Scale::linear(-1.0, 1.0).units(value)) } else { cc_byte(value) }
+    }
+
+    fn static_byte(&self) -> i16 {
+        self.quantize(self.fallback)
+    }
+
+    fn visit<E>(&self, project: &Project, horizon: u32, mut emit: impl FnMut(u32, i16) -> std::result::Result<(), E>) -> std::result::Result<(), E> {
+        let mut last: Option<i16> = None;
         visit_target(
             project,
-            target,
+            &self.target,
+            horizon,
+            self.fallback,
+            |v| v,
+            |tick, value| {
+                let byte = self.quantize(value);
+                if last == Some(byte) {
+                    return Ok(());
+                }
+                last = Some(byte);
+                emit(tick, byte)
+            },
+        )
+    }
+}
+
+fn cc_spec_for(project: &Project, ch: &Channel, kind: u8) -> Option<CcSpec> {
+    match kind {
+        cc::VOLUME => Some(CcSpec { target: Target::ChannelVolume { channel: ch.id }, controller: cc::VOLUME, fallback: ch.volume, pan: false }),
+        cc::PAN => {
+            Some(CcSpec { target: Target::ChannelPan { channel: ch.id }, controller: cc::PAN, fallback: Scale::linear(-1.0, 1.0).level(ch.pan), pan: true })
+        }
+        cc::MODULATION => {
+            let param = modulation_param(ch.plugin.kind)?;
+            let target = Target::ChannelParam { channel: ch.id, param };
+            let scale = project.automation_scale(&target)?;
+            Some(CcSpec { target, controller: cc::MODULATION, fallback: scale.level(ch.plugin.get(param)), pan: false })
+        }
+        _ => None,
+    }
+}
+
+fn pitch_range_for(project: &Project, ch: &Channel, horizon: u32, end: Option<u32>) -> Option<u8> {
+    let target = Target::ChannelPitch { channel: ch.id };
+    let stored = if ch.pitch.is_finite() { ch.pitch.clamp(-PITCH_RANGE, PITCH_RANGE) } else { 0.0 };
+    let (mut min_semi, mut max_semi) = (0.0f32, 0.0f32);
+    let mut any = false;
+    if audible_end(project, &target, end).is_some() {
+        let pitch_scale = Scale::linear(-PITCH_RANGE, PITCH_RANGE);
+        let _: std::result::Result<(), std::convert::Infallible> = visit_target(
+            project,
+            &target,
+            horizon,
+            stored,
+            |v| pitch_scale.units(v),
+            |_, semi| {
+                let semi = if semi.is_finite() { semi.clamp(-PITCH_RANGE, PITCH_RANGE) } else { 0.0 };
+                if any {
+                    min_semi = min_semi.min(semi);
+                    max_semi = max_semi.max(semi);
+                } else {
+                    (min_semi, max_semi, any) = (semi, semi, true);
+                }
+                Ok(())
+            },
+        );
+    } else if stored != 0.0 {
+        (min_semi, max_semi, any) = (stored, stored, true);
+    }
+    if !any {
+        return None;
+    }
+    let max_abs = min_semi.abs().max(max_semi.abs());
+    if max_abs == 0.0 {
+        return None;
+    }
+    let range = max_abs.ceil().clamp(2.0, PITCH_RANGE) as u8;
+    (bend_value(min_semi, range) != 0 || bend_value(max_semi, range) != 0).then_some(range)
+}
+
+fn visit_quantized_pitch<E>(
+    project: &Project,
+    ch: &Channel,
+    horizon: u32,
+    end: Option<u32>,
+    range: u8,
+    mut emit: impl FnMut(u32, i16) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    let target = Target::ChannelPitch { channel: ch.id };
+    let stored = if ch.pitch.is_finite() { ch.pitch.clamp(-PITCH_RANGE, PITCH_RANGE) } else { 0.0 };
+    let mut last_wheel = 0i16;
+    if audible_end(project, &target, end).is_some() {
+        let pitch_scale = Scale::linear(-PITCH_RANGE, PITCH_RANGE);
+        visit_target(
+            project,
+            &target,
             horizon,
             stored,
             |v| pitch_scale.units(v),
             |tick, semi| {
                 let semi = if semi.is_finite() { semi.clamp(-PITCH_RANGE, PITCH_RANGE) } else { 0.0 };
-                max_abs = max_abs.max(semi.abs());
-                if last_semi != Some(semi) {
-                    if raw.len() > budget.saturating_add(1) {
-                        return Err(event_limit_err());
-                    }
-                    last_semi = Some(semi);
-                    raw.push((tick, semi));
+                let wheel = bend_value(semi, range);
+                if wheel != last_wheel {
+                    last_wheel = wheel;
+                    emit(tick, wheel)?;
                 }
                 Ok(())
             },
-        )?;
-    } else if stored != 0.0 {
-        max_abs = stored.abs();
-        raw.push((0, stored));
+        )
+    } else {
+        let wheel = bend_value(stored, range);
+        if wheel != last_wheel { emit(0, wheel) } else { Ok(()) }
     }
-    if max_abs == 0.0 {
-        return Ok(None);
-    }
-    let range = max_abs.ceil().clamp(2.0, PITCH_RANGE) as u8;
-    let rpn_count = if range > 2 { 6 } else { 0 };
-    if rpn_count > budget {
-        return Err(event_limit_err());
-    }
-    let mut wheel_events = Vec::new();
-    let mut last_wheel = 0i16;
-    for (tick, semi) in raw {
-        let wheel = bend_value(semi, range);
-        if wheel != last_wheel {
-            if rpn_count + wheel_events.len() >= budget {
-                return Err(event_limit_err());
-            }
-            last_wheel = wheel;
-            wheel_events.push((tick, wheel));
-        }
-    }
-    Ok(Some((range, wheel_events)))
-}
-
-struct TrackLanes {
-    vol: Option<Vec<(u32, i16)>>,
-    pan: Option<Vec<(u32, i16)>>,
-    modulation: Option<Vec<(u32, i16)>>,
-    pitch: Option<(u8, Vec<(u32, i16)>)>,
 }
 
 struct ChangeOut<'a> {
-    changes: Vec<midi::Change>,
+    changes: &'a mut Vec<midi::Change>,
     channel: u8,
     remaining: &'a mut usize,
 }
@@ -2107,7 +2148,7 @@ impl ChangeOut<'_> {
         Ok(())
     }
 
-    fn emit_pitch(&mut self, range: u8, wheel_events: &[(u32, i16)]) -> Result<()> {
+    fn emit_rpn_range(&mut self, range: u8) -> Result<()> {
         if range > 2 {
             for (ctrl, val) in
                 [(RPN, 0), (RPN_FINE, 0), (DATA_ENTRY, i16::from(range)), (DATA_ENTRY_FINE, 0), (RPN, i16::from(RPN_NULL)), (RPN_FINE, i16::from(RPN_NULL))]
@@ -2115,125 +2156,175 @@ impl ChangeOut<'_> {
                 self.push(0, What::Control(ctrl), val)?;
             }
         }
-        for &(tick, wheel) in wheel_events {
-            self.push(tick, What::Bend, wheel)?;
-        }
         Ok(())
     }
 }
 
-fn sample_track_lanes(project: &Project, ch: &Channel, horizon: u32, end: Option<u32>, budget: usize) -> Result<TrackLanes> {
-    let vol_target = Target::ChannelVolume { channel: ch.id };
-    let vol =
-        if audible_end(project, &vol_target, end).is_some() { Some(sample_cc_lane(project, &vol_target, horizon, ch.volume, budget, cc_byte)?) } else { None };
-
-    let pan_target = Target::ChannelPan { channel: ch.id };
-    let pan_scale = Scale::linear(-1.0, 1.0);
-    let pan = if audible_end(project, &pan_target, end).is_some() {
-        Some(sample_cc_lane(project, &pan_target, horizon, pan_scale.level(ch.pan), budget, |v| pan_byte(pan_scale.units(v)))?)
-    } else {
-        None
-    };
-
-    let modulation = match modulation_param(ch.plugin.kind) {
-        Some(param) => {
-            let mod_target = Target::ChannelParam { channel: ch.id, param };
-            match (audible_end(project, &mod_target, end), project.automation_scale(&mod_target)) {
-                (Some(_), Some(scale)) => Some(sample_cc_lane(project, &mod_target, horizon, scale.level(ch.plugin.get(param)), budget, cc_byte)?),
-                _ => None,
-            }
-        }
-        None => None,
-    };
-
-    let pitch_target = Target::ChannelPitch { channel: ch.id };
-    let stored = if ch.pitch.is_finite() { ch.pitch.clamp(-PITCH_RANGE, PITCH_RANGE) } else { 0.0 };
-    let has_pitch_clip = audible_end(project, &pitch_target, end).is_some();
-    let pitch = sample_pitch_lane(project, &pitch_target, horizon, stored, has_pitch_clip, budget)?;
-
-    Ok(TrackLanes { vol, pan, modulation, pitch })
+fn push_static_cc(track: &mut Vec<midi::Change>, on: u8, remaining: &mut usize, spec: &CcSpec) -> Result<()> {
+    ChangeOut { changes: track, channel: on, remaining }.push(0, What::Control(spec.controller), spec.static_byte())
 }
 
-fn resolve_shared_lane<T: PartialEq>(
+fn matches_reference(reference: &[(u32, i16)], cursor: &mut usize, tick: u32, val: i16) -> std::result::Result<(), ()> {
+    if reference.get(*cursor).copied() != Some((tick, val)) {
+        return Err(());
+    }
+    *cursor += 1;
+    Ok(())
+}
+
+struct SharedCtx<'a> {
+    project: &'a Project,
+    exported: &'a [(&'a Channel, Vec<midi::Note>, u8)],
+    horizon: u32,
+    first_note: u32,
+    end: Option<u32>,
+}
+
+fn emit_shared_cc_group(
+    ctx: &SharedCtx<'_>,
     group: &[usize],
-    lanes: &mut [TrackLanes],
-    get: impl Fn(&TrackLanes) -> &Option<T>,
-    get_mut: impl Fn(&mut TrackLanes) -> &mut Option<T>,
+    controller: u8,
+    track_changes: &mut [Vec<midi::Change>],
+    remaining: &mut usize,
     r: &mut Report,
-    what: &'static str,
-) -> bool {
-    let present = group.iter().filter(|&&i| lanes.get(i).is_some_and(|l| get(l).is_some())).count();
-    if present == 0 {
-        return false;
+) -> Result<bool> {
+    let SharedCtx { project, exported, horizon, first_note, end } = *ctx;
+    let required = controller != cc::MODULATION;
+    let specs: Vec<(usize, Option<CcSpec>)> =
+        group.iter().map(|&idx| (idx, exported.get(idx).and_then(|(ch, _, _)| cc_spec_for(project, ch, controller)))).collect();
+    let active = specs.iter().filter(|(_, spec)| spec.as_ref().is_some_and(|s| audible_end(project, &s.target, end).is_some())).count();
+    let emit_all_static = |track_changes: &mut [Vec<midi::Change>], remaining: &mut usize| -> Result<()> {
+        if required {
+            for &(idx, ref spec) in &specs {
+                if let (Some(spec), Some(changes), Some((_, _, on))) = (spec, track_changes.get_mut(idx), exported.get(idx)) {
+                    push_static_cc(changes, *on, remaining, spec)?;
+                }
+            }
+        }
+        Ok(())
+    };
+    if active == 0 {
+        emit_all_static(track_changes, remaining)?;
+        return Ok(false);
     }
-    let first_val = group.first().and_then(|&i| lanes.get(i)).and_then(|l| get(l).as_ref());
-    let all_agree =
-        present == group.len() && first_val.is_some_and(|first| group.iter().skip(1).all(|&i| lanes.get(i).and_then(|l| get(l).as_ref()) == Some(first)));
-    if all_agree {
-        return false;
+    if active < group.len() {
+        r.lost("controller curves on a shared MIDI channel", active);
+        emit_all_static(track_changes, remaining)?;
+        return Ok(true);
     }
-    for &i in group {
-        if let Some(lane) = lanes.get_mut(i)
-            && get_mut(lane).take().is_some()
-        {
-            r.lost(what, 1);
+    let Some((_, Some(first_spec))) = specs.first() else {
+        return Ok(false);
+    };
+    let mut reference = Vec::new();
+    let budget = *remaining;
+    first_spec.visit(project, horizon, |tick, byte| {
+        if reference.len() >= budget {
+            return Err(event_limit_err());
+        }
+        reference.push((tick, byte));
+        Ok(())
+    })?;
+    let mut agrees = true;
+    for (_, spec) in specs.iter().skip(1) {
+        let Some(spec) = spec else {
+            agrees = false;
+            break;
+        };
+        let mut cursor = 0usize;
+        if spec.visit(project, horizon, |tick, byte| matches_reference(&reference, &mut cursor, tick, byte)).is_err() || cursor != reference.len() {
+            agrees = false;
+            break;
         }
     }
-    true
+    if !agrees {
+        drop(reference);
+        r.lost("controller curves on a shared MIDI channel", group.len());
+        emit_all_static(track_changes, remaining)?;
+        return Ok(true);
+    }
+    if let (Some(&(first_idx, _)), Some((_, _, on))) = (specs.first(), specs.first().and_then(|&(i, _)| exported.get(i)))
+        && let Some(changes) = track_changes.get_mut(first_idx)
+    {
+        let mut out = ChangeOut { changes, channel: *on, remaining };
+        for &(tick, val) in &reference {
+            out.push(tick, What::Control(controller), val)?;
+        }
+    }
+    if let Some((setup_tick, setup_val)) = reference.iter().rev().find(|&&(t, _)| t <= first_note).copied().or_else(|| reference.first().copied()) {
+        for &(idx, _) in specs.iter().skip(1) {
+            if let (Some(changes), Some((_, _, on))) = (track_changes.get_mut(idx), exported.get(idx)) {
+                ChangeOut { changes, channel: *on, remaining }.push(setup_tick, What::Control(controller), setup_val)?;
+            }
+        }
+    }
+    Ok(false)
 }
 
-fn emit_track_changes(ch: &Channel, on: u8, song: bool, lanes: &TrackLanes, emit_shared_tail: bool, remaining: &mut usize) -> Result<Vec<midi::Change>> {
-    let mut out = ChangeOut { changes: Vec::new(), channel: on, remaining };
-    if let Some(program) = program_of(ch.plugin.kind) {
-        out.push(0, What::Program, i16::from(program))?;
+fn emit_shared_pitch_group(
+    ctx: &SharedCtx<'_>,
+    group: &[usize],
+    track_changes: &mut [Vec<midi::Change>],
+    remaining: &mut usize,
+    r: &mut Report,
+) -> Result<bool> {
+    let SharedCtx { project, exported, horizon, end, .. } = *ctx;
+    let ranges: Vec<(usize, Option<u8>)> =
+        group.iter().map(|&idx| (idx, exported.get(idx).and_then(|(ch, _, _)| pitch_range_for(project, ch, horizon, end)))).collect();
+    let active = ranges.iter().filter(|(_, range)| range.is_some()).count();
+    if active == 0 {
+        return Ok(false);
     }
-    if !song {
-        out.push(0, What::Control(cc::VOLUME), cc_byte(ch.volume))?;
-        out.push(0, What::Control(cc::PAN), pan_byte(ch.pan))?;
-        return Ok(out.changes);
+    let Some(&(first_idx, Some(range))) = ranges.first() else {
+        r.lost("pitch bends on a shared MIDI channel", active);
+        return Ok(true);
+    };
+    if active < group.len() || ranges.iter().skip(1).any(|&(_, other)| other != Some(range)) {
+        r.lost("pitch bends on a shared MIDI channel", active);
+        return Ok(true);
     }
-
-    match &lanes.vol {
-        Some(vol) => {
-            if let Some(&(tick, val)) = vol.first() {
-                out.push(tick, What::Control(cc::VOLUME), val)?;
-            }
-            if emit_shared_tail {
-                for &(tick, val) in vol.iter().skip(1) {
-                    out.push(tick, What::Control(cc::VOLUME), val)?;
-                }
-            }
+    let Some((first_ch, _, first_on)) = exported.get(first_idx) else {
+        return Ok(false);
+    };
+    let rpn_count = if range > 2 { 6 } else { 0 };
+    if rpn_count > *remaining {
+        return Err(event_limit_err());
+    }
+    let budget = remaining.saturating_sub(rpn_count);
+    let mut reference = Vec::new();
+    visit_quantized_pitch(project, first_ch, horizon, end, range, |tick, wheel| {
+        if reference.len() >= budget {
+            return Err(event_limit_err());
         }
-        None => out.push(0, What::Control(cc::VOLUME), cc_byte(ch.volume))?,
-    }
-
-    match &lanes.pan {
-        Some(pan) => {
-            if let Some(&(tick, val)) = pan.first() {
-                out.push(tick, What::Control(cc::PAN), val)?;
-            }
-            if emit_shared_tail {
-                for &(tick, val) in pan.iter().skip(1) {
-                    out.push(tick, What::Control(cc::PAN), val)?;
-                }
-            }
-        }
-        None => out.push(0, What::Control(cc::PAN), pan_byte(ch.pan))?,
-    }
-
-    if emit_shared_tail {
-        if let Some(modulation) = &lanes.modulation {
-            for &(tick, val) in modulation {
-                out.push(tick, What::Control(cc::MODULATION), val)?;
-            }
-        }
-        if let Some((range, wheel_events)) = &lanes.pitch {
-            out.emit_pitch(*range, wheel_events)?;
+        reference.push((tick, wheel));
+        Ok(())
+    })?;
+    let mut agrees = true;
+    for &(idx, _) in ranges.iter().skip(1) {
+        let Some((ch, _, _)) = exported.get(idx) else {
+            agrees = false;
+            break;
+        };
+        let mut cursor = 0usize;
+        if visit_quantized_pitch(project, ch, horizon, end, range, |tick, wheel| matches_reference(&reference, &mut cursor, tick, wheel)).is_err()
+            || cursor != reference.len()
+        {
+            agrees = false;
+            break;
         }
     }
-
-    out.changes.sort_by_key(|c| c.tick);
-    Ok(out.changes)
+    if !agrees {
+        drop(reference);
+        r.lost("pitch bends on a shared MIDI channel", group.len());
+        return Ok(true);
+    }
+    if let Some(changes) = track_changes.get_mut(first_idx) {
+        let mut out = ChangeOut { changes, channel: *first_on, remaining };
+        out.emit_rpn_range(range)?;
+        for &(tick, wheel) in &reference {
+            out.push(tick, What::Bend, wheel)?;
+        }
+    }
+    Ok(false)
 }
 
 /// The file of the song (or of pattern `pattern`, or of its channel `only`): see the module documentation for what is in it.
@@ -2427,6 +2518,10 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
             }
         }
     }
+    // A pattern is in the project's own signature; the song has every change of it, which is no marker of the file's.
+    let bars = project.bars();
+    let sections: Vec<_> = if song { bars.sections().collect() } else { vec![&bars.base] };
+    let max_signature = if song { sections.last().map_or(0, |s| s.tick.min(MAX_TICK)) } else { 0 };
     let exported: Vec<(&Channel, Vec<midi::Note>, u8)> = project
         .channels
         .iter()
@@ -2459,19 +2554,23 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
     let max_tempo = tempos.last().map_or(0, |t| t.tick.min(MAX_TICK));
     let song_horizon = match end {
         Some(e) => e.min(MAX_TICK),
-        None => song_end.max(max_clip_end).max(max_marker).max(max_tempo),
+        None => song_end.max(max_clip_end).max(max_marker).max(max_tempo).max(max_signature),
     };
     let mut remaining = midi::MAX_EVENTS.saturating_sub(total_notes);
-    let mut lanes: Vec<TrackLanes> = Vec::with_capacity(exported.len());
-    for (ch, _, _) in &exported {
-        if song {
-            lanes.push(sample_track_lanes(project, ch, song_horizon, end, remaining)?);
-        } else {
-            lanes.push(TrackLanes { vol: None, pan: None, modulation: None, pitch: None });
+    let mut track_changes: Vec<Vec<midi::Change>> = vec![Vec::new(); exported.len()];
+    if !song {
+        for (idx, (ch, _, on)) in exported.iter().enumerate() {
+            if let Some(changes) = track_changes.get_mut(idx) {
+                let mut out = ChangeOut { changes, channel: *on, remaining: &mut remaining };
+                if let Some(program) = program_of(ch.plugin.kind) {
+                    out.push(0, What::Program, i16::from(program))?;
+                }
+                out.push(0, What::Control(cc::VOLUME), cc_byte(ch.volume))?;
+                out.push(0, What::Control(cc::PAN), pan_byte(ch.pan))?;
+            }
         }
-    }
-    let mut by_channel: [Vec<usize>; 16] = std::array::from_fn(|_| Vec::new());
-    if song {
+    } else {
+        let mut by_channel: [Vec<usize>; 16] = std::array::from_fn(|_| Vec::new());
         for (i, (_, _, on)) in exported.iter().enumerate() {
             if let Some(group) = by_channel.get_mut(usize::from(*on & 15)) {
                 group.push(i);
@@ -2479,33 +2578,58 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
         }
         let mut shared_conflict = false;
         for group in &by_channel {
-            if group.len() <= 1 {
+            if group.is_empty() {
                 continue;
             }
-            shared_conflict |= resolve_shared_lane(group, &mut lanes, |l| &l.vol, |l| &mut l.vol, r, "controller curves on a shared MIDI channel");
-            shared_conflict |= resolve_shared_lane(group, &mut lanes, |l| &l.pan, |l| &mut l.pan, r, "controller curves on a shared MIDI channel");
-            shared_conflict |=
-                resolve_shared_lane(group, &mut lanes, |l| &l.modulation, |l| &mut l.modulation, r, "controller curves on a shared MIDI channel");
-            shared_conflict |= resolve_shared_lane(group, &mut lanes, |l| &l.pitch, |l| &mut l.pitch, r, "pitch bends on a shared MIDI channel");
+            for &idx in group {
+                if let (Some((ch, _, on)), Some(changes)) = (exported.get(idx), track_changes.get_mut(idx))
+                    && let Some(program) = program_of(ch.plugin.kind)
+                {
+                    ChangeOut { changes, channel: *on, remaining: &mut remaining }.push(0, What::Program, i16::from(program))?;
+                }
+            }
+            if let [idx] = group.as_slice() {
+                let (Some((ch, _, on)), Some(changes)) = (exported.get(*idx), track_changes.get_mut(*idx)) else {
+                    continue;
+                };
+                let mut out = ChangeOut { changes, channel: *on, remaining: &mut remaining };
+                for controller in [cc::VOLUME, cc::PAN, cc::MODULATION] {
+                    if let Some(spec) = cc_spec_for(project, ch, controller) {
+                        if audible_end(project, &spec.target, end).is_some() {
+                            spec.visit(project, song_horizon, |tick, byte| out.push(tick, What::Control(controller), byte))?;
+                        } else if controller != cc::MODULATION {
+                            out.push(0, What::Control(controller), spec.static_byte())?;
+                        }
+                    }
+                }
+                if let Some(range) = pitch_range_for(project, ch, song_horizon, end) {
+                    out.emit_rpn_range(range)?;
+                    visit_quantized_pitch(project, ch, song_horizon, end, range, |tick, wheel| out.push(tick, What::Bend, wheel))?;
+                }
+                out.changes.sort_by_key(|c| c.tick);
+            } else {
+                let first_note = group.iter().filter_map(|&idx| exported.get(idx)?.1.first().map(|n| n.start)).min().unwrap_or(0);
+                let ctx = SharedCtx { project, exported: &exported, horizon: song_horizon, first_note, end };
+                for controller in [cc::VOLUME, cc::PAN, cc::MODULATION] {
+                    shared_conflict |= emit_shared_cc_group(&ctx, group, controller, &mut track_changes, &mut remaining, r)?;
+                }
+                shared_conflict |= emit_shared_pitch_group(&ctx, group, &mut track_changes, &mut remaining, r)?;
+                for &idx in group {
+                    if let Some(changes) = track_changes.get_mut(idx) {
+                        changes.sort_by_key(|c| c.tick);
+                    }
+                }
+            }
         }
         if shared_conflict {
             r.warn("some exported channels share a MIDI channel; differing controller or pitch curves were omitted".into());
         }
     }
-    let mut seen_channel = [false; 16];
-    let mut tracks = Vec::with_capacity(exported.len());
-    for ((ch, notes, on), lane) in exported.into_iter().zip(lanes) {
-        let slot = usize::from(on & 15);
-        let emit_shared_tail = !song || seen_channel.get(slot).copied().is_some_and(|seen| !seen);
-        if let Some(seen) = seen_channel.get_mut(slot) {
-            *seen = true;
-        }
-        let changes = emit_track_changes(ch, on, song, &lane, emit_shared_tail, &mut remaining)?;
-        tracks.push(midi::Track { name: ch.name.clone(), notes, changes, ..midi::Track::default() });
-    }
-    // A pattern is in the project's own signature; the song has every change of it, which is no marker of the file's.
-    let bars = project.bars();
-    let sections: Vec<_> = if song { bars.sections().collect() } else { vec![&bars.base] };
+    let tracks = exported
+        .into_iter()
+        .zip(track_changes)
+        .map(|((ch, notes, _), changes)| midi::Track { name: ch.name.clone(), notes, changes, ..midi::Track::default() })
+        .collect();
     let time_signatures = sections.into_iter().map(|s| midi::TimeSignature { tick: s.tick, beats: s.beats as u8, unit: s.unit });
     let markers =
         project.markers.iter().filter(|m| song && m.kind != MarkerKind::Signature).map(|m| midi::Marker { tick: m.tick, name: m.name.clone() }).collect();
