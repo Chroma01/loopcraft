@@ -179,6 +179,7 @@ fn folders(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if let Some(remove) = crate::commands::text(p, "remove") {
+        may_look(s)?;
         folders.retain(|f| f != remove);
     }
     crate::bounce::sub(s, "options.set", &json!({"plugin_folders": folders}))?;

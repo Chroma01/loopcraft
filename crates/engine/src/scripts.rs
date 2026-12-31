@@ -53,7 +53,7 @@ pub const COMMANDS: &[Command] = &[
         stop,
     ),
     cmd("script.save", "Save script", "", "", "name, text? (what was typed or recorded last when omitted)", save),
-    cmd("script.list", "List scripts", "", "", "", |_, _| Ok(json!({"folder": folder().ok(), "scripts": names()}))),
+    cmd("script.list", "List scripts", "", "", "", |s, _| Ok(json!({"folder": folder().ok(), "scripts": names(s)}))),
     cmd("view.scriptOutput", "Script output", "View/Script output", "", "open? (toggles when omitted), clear?", output),
 ];
 
@@ -453,6 +453,7 @@ fn source(s: &Session, p: &Value) -> Result<String> {
         (None, Some(path), _) => PathBuf::from(path),
         (None, None, Some(name)) => {
             let path = file(name)?;
+            s.may_read(&path)?;
             if !path.is_file() {
                 return Err(Error::NotFound(format!("you have no script called '{}' (see script.list)", name.trim())));
             }
@@ -734,8 +735,8 @@ pub struct Listing {
 /// could not be opened just now (one that is not there holds none). An entry that cannot be
 /// looked at is told apart from the rest: one whose file is not there (a link to nothing, a file
 /// deleted meanwhile) is no script, any other trouble leaves it unsure. Either way the others are
-/// listed.
-pub fn scan() -> Option<Listing> {
+/// listed. One that `may_look` keeps from is taken at its name.
+pub(crate) fn scan(may_look: impl Fn(&std::path::Path) -> bool) -> Option<Listing> {
     let folder = folder().ok()?;
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
@@ -754,6 +755,10 @@ pub fn scan() -> Option<Listing> {
             continue;
         }
         let Some(name) = path.file_stem().and_then(|stem| stem.to_str()).filter(|name| userpresets::file_name(name, "").is_ok()) else { continue };
+        if !may_look(&path) {
+            listing.names.insert(name.to_string());
+            continue;
+        }
         match std::fs::metadata(&path) {
             Ok(meta) if meta.is_file() => listing.names.insert(name.to_string()),
             Ok(_) => false,
@@ -766,8 +771,8 @@ pub fn scan() -> Option<Listing> {
 
 /// Every one of the user's scripts that is surely there, by its name as its file spells it,
 /// however many there are; `None` when the folder could not be opened just now (see [`scan`]).
-pub fn all_names() -> Option<BTreeSet<String>> {
-    scan().map(|listing| listing.names)
+pub fn all_names(s: &Session) -> Option<BTreeSet<String>> {
+    scan(|path| s.may_read(path).is_ok()).map(|listing| listing.names)
 }
 
 /// Whether the user's script `name` is known to be gone, `listing` being [`scan`]'s: the name is
@@ -782,11 +787,11 @@ pub(crate) fn gone(name: &str, listing: Option<&Listing>) -> bool {
 }
 
 /// The user's scripts, by name.
-pub fn names() -> Vec<String> {
+pub fn names(s: &Session) -> Vec<String> {
     let Ok(folder) = folder() else { return Vec::new() };
     let files = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path());
     let mut names: Vec<String> = files
-        .filter(|path| path.extension().is_some_and(|ext| ext == EXTENSION) && path.is_file())
+        .filter(|path| path.extension().is_some_and(|ext| ext == EXTENSION) && !s.is_gone(path))
         .filter_map(|path| Some(path.file_stem()?.to_str()?.to_string()))
         .filter(|name| userpresets::file_name(name, "").is_ok())
         .take(MAX_LISTED)

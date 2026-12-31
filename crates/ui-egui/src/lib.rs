@@ -611,7 +611,7 @@ impl LoopcraftApp {
         let platform = Platform::current();
         let prefs = prefs::stored();
         let mut scripts = scripts::Listed::default();
-        scripts.refresh(false, 0.0);
+        scripts.refresh(&session, false, 0.0);
         let generation = 1;
         let (keymap, catalog, status) = command_tables(catalog_defs(scripts.names(), platform), generation, &prefs, platform);
         let desk = dock::Desk::from_view(&session.view);
@@ -863,7 +863,7 @@ impl LoopcraftApp {
             // them as it is handed over. The scripts are listed again when they may have changed
             // ([`scripts::Listed::refresh`]), so a script given its first shortcut is a command the
             // keymap knows.
-            if self.scripts.refresh(self.session.view.settings == Some(prefs::Tab::Keyboard), self.now) {
+            if self.scripts.refresh(&self.session, self.session.view.settings == Some(prefs::Tab::Keyboard), self.now) {
                 self.list_commands(&prefs, platform);
             }
             self.keymap.set_overrides(shortcut_overrides(&prefs, platform));

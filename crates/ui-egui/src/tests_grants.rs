@@ -238,6 +238,14 @@ fn only_the_user_chooses_the_backup_folder() {
         let expected = set.map_or(String::new(), |folder| folder.to_str().unwrap().to_owned());
         assert_eq!(rig.borrow().app().session.prefs().workspace.backup_folder, expected, "{}", rig.borrow().app().status);
     }
+    // The window lists what is there for the user alone.
+    std::fs::write(outside.join("song 2023-11-14 22-16-20.loopproj"), "").unwrap();
+    for held in [true, false] {
+        let grants = held.then(|| Roots::new(std::slice::from_ref(&inside), &[]).unwrap());
+        rig.borrow_mut().h.state_mut().session.hold_to(grants);
+        rig.borrow_mut().frames(80);
+        assert_eq!(rig.borrow().has("files.backup0"), !held);
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 

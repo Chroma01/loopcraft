@@ -36,7 +36,7 @@ pub const COMMANDS: &[Command] = &[
         // wrote it, or was done with it and could not remove it.
         (s.autosaved, s.copy) = (None, None);
         s.stale_copies.retain(|stale| stale.path != copy.path);
-        let mut warnings = s.replace_project(project, None);
+        let mut warnings = s.replace_project(project, None)?;
         // Recovered work has never been saved anywhere the user chose.
         s.dirty = true;
         // It gets a copy of this session's own: another window may be recovering the same work.
@@ -278,9 +278,9 @@ impl Session {
 
     /// Opens the `project` of a recovery copy that the user chose as a file: untitled, and unsaved as
     /// once it is recovered. The copy can be this session's own, which so goes only after there is another.
-    pub(crate) fn open_recovery_file(&mut self, project: Project) -> Vec<String> {
+    pub(crate) fn open_recovery_file(&mut self, project: Project) -> Result<Vec<String>> {
         let own = self.copy.take();
-        let mut warnings = self.replace_project(project, None);
+        let mut warnings = self.replace_project(project, None)?;
         self.dirty = true;
         match (self.write_copy(), own) {
             (Ok(_), own) => own.into_iter().for_each(|own| self.remove_copy(own)),
@@ -289,7 +289,7 @@ impl Session {
                 warnings.push(format!("The opened work has no new recovery copy yet: {e}"));
             }
         }
-        warnings
+        Ok(warnings)
     }
 
     fn remove_copy(&mut self, copy: RecoveryCopy) {

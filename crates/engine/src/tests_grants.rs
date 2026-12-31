@@ -482,6 +482,7 @@ fn a_path_outside_the_roots_is_refused_whatever_is_there() {
     }
     let recovery = dir.join("autosave.loopproj");
     let mut s = session(&outside);
+    run(&mut s, "file.saveAsTemplate", json!({"name": "mine"}));
     s.hold_to(Some(Roots::new(std::slice::from_ref(&inside), std::slice::from_ref(&inside)).unwrap()));
     let mut refused = |command: &str, params: Value| {
         let refused = s.execute(command, &params).unwrap_err().to_string();
@@ -493,7 +494,120 @@ fn a_path_outside_the_roots_is_refused_whatever_is_there() {
         }
     }
     refused("audio.batch", json!({"folder": outside, "out": outside.join("../outside"), "ops": ["normalize"]}));
+    refused("file.restoreBackup", json!({"name": "none 2023-11-14 22-16-20.loopproj"}));
+    refused("script.run", json!({"name": "none"}));
+    refused("file.backups", json!({}));
+    refused("file.saveAsTemplate", json!({"name": "mine"}));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A folder that may be read can hold links to elsewhere: what they lead to is not looked at.
+#[cfg(unix)]
+#[test]
+fn a_link_out_of_the_read_root_is_left_out_of_what_a_command_finds() {
+    let dir = autosave::data_dir().unwrap();
+    let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+    for folder in [&inside, &outside.join("deeper")] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    for file in [inside.join("near.wav"), outside.join("far.wav"), outside.join("deeper/deep.wav")] {
+        std::fs::write(file, wav(0.5)).unwrap();
+    }
+    for (link, to) in [("far.wav", "far.wav"), ("folder", "deeper"), ("gone.wav", "gone.wav"), ("folder.wav", "deeper")] {
+        std::os::unix::fs::symlink(outside.join(to), inside.join(link)).unwrap();
+    }
+    let mut s = Session::default();
+    s.jobs.sliced = true;
+    let kit = run(&mut s, "channel.add", json!({"kind": "drum-pads"}))["channel"].clone();
+    run(&mut s, "browser.addFolder", json!({"path": inside}));
+    for held in [true, false] {
+        s.hold_to(held.then(|| Roots::new(std::slice::from_ref(&inside), std::slice::from_ref(&inside)).unwrap()));
+        let names = |found: &Value| -> Vec<String> {
+            let mut names: Vec<_> = found.as_array().unwrap().iter().map(|entry| entry["name"].as_str().unwrap().to_owned()).collect();
+            names.sort();
+            names
+        };
+        let listed = names(&run(&mut s, "browser.list", json!({"path": inside}))["entries"]);
+        assert_eq!(listed, if held { vec!["near.wav"] } else { vec!["far.wav", "folder", "folder.wav", "gone.wav", "near.wav"] });
+        let found = names(&run(&mut s, "browser.search", json!({"query": ".wav"}))["matches"]);
+        assert_eq!(found, if held { vec!["near.wav"] } else { vec!["deep.wav", "far.wav", "gone.wav", "near.wav"] });
+        let out = dir.join(format!("inside/out {held}"));
+        assert_eq!(run(&mut s, "audio.batch", json!({"folder": inside, "out": out, "ops": ["normalize"]}))["count"], if held { 1 } else { 2 });
+        std::fs::remove_dir_all(out).unwrap();
+        assert_eq!(run(&mut s, "pads.fromFolder", json!({"channel": kit, "path": inside}))["pads"], if held { 1 } else { 2 });
+    }
+    // A script that is a link to one that may not be read is taken at its name.
+    let scripts = dir.join("scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::os::unix::fs::symlink(outside.join("gone"), scripts.join("Gone.loopscript")).unwrap();
+    for (held, listed) in [(true, json!(["Gone"])), (false, json!([]))] {
+        s.hold_to(held.then(|| Roots::new(std::slice::from_ref(&scripts), &[]).unwrap()));
+        assert_eq!(run(&mut s, "script.list", json!({}))["scripts"], listed);
+        assert_eq!(s.execute("options.shortcut", &json!({"script": "Gone", "shortcut": "Alt+G"})).is_ok(), held);
+        assert_eq!(run(&mut s, "options.set", json!({"script_shortcuts": {"Gone": "Alt+K"}}))["script_shortcuts"]["Gone"].is_null(), !held);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// They act for the user later: the newest recent project opens at the next start, held to nothing,
+/// and a save makes and removes backups.
+#[test]
+fn only_the_user_chooses_what_the_next_start_opens_and_where_backups_go() {
+    let dir = autosave::data_dir().unwrap();
+    let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+    let grants = || Roots::new(std::slice::from_ref(&inside), std::slice::from_ref(&inside)).unwrap();
+    let (mine, other, gone) = (outside.join("mine.loopproj"), inside.join("other.loopproj"), inside.join("gone.loopproj"));
+    let theirs = [
+        ("backup_folder", json!(inside)),
+        ("backups_keep", json!(1)),
+        ("plugin_folders", json!([inside])),
+        ("recent_projects", json!([other, mine])),
+        ("reopen_last", json!(false)),
+    ];
+    // Whether an agent may run it, and whether it changes one of these for the user.
+    let mut commands: Vec<(&str, Value, bool, bool)> = theirs.iter().map(|(key, value)| ("options.set", json!({*key: value}), false, true)).collect();
+    commands.extend([
+        ("options.set", json!({"reopen_last": true, "metronome": true}), true, false),
+        ("options.metronome", json!({"on": true}), true, false),
+        ("options.reset", json!({}), false, true),
+        ("file.recent", json!({}), true, false),
+        ("file.recent", json!({"clear": true}), false, true),
+        ("file.recent", json!({"index": 0}), false, false),
+        ("file.recent", json!({"index": 2}), true, true),
+        ("file.save", json!({"path": inside.join("new.loopproj")}), true, true),
+        ("file.open", json!({"path": other}), true, true),
+    ]);
+    for (command, params, allowed, changes) in commands {
+        for held in [true, false] {
+            let case = format!("{command} {params}, held: {held}");
+            std::fs::create_dir_all(&inside).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            let mut s = Session { keep_recent: true, ..Session::default() };
+            for path in [&other, &gone, &mine] {
+                run(&mut s, "file.save", json!({"path": path}));
+            }
+            std::fs::remove_file(&gone).unwrap();
+            run(&mut s, "options.set", json!({"reopen_last": true, "backups_keep": 5, "backup_folder": outside}));
+            let kept = |s: &Session| theirs.each_ref().map(|(key, _)| json!(s.prefs())[*key].clone());
+            let before = kept(&s);
+            s.hold_to(held.then(grants));
+            assert_eq!(s.execute(command, &params).is_ok(), allowed || !held, "{case}");
+            assert_eq!(kept(&s) != before, changes && !held, "{case}");
+            // One that is gone is taken off the list for the user alone, who is told.
+            assert!(s.execute("file.recent", &json!({"index": 1})).is_err() || changes && !held, "{case}");
+            if held {
+                assert_eq!((kept(&s), crate::prefs::reopen().as_deref()), (before, mine.to_str()), "{case}");
+                let recent = run(&mut s, "file.recent", json!({}));
+                let there: Vec<_> = recent["recent"].as_array().unwrap().iter().map(|recent| recent["exists"].clone()).collect();
+                assert_eq!(there, [Value::Null, json!(false), json!(true)], "{case}");
+            }
+            s.hold_to(None);
+            run(&mut s, "options.reset", json!({}));
+            run(&mut s, "file.recent", json!({"clear": true}));
+            drop(s);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
 }
 
 /// A save keeps what it replaces as a backup, which an agent that may only write the file could then

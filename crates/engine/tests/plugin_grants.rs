@@ -1,7 +1,8 @@
 //! An installed plugin is native code in a file: for an agent it is loaded only from the folders the
-//! agent may read, unless the user's project plays it, and only the user has plugins looked for. Its own process: the plugin loader is set once for the process.
+//! agent may read, and only the user has plugins looked for. Its own process: the plugin loader is set once for the process.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use craft_mcp::roots::Roots;
@@ -22,12 +23,15 @@ impl hosted::Plugin for Silent {
 /// The plugin files loaded, in turn.
 static LOADED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Whether the plugins loaded now fail to start.
+static BROKEN: AtomicBool = AtomicBool::new(false);
+
 struct Loads;
 
 impl Loader for Loads {
     fn load(&self, plugin: &Hosted, _: &[u8], _: f32, _: usize) -> Result<Box<dyn hosted::Plugin>, String> {
         LOADED.lock().unwrap_or_else(PoisonError::into_inner).push(plugin.path.clone());
-        Ok(Box::new(Silent))
+        if BROKEN.load(Ordering::Relaxed) { Err("it would not start".into()) } else { Ok(Box::new(Silent)) }
     }
 
     fn file(&self, plugin: &Hosted) -> PathBuf {
@@ -145,7 +149,7 @@ fn an_installed_plugin_is_loaded_for_an_agent_only_from_the_read_roots() {
         assert!(loads(&s, far) >= 2, "held: {held}");
         run(&mut s, "file.new", json!({}));
         run(&mut s, "mixer.pasteEffect", json!({"insert": 2}));
-        assert_eq!(loads(&s, far), 1, "held: {held}, pasted by the user into another project");
+        assert_eq!(loads(&s, far), usize::from(!held), "held: {held}, pasted by the user into another project");
     }
 
     // Without its folder it would be looked for where the system keeps its libraries.
@@ -159,6 +163,7 @@ fn an_installed_plugin_is_loaded_for_an_agent_only_from_the_read_roots() {
     assert_eq!((loads(&s, Path::new("far.clap")), s.project.hosted().filter(|hosted| hosted.path == "far.clap").count()), (0, 2));
 
     no_other_copy_of_it_is_loaded(&folders, &song);
+    nothing_loads_it_again(&folders, &song);
     a_bundle_is_loaded_with_the_file_inside_it(&folders);
     only_the_user_looks_for_plugins(&folders);
     std::fs::remove_dir_all(&folders.dir).unwrap();
@@ -218,18 +223,117 @@ fn no_other_copy_of_it_is_loaded(folders: &Folders, song: &Value) {
             }
             assert_eq!(loads(&s, far) > 0, !held, "{case}");
             if open {
-                // The user's own can still be worked with, and come back by an undo.
-                let playing = s.project.hosted().filter(|hosted| Path::new(&hosted.path) == far).count();
+                // The user's own can still be worked with.
                 run(&mut s, "transport.tempo", json!({"bpm": 99}));
                 run(&mut s, "channel.remove", json!({"channel": row}));
                 assert_eq!(loads(&s, far), 0, "{case}");
-                run(&mut s, "edit.undo", json!({}));
-                assert_eq!((loads(&s, far), s.project.hosted().filter(|hosted| Path::new(&hosted.path) == far).count()), (1, playing), "{case}");
                 s.hold_to(None);
                 user = s;
             }
         }
     }
+}
+
+/// Where the user's project has it, playing or not: what an agent would have loaded anew is refused.
+fn nothing_loads_it_again(folders: &Folders, song: &Value) {
+    let far = &folders.far;
+    let row = Session::default().project.channels.len() + 1;
+    let at = |name: &str| json!(folders.read.join(name));
+    let removed = ("channel.remove", json!({"channel": row}));
+    let undone = ("edit.undo", json!({}));
+    let mut state: Value = serde_json::from_slice(&std::fs::read(folders.read.join("named.loopchan")).unwrap()).unwrap();
+    state["plugin"]["hosted"]["id"] = json!("another in the same file");
+    let script = |lines: &str| json!({"text": format!("channel.remove {{\"channel\": {row}}}\n{lines}")});
+    let take = [
+        ("transport.record", json!({})),
+        ("transport.play", json!({})),
+        ("record.pass", json!({"from": 0, "drag": "take"})),
+        ("record.pass", json!({"key": 60, "start": 0, "drag": "take"})),
+        removed.clone(),
+    ];
+    // Each after what the user did, and with what the user's own has loaded, if it is known here.
+    let commands: [(&[(&str, Value)], &str, Value, Option<usize>); 22] = [
+        (std::slice::from_ref(&removed), "edit.undo", json!({}), Some(1)),
+        (std::slice::from_ref(&removed), "edit.step", json!({"steps": -1}), Some(1)),
+        (&[removed.clone(), ("channel.add", json!({}))], "edit.step", json!({"steps": -2}), Some(1)),
+        (&take, "transport.cancelRecording", json!({}), Some(1)),
+        (&[("plugin.addInstalled", json!({"plugin": 2})), undone.clone()], "edit.redo", json!({}), Some(1)),
+        (&[("plugin.addInstalled", json!({"plugin": 2})), undone.clone()], "edit.step", json!({"steps": 1}), Some(1)),
+        (&[], "file.export", json!({"path": at("song.wav")}), Some(2)),
+        (&[], "file.export", json!({"path": at("stems"), "split": "channels"}), None),
+        (&[], "file.export", json!({"path": at("later.wav"), "background": true}), None),
+        (&[], "pattern.quickRender", json!({}), Some(2)),
+        (&[], "pattern.renderAndReplace", json!({}), Some(2)),
+        (&[], "playlist.consolidate", json!({"clips": [0]}), Some(2)),
+        (&[], "mixer.renderTracks", json!({"inserts": [0]}), Some(2)),
+        (&[], "audio.op", json!({"channel": row + 1, "op": "effect", "insert": 1, "slot": 1}), Some(1)),
+        (&[], "options.set", json!({"output_device": "Another"}), None),
+        (&[], "options.set", json!({"input_device": "Another"}), None),
+        (&[], "options.set", json!({"buffer_size": 16}), None),
+        (&[], "options.set", json!({"sample_rate": 96000}), None),
+        (&[("options.set", json!({"sample_rate": 44100}))], "options.reset", json!({}), None),
+        (&[], "script.run", script("channel.select {\"channel\": 999}"), None),
+        (&[], "script.run", json!({"text": "file.new\nchannel.select {\"channel\": 999}"}), None),
+        (&[], "channel.loadState", json!({"channel": row, "path": at("own.loopchan")}), Some(1)),
+    ];
+    for (did, command, params, expected) in commands {
+        for (held, broken) in [(true, false), (true, true), (false, false)] {
+            let case = format!("{command} {params}, held: {held}, broken: {broken}");
+            BROKEN.store(broken, Ordering::Relaxed);
+            let mut s = Session::default();
+            run(&mut s, "file.open", song.clone());
+            s.add_sample("pad.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![vec![0.5; 800]] });
+            let pad = run(&mut s, "channel.add", json!({"kind": "sampler", "sample": "pad.wav"}))["channel"].clone();
+            assert_eq!(pad, json!(row + 1));
+            run(&mut s, "note.add", json!({"channel": pad, "key": 60, "start": 0, "len": 96}));
+            run(&mut s, "playlist.addClip", json!({"pattern": 0, "track": 0, "start": 0}));
+            run(&mut s, "file.save", json!({"path": folders.read.join("work.loopproj")}));
+            did.iter().for_each(|(command, params)| _ = run(&mut s, command, params.clone()));
+            state["plugin"]["hosted"]["uid"] = json!(s.project.channels.get(row).and_then(|c| c.plugin.hosted.as_ref()).map_or(0, |hosted| hosted.uid));
+            std::fs::write(folders.read.join("own.loopchan"), state.to_string()).unwrap();
+            run(&mut s, "transport.play", json!({}));
+            loads(&s, far);
+            BROKEN.store(false, Ordering::Relaxed);
+            let (before, steps, options) = (s.project.clone(), s.history(), s.inspect()["options"].clone());
+            s.hold_to(if held { folders.agent() } else { None });
+            let result = s.execute(command, &params);
+            if held {
+                assert!(result.unwrap_err().to_string().contains("outside the read root"), "{case}");
+                assert!(s.project == before && s.history() == steps && s.inspect()["options"] == options, "{case}");
+                assert!(loads(&s, far) == 0 && s.with_renderer(|r| r.playing), "{case}");
+                run(&mut s, "transport.tempo", json!({"bpm": 99}));
+                assert_eq!(loads(&s, far), 0, "{case}, and after it");
+                let playing = |hosted: &Hosted| s.with_renderer(|r| r.hosts()).plays(hosted);
+                assert!(s.project.hosted().filter(|hosted| Path::new(&hosted.path) == far).all(|hosted| playing(hosted) != broken), "{case}");
+            } else {
+                assert_eq!(result.is_ok(), command != "script.run", "{case}: {result:?}");
+                if let Some(expected) = expected {
+                    assert_eq!(loads(&s, far), expected, "{case}");
+                }
+            }
+            s.hold_to(None);
+            run(&mut s, "options.reset", json!({}));
+            drop(s);
+        }
+    }
+
+    // One in the read root is loaded again for an agent.
+    let near = json!({"path": folders.read.join("near.loopproj")});
+    let mut s = Session::default();
+    run(&mut s, "plugin.addInstalled", json!({"plugin": 0}));
+    run(&mut s, "file.save", near);
+    s.hold_to(folders.agent());
+    loads(&s, &folders.near);
+    run(&mut s, "file.export", json!({"path": at("near.wav")}));
+    run(&mut s, "options.set", json!({"sample_rate": 96000}));
+    run(&mut s, "script.run", json!({"text": format!("channel.remove {{\"channel\": {}}}\nedit.undo", row - 1)}));
+    assert!(loads(&s, &folders.near) >= 1);
+    // Nor is one asked about that a render leaves out.
+    s.hold_to(None);
+    run(&mut s, "plugin.addInstalled", json!({"plugin": 3, "insert": 0}));
+    s.hold_to(folders.agent());
+    run(&mut s, "file.export", json!({"path": at("dry.wav"), "master_fx": false}));
+    assert_eq!(loads(&s, far), 1, "only where it plays");
 }
 
 /// The folder being in the read root says nothing of a link inside it.
@@ -278,14 +382,15 @@ fn only_the_user_looks_for_plugins(folders: &Folders) {
         let missing = folders.dir.join("missing");
         for folder in [inside, folders.dir.to_str().unwrap(), missing.to_str().unwrap()] {
             let refused = s.execute(command, &params(folder)).unwrap_err().to_string();
-            assert!(refused.contains("only the user can add one"), "{command}: {refused}");
+            assert!(refused.contains("only the user can"), "{command}: {refused}");
         }
         assert_eq!(set(), [outside], "{command}");
         run(&mut s, "options.set", json!({"plugin_folders": [outside]}));
-        run(&mut s, "plugin.folders", json!({"remove": outside}));
+        let removed = s.execute("plugin.folders", &json!({"remove": outside})).unwrap_err().to_string();
+        assert!(removed.contains("only the user can") && s.execute("options.set", &json!({"plugin_folders": []})).is_err(), "{command}: {removed}");
         assert!(s.execute("plugin.rescan", &json!({})).is_err() && looks().is_empty(), "{command}");
         s.hold_to(None);
-        run(&mut s, "plugin.folders", json!({"add": inside}));
+        run(&mut s, "plugin.folders", json!({"add": inside, "remove": outside}));
         run(&mut s, "plugin.rescan", json!({}));
         assert_eq!(looks(), [[inside]], "{command}");
     }

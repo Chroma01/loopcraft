@@ -245,10 +245,11 @@ pub fn kind_of(path: &Path) -> &'static str {
 }
 
 /// One entry of a folder: whether it is a folder itself, its name, full path and kind. Hidden
-/// entries and files LoopCraft can do nothing with stay out of the way.
-fn usable(entry: &std::fs::DirEntry) -> Option<(bool, String, String, &'static str)> {
+/// entries, those the command may not read and files LoopCraft can do nothing with stay out of the way.
+fn usable(s: &Session, entry: &std::fs::DirEntry) -> Option<(bool, String, String, &'static str)> {
     let name = entry.file_name().to_string_lossy().into_owned();
     let full = entry.path();
+    s.may_read(&full).ok()?;
     let dir = full.is_dir();
     let kind = if dir { "folder" } else { kind_of(&full) };
     (!name.starts_with('.') && kind != "other").then(|| (dir, name, full.to_string_lossy().into_owned(), kind))
@@ -261,7 +262,7 @@ fn describe((_, name, path, kind): (bool, String, String, &'static str)) -> Valu
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
     s.may_read(path)?;
-    let mut entries: Vec<_> = std::fs::read_dir(path).map_err(|e| Error::Io(format!("{path}: {e}")))?.flatten().filter_map(|e| usable(&e)).collect();
+    let mut entries: Vec<_> = std::fs::read_dir(path).map_err(|e| Error::Io(format!("{path}: {e}")))?.flatten().filter_map(|e| usable(s, &e)).collect();
     entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
     let truncated = entries.len() > MAX_ENTRIES;
     entries.truncate(MAX_ENTRIES);
@@ -288,7 +289,7 @@ fn find_files(s: &Session, query: &str, limit: usize) -> (Vec<Value>, bool) {
                 return (found, true);
             }
             budget -= 1;
-            match usable(&entry) {
+            match usable(s, &entry) {
                 Some((true, ..)) if depth < MAX_DEPTH => queue.push_back((entry.path(), depth + 1)),
                 Some(file) if !file.0 && file.1.to_lowercase().contains(query) => found.push(describe(file)),
                 _ => {}

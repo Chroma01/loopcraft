@@ -69,8 +69,10 @@ struct Asks {
 
 /// The backup files, read again when the list is a second old.
 fn backups(app: &mut LoopcraftApp) -> Arc<Vec<Backup>> {
-    if app.file_settings.read.is_none_or(|read| app.now - read >= 1.0) {
-        app.file_settings.list = Arc::new(engine::workspace::backups());
+    if app.file_settings.read.is_none_or(|read| app.now - read >= 1.0)
+        && let Ok(list) = engine::workspace::backups_for(&app.session)
+    {
+        app.file_settings.list = Arc::new(list);
         app.file_settings.read = Some(app.now);
     }
     app.file_settings.list.clone()

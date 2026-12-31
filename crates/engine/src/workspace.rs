@@ -47,7 +47,7 @@ pub const COMMANDS: &[Command] = &[
     }),
     cmd("playlist.group", "Group clips", "", "", "clips (indexes, two or more; with groups enabled they then act as one)", |s, p| regroup(s, p, true)),
     cmd("playlist.ungroup", "Ungroup clips", "", "", "clips (indexes)", |s, p| regroup(s, p, false)),
-    cmd("file.backups", "List backups", "", "", "", |_, _| Ok(json!({"folder": backup_folder(), "backups": backups()}))),
+    cmd("file.backups", "List backups", "", "", "", |s, _| Ok(json!({"folder": backup_folder(), "backups": backups_for(s)?}))),
     no_history(cmd("file.restoreBackup", "Restore a backup", "", "", "name (a backup's file name: see file.backups)", restore)),
 ];
 
@@ -315,6 +315,12 @@ pub fn backups() -> Vec<Backup> {
     let mut found: Vec<Backup> = entries.flatten().take(MAX_LISTED).filter_map(|e| parse(&e.file_name().to_string_lossy())).collect();
     found.sort_by(newest_first);
     found
+}
+
+/// [`backups`], where a command may read their folder.
+pub fn backups_for(s: &Session) -> Result<Vec<Backup>> {
+    backup_folder().map_or(Ok(()), |folder| s.may_read(folder))?;
+    Ok(backups())
 }
 
 /// The list of the backups LoopCraft made, in the backup folder. Only those are ever removed, and
@@ -823,10 +829,15 @@ fn restore(s: &mut Session, p: &Value) -> Result<Value> {
     // A name, never a path: nothing outside the backup folder is opened.
     let name = text(p, "name").filter(|name| is_backup_name(name));
     let name = name.ok_or_else(|| Error::BadParam("'name' (a backup's file name: see file.backups) is required".into()))?;
-    let path = backup_folder().map(|dir| dir.join(name)).filter(|path| path.is_file()).ok_or_else(|| Error::NotFound(format!("backup '{name}'")))?;
+    let missing = || Error::NotFound(format!("backup '{name}'"));
+    let path = backup_folder().ok_or_else(missing)?.join(name);
+    s.may_read(&path)?;
+    if !path.is_file() {
+        return Err(missing());
+    }
     let bytes = s.read_file(&path)?;
     let project = Project::from_json(&bytes).map_err(|e| Error::Io(format!("{name} is not a LoopCraft project: {e}")))?;
-    let warnings = s.replace_project(project, None);
+    let warnings = s.replace_project(project, None)?;
     // Untitled and unsaved: saving asks where to, so it cannot silently replace the file it is a copy of.
     s.dirty = true;
     Ok(json!({"warnings": warnings}))

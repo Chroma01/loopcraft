@@ -26,7 +26,7 @@ use craft::ui::style::TypeRole;
 use craft::ui::text::{SelectableText, TextField};
 use egui::Ui;
 use loopcraft_engine::scripts::{Console, Entry};
-use loopcraft_engine::{COMMANDS, prefs};
+use loopcraft_engine::{COMMANDS, Session, prefs};
 use serde_json::json;
 
 use crate::LoopcraftApp;
@@ -409,7 +409,7 @@ impl Listed {
 
     /// Reads the scripts again when it is time to (`keyboard`: the Keyboard tab is open, `now`:
     /// the frame's clock); whether the list changed, so that the keymap is built again.
-    pub(crate) fn refresh(&mut self, keyboard: bool, now: f64) -> bool {
+    pub(crate) fn refresh(&mut self, session: &Session, keyboard: bool, now: f64) -> bool {
         let opened = keyboard && !std::mem::replace(&mut self.keyboard, keyboard);
         let revision = prefs::revision();
         let due = match self.read {
@@ -420,7 +420,7 @@ impl Listed {
             return false;
         }
         self.read = Some((revision, now));
-        let names = listed();
+        let names = listed(session);
         if names == self.names {
             return false;
         }
@@ -432,8 +432,9 @@ impl Listed {
 /// Every one of the user's scripts, however many (the menu lists so many; a key may be bound to
 /// any), and every script a key is bound to, in the order the menu lists them. A folder that
 /// cannot be read through gives the menu's.
-fn listed() -> Vec<String> {
-    let mut names: BTreeSet<String> = loopcraft_engine::scripts::all_names().unwrap_or_else(|| loopcraft_engine::scripts::names().into_iter().collect());
+fn listed(session: &Session) -> Vec<String> {
+    let mut names: BTreeSet<String> =
+        loopcraft_engine::scripts::all_names(session).unwrap_or_else(|| loopcraft_engine::scripts::names(session).into_iter().collect());
     names.extend(prefs::script_shortcuts().into_keys());
     let mut names: Vec<String> = names.into_iter().collect();
     names.sort_by_key(|name| name.to_lowercase());
@@ -497,7 +498,7 @@ mod tests {
         rig.click("scripts.save");
         rig.text("Tempo");
         rig.click("prompt.ok");
-        assert_eq!(loopcraft_engine::scripts::names(), ["Tempo"]);
+        assert_eq!(loopcraft_engine::scripts::names(&rig.app().session), ["Tempo"]);
         assert!(rig.app().status.is_empty(), "{}", rig.app().status);
     }
 

@@ -104,13 +104,15 @@ pub const CORE: &[Command] = &[
         "name? (First Light when omitted: see file.demos)",
         crate::songs::open,
     )),
-    no_history(cmd("edit.undo", "Undo", "Edit/Undo", "Ctrl+Z", "", |s, _| Ok(json!({"changed": s.step_history(true)})))),
+    no_history(cmd("edit.undo", "Undo", "Edit/Undo", "Ctrl+Z", "", |s, _| Ok(json!({"changed": s.step_history(true)?})))),
     no_history(cmd("edit.step", "Step through history", "", "", "steps (negative undoes, positive redoes)", |s, p| {
         let steps = need(p, "steps")? as i64;
-        let done = (0..steps.unsigned_abs().min(1000)).take_while(|_| s.step_history(steps < 0)).count();
+        let (back, most) = (steps < 0, steps.unsigned_abs().min(1000));
+        s.may_step(back, most as usize)?;
+        let done = (0..most).take_while(|_| matches!(s.step_history(back), Ok(true))).count();
         Ok(json!({"moved": done}))
     })),
-    no_history(cmd("edit.redo", "Redo", "Edit/Redo", "Ctrl+Shift+Z", "", |s, _| Ok(json!({"changed": s.step_history(false)})))),
+    no_history(cmd("edit.redo", "Redo", "Edit/Redo", "Ctrl+Shift+Z", "", |s, _| Ok(json!({"changed": s.step_history(false)?})))),
     cmd("transport.play", "Play", "", "", "", |s, _| transport(s, Some(true))),
     cmd("transport.stop", "Stop", "", "", "", |s, _| transport(s, Some(false))),
     cmd("transport.toggle", "Play / stop", "", "Space", "", |s, _| transport(s, None)),
@@ -532,7 +534,7 @@ pub(crate) fn insert_mut<'a>(s: &'a mut Session, p: &Value) -> Result<&'a mut In
 // ---- file ----
 
 fn file_new(s: &mut Session, _: &Value) -> Result<Value> {
-    s.replace_project(prefs::new_project(), None);
+    s.replace_project(prefs::new_project(), None)?;
     Ok(Value::Null)
 }
 
@@ -562,7 +564,7 @@ fn file_open(s: &mut Session, p: &Value) -> Result<Value> {
     // Saving over a newer file would lose what this version left out of it: it opens untitled, so
     // a save asks where to.
     let newer = project.version > loopcraft_project::VERSION || project.read_in_part.is_some();
-    let mut warnings = if recovery { s.open_recovery_file(project) } else { s.replace_project(project, (!newer).then(|| path.to_string())) };
+    let mut warnings = if recovery { s.open_recovery_file(project)? } else { s.replace_project(project, (!newer).then(|| path.to_string()))? };
     if newer {
         warnings.push("it opens untitled, so that saving does not replace the newer file".into());
     }
@@ -1447,7 +1449,7 @@ fn file_new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
         let project = crate::bounce::own_template(name).ok_or_else(|| {
             Error::NotFound(format!("template of yours '{name}' (yours are: {})", if yours.is_empty() { "none".into() } else { yours.join(", ") }))
         })?;
-        return Ok(said(s.replace_project(project, None)));
+        return Ok(said(s.replace_project(project, None)?));
     }
     let project = match name {
         "basic" => prefs::new_project(),
@@ -1458,14 +1460,14 @@ fn file_new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
             match (crate::bounce::template(other), templates::find(other)) {
                 (Some(own), _) => own,
                 (None, Some(starter)) => {
-                    templates::start(s, starter);
+                    templates::start(s, starter)?;
                     return Ok(Value::Null);
                 }
                 (None, None) => return Err(Error::NotFound(format!("template '{other}' (there are: {})", templates::names().join(", ")))),
             }
         }
     };
-    Ok(said(s.replace_project(project, None)))
+    Ok(said(s.replace_project(project, None)?))
 }
 
 /// `song.loopproj` → `song_2.loopproj` → `song_3.loopproj`.

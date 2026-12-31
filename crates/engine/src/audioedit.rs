@@ -763,6 +763,7 @@ fn effect(
             return Err(Error::BadParam(format!("{path}: {why}")));
         }
     }
+    s.may_load(slots.iter().map(|slot| &slot.plugin))?;
     let tail = num(p, "tail").map_or(0.0, |t| if t.is_finite() { t.clamp(0.0, 30.0) as f32 } else { 0.0 });
     let tempo = s.project.tempo;
     let (input, bank) = (edit::cut(buf, from, to), s.bank());
@@ -1221,10 +1222,7 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     if same(&folder, &out) || Path::new(&folder) == Path::new(&out) {
         return Err(Error::BadParam("the files go into another folder: the originals are never written over".into()));
     }
-    let audio_file = |path: &PathBuf| {
-        let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
-        path.is_file() && loopcraft_audiofile::EXTENSIONS.contains(&ext.as_str())
-    };
+    let audio_file = |path: &PathBuf| crate::library::kind_of(path) == "audio" && s.finds_file(path);
     let mut files: Vec<PathBuf> = std::fs::read_dir(&folder).map_err(io)?.filter_map(|e| e.ok().map(|e| e.path())).filter(audio_file).take(MAX_BATCH).collect();
     files.sort();
     if files.is_empty() {

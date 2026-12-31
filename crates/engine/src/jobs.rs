@@ -263,23 +263,26 @@ pub(crate) fn replace_name(file: &std::path::Path, bytes: &[u8]) -> std::io::Res
 
 impl RenderJob {
     /// A job that writes each of `parts` as `write` says (into `folder`, when they are the files of a split export).
-    pub(crate) fn export(source: Source, write: RenderOptions, parts: Vec<Part>, folder: Option<String>) -> Self {
-        Self::new(source, Some(write), parts, folder)
+    pub(crate) fn export(s: &Session, source: Source, write: RenderOptions, parts: Vec<Part>, folder: Option<String>) -> Result<Self> {
+        Self::new(s, source, Some(write), parts, folder)
     }
 
     /// A job that hands back the audio as rendered.
-    pub(crate) fn audio(source: Source) -> Self {
-        Self::new(source, None, vec![Part::default()], None)
+    pub(crate) fn audio(s: &Session, source: Source) -> Result<Self> {
+        Self::new(s, source, None, vec![Part::default()], None)
     }
 
-    pub(crate) fn recordings(source: Source, options: RenderOptions, parts: Vec<Part>, folder: String, place: bool, render_limit: usize) -> Self {
-        let mut job = Self::export(source, options, parts, Some(folder));
-        job.recording_options = Some(RecordingOptions { place, remaining_frames: render_limit });
-        job
+    pub(crate) fn recordings(s: &Session, source: Source, options: RenderOptions, parts: Vec<Part>, folder: String, place: bool) -> Result<Self> {
+        let mut job = Self::export(s, source, options, parts, Some(folder))?;
+        job.recording_options = Some(RecordingOptions { place, remaining_frames: s.render_limit });
+        Ok(job)
     }
-    fn new(source: Source, write: Option<RenderOptions>, parts: Vec<Part>, folder: Option<String>) -> Self {
+
+    /// A render loads a copy of its own of each installed plugin: an error where a command may not.
+    fn new(s: &Session, source: Source, write: Option<RenderOptions>, parts: Vec<Part>, folder: Option<String>) -> Result<Self> {
+        s.may_load(source.project.plugins())?;
         let expected = ((source.seconds.max(0.0) + f64::from(source.tail.max(0.0))) * f64::from(source.sample_rate)) as usize + 1;
-        RenderJob {
+        Ok(RenderJob {
             count: (parts.len(), 0, expected),
             source,
             write,
@@ -295,7 +298,7 @@ impl RenderJob {
             files: Vec::new(),
             unloaded: Vec::new(),
             out: Output::default(),
-        }
+        })
     }
 
     pub fn progress(&self) -> Progress {

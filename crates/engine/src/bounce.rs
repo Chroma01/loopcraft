@@ -189,7 +189,7 @@ fn render_pattern(s: &mut Session, p: &Value, id: &'static str, replace: bool, m
                 master.effects.clear();
             }
         }
-        Ok(RenderJob::audio(Source { project, bank: s.bank(), sample_rate, mode: PlayMode::Pattern(pattern), span: None, tail, seconds }))
+        RenderJob::audio(s, Source { project, bank: s.bank(), sample_rate, mode: PlayMode::Pattern(pattern), span: None, tail, seconds })
     })?;
     let Some(audio) = made.audio.pop() else { return Ok(made.value) };
     if audio.peak() < 1e-5 {
@@ -298,7 +298,7 @@ fn bounce(s: &mut Session, p: &Value, id: &'static str, label: String, chosen: &
                 level(insert);
             }
         }
-        Ok(RenderJob::audio(Source { project, bank: s.bank(), sample_rate, mode: PlayMode::Song, span: Some(Some((start, end))), tail: tail(p), seconds }))
+        RenderJob::audio(s, Source { project, bank: s.bank(), sample_rate, mode: PlayMode::Song, span: Some(Some((start, end))), tail: tail(p), seconds })
     })
 }
 
@@ -502,7 +502,7 @@ fn render_tracks(s: &mut Session, p: &Value) -> Result<Value> {
             .collect();
         let source =
             Source { project: (*s.project).clone(), bank: s.bank(), sample_rate: o.sample_rate, mode: PlayMode::Song, span: Some(None), tail: o.tail, seconds };
-        Ok(RenderJob::recordings(source, o, parts, dir.to_string_lossy().into_owned(), place, s.render_limit))
+        RenderJob::recordings(s, source, o, parts, dir.to_string_lossy().into_owned(), place)
     })?;
     let Some(recordings) = made.recordings else { return Ok(made.value) };
     let tracks: Vec<_> = s
@@ -795,6 +795,8 @@ fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
     let typed = text(p, "name").filter(|n| !n.trim().is_empty()).ok_or_else(|| Error::BadParam("'name' is required".into()))?;
     let name = template_name(typed);
     let replace = flag(p, "replace")?.unwrap_or(false);
+    let dir = templates_dir().ok_or_else(|| Error::Io("no user data folder to keep templates in".into()))?;
+    s.may_write(&dir)?;
     let own = match listed_templates() {
         // Not known which names are in use: only what may be replaced is written.
         Err(e) if !replace => return Err(Error::Io(format!("cannot tell whether you already have a template called '{name}': {e}"))),
@@ -805,7 +807,6 @@ fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
     let replaced = taken.is_some();
     let file_name = taken.unwrap_or_else(|| format!("{name}.{PROJECT_EXTENSION}"));
     let name = stem(&file_name);
-    let dir = templates_dir().ok_or_else(|| Error::Io("no user data folder to keep templates in".into()))?;
     let file = dir.join(&file_name);
     // Never written through, replacing or not: a link (live or leading nowhere) would put the
     // template somewhere else.

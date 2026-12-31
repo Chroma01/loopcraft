@@ -947,9 +947,20 @@ impl Session {
         }
     }
 
-    pub(crate) fn step_history(&mut self, back: bool) -> bool {
+    /// An error where one of the next `steps` of undo or redo brings back an installed plugin that
+    /// the command may not have loaded again.
+    pub(crate) fn may_step(&self, back: bool, steps: usize) -> Result<()> {
+        let ahead = if back { &self.undo } else { &self.redo };
+        let ahead = &ahead[ahead.len().saturating_sub(steps)..];
+        let from = ahead.iter().skip(1).map(|(project, ..)| project).chain([&self.project]);
+        ahead.iter().zip(from).try_for_each(|((to, ..), from)| self.may_bring_in(from, to.plugins().filter(|plugin| plugin.hosted.is_some())))
+    }
+
+    /// Undoes or redoes a step; whether there was one. Refused ([`Self::may_step`]), it stays.
+    pub(crate) fn step_history(&mut self, back: bool) -> Result<bool> {
+        self.may_step(back, 1)?;
         let from = if back { &mut self.undo } else { &mut self.redo };
-        let Some((mut p, label, moves_tracks, ids)) = from.pop() else { return false };
+        let Some((mut p, label, moves_tracks, ids)) = from.pop() else { return Ok(false) };
         // The focus is an index: it follows its channel to where the step leaves it.
         let focus = self.project.channels.get(self.channel).map(|c| c.id);
         self.channel = p.channels.iter().position(|c| Some(c.id) == focus).unwrap_or(self.channel);
@@ -980,12 +991,16 @@ impl Session {
         self.live.follow_patterns(&|_| None);
         // What a control was last written at may be what the step takes back: nothing holds it on.
         self.live.automation.end();
-        true
+        Ok(true)
     }
 
     /// Replaces the project (new, open): clears history and stops playback. Returns what had to be
-    /// repaired in it and which of its samples did not load.
-    pub(crate) fn replace_project(&mut self, mut project: Project, path: Option<String>) -> Vec<String> {
+    /// repaired in it and which of its samples did not load. An error, before anything changes, in
+    /// a script whose failure would load a plugin of the open project again that it may not.
+    pub(crate) fn replace_project(&mut self, mut project: Project, path: Option<String>) -> Result<Vec<String>> {
+        if !self.scripts.bases.is_empty() {
+            self.may_load(self.project.plugins())?;
+        }
         // Whatever the project came from, it is held to what the commands keep true of it.
         let mut warnings = project.sanitise();
         autoedit::restore_placement_modes(&mut project);
@@ -1038,7 +1053,7 @@ impl Session {
         // Its reverbs' impulse responses are checked whether they are read now or were in the bank.
         let reverbs: Vec<Plugin> = self.project.plugins().filter(|p| p.kind == PluginKind::Convolution).cloned().collect();
         warnings.extend(self.load_impulses(&reverbs));
-        warnings
+        Ok(warnings)
     }
 
     /// Apply the host's command policy, including to nested commands in scripts.
@@ -1049,7 +1064,7 @@ impl Session {
 
     /// Holds the files that commands read and write to `grants`, and leaves recovery copies to the
     /// user, until it is called again. What LoopCraft keeps for itself (preferences, backups) is
-    /// read and written all the same.
+    /// read and written all the same, but for the preferences that only the user changes.
     pub fn hold_to(&mut self, grants: Option<Roots>) {
         self.grants = grants;
     }
@@ -1062,6 +1077,22 @@ impl Session {
     /// Whether a command may read `path`, or [`Self::hold_to`] keeps it from there.
     pub(crate) fn may_read(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
         granted(self.grants(), path, Access::Read)
+    }
+
+    /// Whether there is a file at `path` that a command may read. Nothing is looked up at a path it
+    /// may not: a link in a folder can lead out of it, to another computer too.
+    pub fn finds_file(&self, path: impl AsRef<std::path::Path>) -> bool {
+        self.may_read(&path).is_ok() && path.as_ref().is_file()
+    }
+
+    /// Whether the file `path` is known to be gone. Of one that a command may not read, nothing is.
+    pub fn is_gone(&self, path: impl AsRef<std::path::Path>) -> bool {
+        self.may_read(&path).is_ok() && !path.as_ref().is_file()
+    }
+
+    /// [`Self::finds_file`] for a folder.
+    pub fn finds_folder(&self, path: impl AsRef<std::path::Path>) -> bool {
+        self.may_read(&path).is_ok() && path.as_ref().is_dir()
     }
 
     /// [`read_file`] for a file that a command was given or found.
@@ -1099,6 +1130,13 @@ impl Session {
         self.may_read(loopcraft_audio::hosted::file_of(hosted))
     }
 
+    /// An error where one of `plugins` is an installed one that a command may not have loaded, for
+    /// what loads each of them anew (a render, an output at another rate). One left out is not.
+    pub(crate) fn may_load<'a>(&self, plugins: impl Iterator<Item = &'a Plugin>) -> Result<()> {
+        let installed = plugins.filter(|plugin| plugin.hosted.is_some() && self.grants.is_some());
+        installed.flat_map(|plugin| plugin.reads().map(move |path| (plugin, path))).try_for_each(|(plugin, path)| self.may_have(plugin, path))
+    }
+
     /// Leaves out the files of the project just opened that the command may not have, whoever acts
     /// next. Answers a warning for each installed plugin; the rest are reported as files are loaded.
     fn keep_out_refused(&mut self) -> Vec<String> {
@@ -1124,19 +1162,21 @@ impl Session {
     /// An error where a file is read for `plugins` that a command may not use, and `known` does not
     /// read it: left in the project, it would be read by whatever loads files next. An installed
     /// plugin's own is read for each copy, so one in `known` is no leave for another.
-    pub(crate) fn may_bring_in<'a>(&self, known: &Project, plugins: impl Iterator<Item = &'a Plugin>) -> Result<()> {
+    pub(crate) fn may_bring_in<'a>(&self, known: &'a Project, plugins: impl Iterator<Item = &'a Plugin>) -> Result<()> {
         if self.grants.is_none() {
             return Ok(());
         }
-        let copy = |plugin: &Plugin, path: &String| plugin.hosted.as_deref().filter(|hosted| hosted.path == *path).map(|hosted| hosted.uid);
-        let read = |plugin: &'a Plugin| plugin.reads().map(move |path| (plugin, path));
+        let copy = |plugin: &'a Plugin, path: &String| plugin.hosted.as_deref().filter(|hosted| hosted.path == *path).map(|h| (h.uid, h.format, &h.id));
         let mut known: std::collections::BTreeSet<_> = known.plugins().flat_map(|plugin| plugin.reads().map(move |path| (copy(plugin, path), path))).collect();
         // (Of two with one uid, one was copied just now and is given its own.)
-        let mut had = |(plugin, path): &(&Plugin, &'a String)| match copy(plugin, path) {
-            Some(uid) => known.remove(&(Some(uid), path)),
+        let mut had = |(plugin, path): &(&'a Plugin, &'a String)| match copy(plugin, path) {
+            Some(copy) => known.remove(&(Some(copy), path)),
             None => known.contains(&(None, path)),
         };
-        plugins.flat_map(read).filter(|read| !had(read)).try_for_each(|(plugin, path)| self.may_have(plugin, path))
+        plugins
+            .flat_map(|plugin| plugin.reads().map(move |path| (plugin, path)))
+            .filter(|read| !had(read))
+            .try_for_each(|(plugin, path)| self.may_have(plugin, path))
     }
 
     /// Whether a command may write to `path`: not where [`Self::hold_to`] keeps it from (asked first:
@@ -1279,9 +1319,13 @@ impl Session {
         }
         autoedit::leaving(self, id, params);
         let mut result = (cmd.run)(self, params);
-        // (An undo or redo brings back what the project had.)
+        // (An undo or redo is asked about before its step: [`Self::step_history`].)
         if result.is_ok() && cmd.history && !Arc::ptr_eq(&before, &self.project) {
             result = self.may_bring_in(&before, self.project.plugins()).and(result);
+        }
+        // A script that fails puts back what it took out: one that may not be loaded again stays.
+        if result.is_ok() && !self.scripts.bases.is_empty() && !Arc::ptr_eq(&before, &self.project) {
+            result = self.may_bring_in(&self.project, before.plugins().filter(|plugin| plugin.hosted.is_some())).and(result);
         }
         if result.is_err() {
             // What it let go of comes back as it was.

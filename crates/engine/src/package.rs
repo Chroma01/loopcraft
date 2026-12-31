@@ -388,13 +388,19 @@ pub(crate) fn export(s: &mut Session, p: &Value, format: Format, split: Split) -
             // Only the render's copy: the master's own effects are `master_fx`'s to leave out.
             project.mixer.iter_mut().skip(1).for_each(|insert| insert.effects.clear());
         }
+        if !o.master_fx
+            && o.split == Split::Single
+            && let Some(master) = project.mixer.first_mut()
+        {
+            master.effects.clear();
+        }
         let (parts, folder) = if o.split == Split::Single {
             (vec![Part { file: path.to_string(), ..Part::default() }], None)
         } else {
             (stems(&project, &o, path), Some(path.to_string()))
         };
         let source = Source { project, bank: s.bank(), sample_rate: o.sample_rate, mode, span: Some(span), tail: o.tail_secs(), seconds };
-        Ok(RenderJob::export(source, o, parts, folder))
+        RenderJob::export(s, source, o, parts, folder)
     })?;
     Ok(made.value)
 }
@@ -617,7 +623,7 @@ pub(crate) fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> 
     // been removed, and this open made a new one by the same name.
     s.forget_files(&unpacked);
     // Save asks for a place: the package itself is not a project file to overwrite.
-    let warnings = s.replace_project(project, None);
+    let warnings = s.replace_project(project, None)?;
     Ok(json!({"folder": folder, "samples": unpacked.len(), "warnings": warnings}))
 }
 
@@ -772,7 +778,7 @@ mod tests {
 
         // A response whose file is gone opens with a warning and plays the synthesised space.
         let mut u = Session::default();
-        let warnings = u.replace_project((*s.project).clone(), None);
+        let warnings = u.replace_project((*s.project).clone(), None).unwrap();
         assert!(warnings.iter().any(|w| w.contains("echo.wav")), "{warnings:?}");
         u.add_sample("click", s.sample("click").unwrap().as_ref().clone());
         assert!(render(&u) == hall, "the synthesised hall instead");
@@ -1525,7 +1531,7 @@ mod tests {
         let bar = project.bar_ticks();
         // Two beats into the song, the loop region's (bar 2) start, a beat into it and end, and one past it.
         project.markers = vec![marker(PPQ), marker(2 * PPQ), marker(bar), marker(bar + PPQ), marker(2 * bar), marker(3 * bar)];
-        s.replace_project(project, None);
+        s.replace_project(project, None).unwrap();
         run(&mut s, "transport.loop", json!({"start": bar, "end": bar * 2}));
         let at = |name: &str| dir.join(name).to_str().unwrap().to_string();
         let base = json!({"sample_rate": 48000, "tail_mode": "cut", "bits": 24});
@@ -1571,7 +1577,7 @@ mod tests {
             marker(8 * bar, MarkerKind::Stop, 0),
             plain(9 * bar),
         ];
-        s.replace_project(project, None);
+        s.replace_project(project, None).unwrap();
         let path = dir.join("song.wav");
         export(&mut s, "file.export", &path, &[json!({"mode": "song", "markers": true, "sample_rate": 48000, "tail_mode": "cut"})]);
         let cues = loopcraft_audiofile::wav_markers(&std::fs::read(&path).unwrap());
@@ -1633,7 +1639,7 @@ mod tests {
         }
         let mut project = (*s.project).clone();
         project.mixer.iter_mut().for_each(|insert| insert.effects.clear());
-        s.replace_project(project, None);
+        s.replace_project(project, None).unwrap();
         let base = json!({"mode": "pattern", "tail_mode": "cut", "sample_rate": 22050, "bits": 16});
         let at = |name: &str| dir.join(name).to_str().unwrap().to_string();
         // The loudest sample of each channel in the first half of the file (the low tone) and in the second (the high one).
@@ -1727,7 +1733,7 @@ mod tests {
             insert.effects.clear();
         }
         project.mixer[0].volume = 0.25;
-        s.replace_project(project, None);
+        s.replace_project(project, None).unwrap();
         let at = |name: &str| dir.join(name).to_str().unwrap().to_string();
         let options = json!({"mode": "pattern", "tail_mode": "cut", "sample_rate": 8000, "bits": 32});
         let stems = |s: &mut Session, id: &str, name: &str, more: Value| export(s, id, &dir.join(name), &[options.clone(), more]);
@@ -1804,7 +1810,7 @@ mod tests {
         project.tracks[0].name = "Lane A".into();
         project.tracks[1].name = String::new();
         project.tracks[2].name = "Moves".into();
-        s.replace_project(project, None);
+        s.replace_project(project, None).unwrap();
         let options = json!({"mode": "song", "tail_mode": "cut", "sample_rate": 8000, "bits": 32});
         export(&mut s, "file.export", &dir.join("mix.wav"), std::slice::from_ref(&options));
         let mix = read(dir.join("mix.wav").to_str().unwrap());
@@ -2170,7 +2176,7 @@ mod tests {
             // Without effects mixing is a sum, so the stems add up to the mix exactly.
             let mut project = (*s.project).clone();
             project.mixer.iter_mut().for_each(|insert| insert.effects.clear());
-            s.replace_project(project, None);
+            s.replace_project(project, None).unwrap();
             let dir = temp(&format!("layer-sum-{name}"));
             let options = json!({"mode": "pattern", "tail_mode": "cut", "sample_rate": 22050, "bits": 32});
             export(&mut s, "file.export", &dir.join("mix.wav"), std::slice::from_ref(&options));

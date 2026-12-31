@@ -147,16 +147,11 @@ fn from_folder(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?.to_string();
     s.may_read(&path)?;
     let io = |e: std::io::Error| Error::Io(format!("{path}: {e}"));
-    let audio = |file: &std::path::PathBuf| {
-        let ext = file.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase);
-        file.is_file() && ext.is_some_and(|ext| loopcraft_audiofile::EXTENSIONS.contains(&ext.as_str()))
-    };
+    let audio = |file: &std::path::PathBuf| crate::library::kind_of(file) == "audio" && s.finds_file(file);
     let mut files: Vec<String> = std::fs::read_dir(&path)
         .map_err(io)?
         .filter_map(|entry| Some(entry.ok()?.path()))
         .filter(audio)
-        // (A link may lead out of the folder.)
-        .filter(|file| s.may_read(file).is_ok())
         .map(|file| file.to_string_lossy().into_owned())
         .collect();
     if files.is_empty() {

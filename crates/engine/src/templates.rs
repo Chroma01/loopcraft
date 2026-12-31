@@ -65,13 +65,14 @@ pub fn names() -> Vec<String> {
 }
 
 /// Starts a project from a built-in template.
-pub(crate) fn start(s: &mut Session, template: &Template) {
-    s.replace_project((template.build)(), None);
+pub(crate) fn start(s: &mut Session, template: &Template) -> Result<()> {
+    s.replace_project((template.build)(), None)?;
     s.record_audio |= template.record_audio;
+    Ok(())
 }
 
 fn open(s: &mut Session, id: &str) -> Result<Value> {
-    start(s, find(id).ok_or_else(|| Error::NotFound(format!("template '{id}'")))?);
+    start(s, find(id).ok_or_else(|| Error::NotFound(format!("template '{id}'")))?)?;
     Ok(Value::Null)
 }
 

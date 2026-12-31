@@ -46,9 +46,11 @@ pub const COMMANDS: &[Command] = &[
     )),
     // The projects worked on are no setting: the list of recent ones stays.
     cmd("options.reset", "Reset preferences to defaults", "", "", "", |s, _| {
+        let prefs = Prefs { recent_projects: recent_projects(), ..Prefs::default() };
+        may_change(s, &prefs)?;
         s.metronome_insert = None;
         s.monitor_insert = None;
-        commit(s, Prefs { recent_projects: recent_projects(), ..Prefs::default() })
+        commit(s, prefs)
     }),
     cmd(
         "options.shortcut",
@@ -654,6 +656,16 @@ fn reserved_shortcut(command: &Command, keys: &str) -> Option<&'static str> {
 }
 
 impl Prefs {
+    /// Without the shortcuts of the scripts known to be gone (a folder that cannot be read just now
+    /// loses nothing, nor does a script that `may_look` keeps from).
+    fn without_gone_scripts(mut self, may_look: impl Fn(&std::path::Path) -> bool) -> Self {
+        if !self.script_shortcuts.is_empty() {
+            let all = crate::scripts::scan(may_look);
+            self.script_shortcuts.retain(|name, _| !crate::scripts::gone(name, all.as_ref()));
+        }
+        self
+    }
+
     /// Every number brought into the range the app can honour: a hand-edited or hostile file (or
     /// command) cannot ask for a zero-frame buffer or a 90x interface.
     pub fn clamped(mut self) -> Self {
@@ -729,8 +741,7 @@ impl Prefs {
             }
         }
         self.version = self.version.max(PREFS_VERSION);
-        // And of the scripts, all but the ones known to be gone (a folder that cannot be read just
-        // now loses nothing), each bound to a well-formed shortcut that nothing else has: a command
+        // And of the scripts, each bound to a well-formed shortcut that nothing else has: a command
         // keeps its combination, and of two scripts the first by name does (`options.shortcut`
         // moves a combination; a file or `options.set` cannot share one).
         if !self.script_shortcuts.is_empty() {
@@ -740,12 +751,9 @@ impl Prefs {
                 .map(|c| self.shortcut_of(c.id).to_string())
                 .filter(|keys| !keys.is_empty())
                 .collect();
-            let all = crate::scripts::scan();
             self.script_shortcuts = std::mem::take(&mut self.script_shortcuts)
                 .into_iter()
-                .filter_map(|(name, keys)| {
-                    Some(((!crate::scripts::gone(&name, all.as_ref())).then_some(name)?, usable(&keys).filter(|keys| !clipboard(keys))?))
-                })
+                .filter_map(|(name, keys)| Some((name, usable(&keys).filter(|keys| !clipboard(keys))?)))
                 .filter(|(_, keys)| taken.insert(keys.clone()))
                 .collect();
         }
@@ -792,7 +800,7 @@ pub(crate) fn with<T>(read: impl FnOnce(&Prefs) -> T) -> T {
     STORE.with(|store| {
         read(store.prefs.get_or_insert_with(|| {
             let read = file().and_then(|path| crate::read_file(path).ok()).and_then(|bytes| serde_json::from_slice::<Prefs>(&bytes).ok()).unwrap_or_default();
-            let prefs = read.clone().clamped();
+            let prefs = read.clone().without_gone_scripts(|_| true).clamped();
             // A script's shortcut that was dropped stays dropped: a script made again under its
             // name later does not get it back. (Unwritable, it is dropped again on the next read.)
             if prefs.script_shortcuts != read.script_shortcuts {
@@ -882,6 +890,12 @@ pub(crate) fn remember(s: &mut Session, path: &str) {
         return;
     }
     let mut prefs = stored();
+    // In full, so that it opens from wherever LoopCraft is started next.
+    let path = std::path::absolute(path).map_or_else(|_| path.to_string(), |full| full.to_string_lossy().into_owned());
+    // The first of the list can be what the next start opens, for the user: an agent chooses no other.
+    if s.grants().is_some() && prefs.recent_projects.first() != Some(&path) {
+        return;
+    }
     let click = s.mixer_slot(prefs.metronome_track, s.metronome_insert);
     let monitor = s.mixer_slot(prefs.monitor_track as i32, s.monitor_insert);
     for (slot, saved, binding) in [(click, prefs.metronome_track, &mut s.metronome_insert), (monitor, prefs.monitor_track as i32, &mut s.monitor_insert)] {
@@ -891,8 +905,6 @@ pub(crate) fn remember(s: &mut Session, path: &str) {
     }
     prefs.metronome_track = click;
     prefs.monitor_track = monitor as u32;
-    // In full, so that it opens from wherever LoopCraft is started next.
-    let path = std::path::absolute(path).map_or_else(|_| path.to_string(), |full| full.to_string_lossy().into_owned());
     prefs.recent_projects.insert(0, path);
     let prefs = prefs.clamped();
     let _ = save(&prefs);
@@ -940,17 +952,21 @@ fn recent(s: &mut Session, p: &Value) -> Result<Value> {
     let mut prefs = s.prefs();
     if flag(p, "clear")? == Some(true) {
         prefs.recent_projects.clear();
+        may_change(s, &prefs)?;
         commit(s, prefs)?;
         return Ok(json!({"recent": []}));
     }
     if p.get("index").is_none() {
-        let listed = |path: &String| json!({"path": path, "exists": s.may_read(path).ok().map(|()| std::path::Path::new(path).is_file())});
+        let listed = |path: &String| json!({"path": path, "exists": s.may_read(path).ok().map(|()| s.finds_file(path))});
         return Ok(json!({"recent": prefs.recent_projects.iter().map(listed).collect::<Vec<_>>()}));
     }
     let i = index(p, "index", 0)?;
     let path = prefs.recent_projects.get(i).cloned().ok_or_else(|| missing("recent project", i))?;
     s.may_read(&path)?;
-    if !std::path::Path::new(&path).is_file() {
+    if s.is_gone(&path) {
+        if s.grants().is_some() {
+            return Err(Error::Io(format!("{path} is no longer there")));
+        }
         prefs.recent_projects.remove(i);
         commit(s, prefs)?;
         return Err(Error::Io(format!("{path} is no longer there: it was taken off the list of recent projects")));
@@ -961,6 +977,28 @@ fn recent(s: &mut Session, p: &Value) -> Result<Value> {
 /// A new project as the user wants them to start.
 pub(crate) fn new_project() -> Project {
     Project { tempo: stored().default_tempo as f32, ..Project::default() }
+}
+
+/// What decides, for the user, which files LoopCraft opens at its next start, loads plugins from
+/// and keeps its backups in.
+const THE_USERS: [&str; 5] = ["backup_folder", "backups_keep", "plugin_folders", "recent_projects", "reopen_last"];
+
+/// The settings that open the audio output again, which can be at another rate: the plugins are
+/// loaded again for that.
+const OUTPUT: [&str; 4] = ["output_device", "input_device", "buffer_size", "sample_rate"];
+
+/// An error for an agent where `prefs` change what is [`THE_USERS`], or have a plugin loaded that it
+/// may not read.
+fn may_change(s: &Session, prefs: &Prefs) -> Result<()> {
+    if s.grants().is_none() {
+        return Ok(());
+    }
+    let (now, then) = (json!(s.prefs()), json!(prefs));
+    let changed = |key: &&str| now[*key] != then[*key];
+    if let Some(key) = THE_USERS.into_iter().find(|key| changed(key)) {
+        return Err(Error::BadParam(format!("{key} is outside the agent's file grants: only the user can change it")));
+    }
+    if OUTPUT.iter().any(changed) { s.may_load(s.project.plugins()) } else { Ok(()) }
 }
 
 /// Applies and saves. Preferences that cannot be written (no data folder, a full disk) still
@@ -992,21 +1030,14 @@ pub(crate) fn set(s: &mut Session, p: &Value) -> Result<Value> {
         let known: Vec<&str> = fields.keys().map(String::as_str).collect();
         return Err(Error::BadParam(format!("unknown setting {}; the settings are {}", unknown.join(", "), known.join(", "))));
     }
-    // What the user saves later is copied there.
-    if s.grants().is_some() && given.get("backup_folder").is_some_and(|folder| *folder != json!(s.prefs().workspace.backup_folder)) {
-        return Err(Error::BadParam("the backup folder is outside the agent's file grants: only the user can choose it".into()));
-    }
-    // Plugins are looked for there from now on.
-    let (known, folders) = (s.prefs().workspace.plugin_folders, given.get("plugin_folders").and_then(Value::as_array));
-    if folders.into_iter().flatten().filter_map(Value::as_str).any(|folder| !known.iter().any(|had| had == folder)) {
-        crate::hosting::may_look(s)?;
-    }
     // A depth no file is written in is an error, not quietly another one.
     if let Some(bits) = given.get("record_bits").filter(|bits| !RECORD_BITS.iter().any(|ok| bits.as_u64() == Some(u64::from(*ok)))) {
         return Err(Error::BadParam(format!("record_bits {bits} is not one of 16, 24 or 32 (float)")));
     }
     fields.extend(given.clone());
-    let mut prefs = serde_json::from_value::<Prefs>(merged).map_err(|e| Error::BadParam(e.to_string()))?.clamped();
+    let mut prefs = serde_json::from_value::<Prefs>(merged).map_err(|e| Error::BadParam(e.to_string()))?;
+    prefs = prefs.without_gone_scripts(|path| s.may_read(path).is_ok()).clamped();
+    may_change(s, &prefs)?;
     if given.contains_key("monitor_track") {
         s.monitor_insert = s.choose_insert(prefs.monitor_track as i32);
         if let Some((saved, _)) = s.monitor_insert {
@@ -1057,7 +1088,7 @@ fn shortcut(s: &mut Session, p: &Value) -> Result<Value> {
         (None, Some(name)) => {
             let name = name.trim();
             // Looked up in the whole folder, as it spells its files: however many scripts there are.
-            if !crate::scripts::all_names().is_some_and(|all| all.contains(name)) {
+            if !crate::scripts::all_names(s).is_some_and(|all| all.contains(name)) {
                 return Err(Error::NotFound(format!("you have no script called '{name}' (see script.list)")));
             }
             if let Some(keys) = p.get("shortcut").and_then(Value::as_str).and_then(spelled).filter(|keys| clipboard(keys)) {
@@ -1474,8 +1505,8 @@ pub(crate) mod tests {
             std::fs::write(folder.join(format!("Filler {n:04}.loopscript")), "transport.stop\n").unwrap();
         }
         store(None);
-        assert_eq!((crate::scripts::names().len(), stored().script_shortcut("Other")), (1000, "Alt+Y"));
-        assert_eq!(crate::scripts::all_names().map(|all| all.len()), Some(1003));
+        assert_eq!((crate::scripts::names(s).len(), stored().script_shortcut("Other")), (1000, "Alt+Y"));
+        assert_eq!(crate::scripts::all_names(s).map(|all| all.len()), Some(1003));
         for name in ["Filler 0000", "Filler 0999", "Faster", "Slower"] {
             assert_eq!(bind(s, json!({"script": name, "shortcut": "Alt+Q"})).unwrap()["script_shortcuts"]["Other"], "Alt+Y", "{name}");
             assert_eq!(stored().script_shortcut(name), "Alt+Q", "{name}");
@@ -1486,7 +1517,7 @@ pub(crate) mod tests {
         // An entry named like a script that is none (here a folder) is passed over; the scripts
         // beside it are listed, and can be bound.
         std::fs::create_dir_all(folder.join("Broken.loopscript")).unwrap();
-        let all = crate::scripts::scan();
+        let all = crate::scripts::scan(|_| true);
         assert!(all.as_ref().is_some_and(|all| all.whole && all.names.contains("Other") && !all.names.contains("Broken") && all.unsure.is_empty()));
         assert_eq!(bind(s, json!({"script": "Other", "shortcut": "Alt+Y"})).unwrap()["script_shortcuts"]["Other"], "Alt+Y");
         let gone = |name: &str| crate::scripts::gone(name, all.as_ref());
@@ -1509,7 +1540,7 @@ pub(crate) mod tests {
         #[cfg(not(any(unix, windows)))]
         let linked = false;
         if linked {
-            let listing = crate::scripts::scan().unwrap();
+            let listing = crate::scripts::scan(|_| true).unwrap();
             assert!(listing.whole && listing.names.contains("Other") && !listing.names.contains("Ghost") && !listing.unsure.contains("Ghost"), "{listing:?}");
             assert_eq!(bind(s, json!({"script": "Other", "shortcut": "Alt+Y"})).unwrap()["script_shortcuts"]["Other"], "Alt+Y");
             assert!(matches!(bind(s, json!({"script": "Ghost", "shortcut": "Alt+G"})), Err(Error::NotFound(_))));

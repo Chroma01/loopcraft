@@ -39,7 +39,7 @@ use craft::ui::style::{SurfaceKind, TypeRole};
 use craft::ui::tabs::{Tab as TabFace, TabKind, TabStrip};
 use craft::ui::text::TextField;
 use egui::{Ui, vec2};
-use loopcraft_engine::library;
+use loopcraft_engine::{Session, library};
 use serde_json::json;
 
 mod actions;
@@ -454,10 +454,10 @@ fn details(app: &LoopcraftApp, ui: &mut Ui) {
 
 /// What the panel over the footer says about the row `cursor` of `tree`: the file's facts, or
 /// nothing for a row that is no file.
-fn facts(ui: &Ui, tree: &Tree, cursor: Option<&str>) -> Option<About> {
+fn facts(ui: &Ui, session: &Session, tree: &Tree, cursor: Option<&str>) -> Option<About> {
     let node = tree.get(cursor?)?;
     let Kind::File(path, _) = &node.kind else { return None };
-    let meta = std::fs::metadata(path).ok();
+    let meta = session.finds_file(path).then(|| std::fs::metadata(path).ok()).flatten();
     let modified = meta.as_ref().and_then(|m| m.modified().ok()).and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
     Some(About {
         path: path.clone(),
@@ -665,7 +665,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, back: Option<&str>) {
             act_on(app, ui, &tree, &mut last, &key, act);
         }
         if center || back.is_some() || app.browser.cursor != before {
-            app.browser.about = facts(ui, &tree, app.browser.cursor.as_deref());
+            app.browser.about = facts(ui, &app.session, &tree, app.browser.cursor.as_deref());
         }
     });
 }

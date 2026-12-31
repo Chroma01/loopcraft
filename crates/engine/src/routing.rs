@@ -311,12 +311,16 @@ pub(super) struct CopiedEffect {
     effect: EffectSlot,
     // The clipboard survives edits and undo. Resolve the effect's current slot on each paste.
     target_instance: Option<u64>,
+    /// Copied by an agent: what is left out of it stays so.
+    by_agent: bool,
 }
 
 impl CopiedEffect {
-    /// Its files are no longer left out ([`loopcraft_project::Plugin::kept_out`]).
+    /// Files of the one that the user copied are no longer left out ([`loopcraft_project::Plugin::kept_out`]).
     pub(super) fn let_in(&mut self) {
-        self.effect.plugin.kept_out.clear();
+        if !self.by_agent {
+            self.effect.plugin.kept_out.clear();
+        }
     }
 }
 
@@ -327,7 +331,7 @@ fn copy_effect(s: &mut Session, p: &Value) -> Result<Value> {
     let mut effect = fx.clone();
     let unkept = crate::hosting::copied(s, &mut effect.plugin, "copy");
     let target_instance = effect.link.as_mut().and_then(target_effect).and_then(|(i, n)| s.project.mixer.get(*i)?.effects.get(*n)).map(|fx| fx.instance);
-    s.effect_clip = Some(CopiedEffect { effect, target_instance });
+    s.effect_clip = Some(CopiedEffect { effect, target_instance, by_agent: s.grants().is_some() });
     Ok(crate::with_warnings(json!({"kind": kind}), unkept.into_iter().collect()))
 }
 
@@ -1333,7 +1337,7 @@ mod tests {
         // And a project opened with such a response in the bank says so too.
         let mut opened = Session::default();
         opened.add_sample("silent.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![vec![0.0; 10]] });
-        let warnings = opened.replace_project((*cached.project).clone(), None);
+        let warnings = opened.replace_project((*cached.project).clone(), None).unwrap();
         assert!(warnings.iter().filter(|w| w.starts_with("silent.wav: ") && w.contains("silence")).count() == 1, "{warnings:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
