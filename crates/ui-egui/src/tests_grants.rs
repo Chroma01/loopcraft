@@ -10,7 +10,7 @@ use std::sync::mpsc::channel;
 use craft::automation::screenshot::{CaptureGeometry, Finished};
 use craft::host::{Files as _, Picked, ScriptedFiles};
 use craft::ui::runtime::windows::WindowHost;
-use craft_mcp::roots::Roots;
+use craft_mcp::roots::{Roots, display_path};
 use egui_kittest::kittest::Queryable as _;
 use loopcraft_automation::Backend;
 use loopcraft_automation::access::Scoped;
@@ -949,8 +949,8 @@ fn the_file_manager_opens_for_an_agent_only_on_what_it_may_read() {
         let dir = sandbox("grants-reveal");
         let inside = dir.join("inside");
         std::fs::create_dir_all(&inside).unwrap();
-        // (Made absolute as the read root is.)
-        let data = dir.canonicalize().unwrap().join(place).join("data");
+        // (As the file manager is given it.)
+        let data = display_path(&dir.canonicalize().unwrap()).join(place).join("data");
         let (scripts, backups, loops) = (data.join("scripts"), data.join("backups"), data.join("loops"));
         for folder in [&scripts, &backups, &loops] {
             std::fs::create_dir_all(folder).unwrap();
@@ -1026,7 +1026,7 @@ fn what_an_agent_holds_down_is_let_go_under_its_own_grants() {
             }
             let song = folder.join("song.loopproj");
             let mut session = changed(&song, false);
-            autosave::set_data_dir(folder.canonicalize().unwrap().join("data"));
+            autosave::set_data_dir(folder.join("data"));
             session.execute("options.files", &json!({"open": true})).unwrap();
             let before = std::fs::read(&song).unwrap();
             let (rig, mut agent) = agent(session, &inside);

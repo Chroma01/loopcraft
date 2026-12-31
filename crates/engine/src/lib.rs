@@ -1130,9 +1130,10 @@ impl Session {
     }
 
     /// What to show in the file manager for `path`. Its window lists the folder `path` is in, so where
-    /// [`Self::hold_to`] is in force that folder has to be readable too, with every link followed.
+    /// [`Self::hold_to`] is in force that folder has to be readable too, with every link followed. On
+    /// Windows it comes without the `\\?\` prefix of resolved paths.
     pub fn to_reveal(&self, path: &std::path::Path) -> Result<std::path::PathBuf> {
-        let Some(grants) = self.grants() else { return Ok(path.to_path_buf()) };
+        let Some(grants) = self.grants() else { return Ok(display_path(path)) };
         let found = grants.check(path, Access::Read).map_err(|e| Error::BadParam(e.to_string()))?;
         let found = display_path(&found);
         self.may_read(found.parent().unwrap_or(&found))?;
