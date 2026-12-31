@@ -2299,9 +2299,9 @@ impl eframe::App for LoopcraftApp {
             }
             controllers::follow(self);
             // File > Exit run as a command from outside (`invoke` sees to its own): it gets the
-            // question about unsaved changes too.
-            if std::mem::take(&mut self.session.view.tools.exit) {
-                self.invoke("file.exit");
+            // question about unsaved changes too, asked by whoever ran it.
+            if let Some(grants) = self.session.take_exit() {
+                dialogs::Waiting::asked_under(grants, "file.exit").run(self, |app, id| app.invoke(id));
             }
             if self.recovery {
                 dialogs::autosave(self, ctx);

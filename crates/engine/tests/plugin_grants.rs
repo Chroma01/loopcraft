@@ -1,5 +1,5 @@
-//! An installed plugin is native code in a file: for an agent it is loaded, and looked for, only in
-//! the folders the agent may read. Its own process: the plugin loader is set once for the process.
+//! An installed plugin is native code in a file: for an agent it is loaded only from the folders the
+//! agent may read, unless the user's project plays it, and only the user has plugins looked for. Its own process: the plugin loader is set once for the process.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -28,6 +28,11 @@ impl Loader for Loads {
     fn load(&self, plugin: &Hosted, _: &[u8], _: f32, _: usize) -> Result<Box<dyn hosted::Plugin>, String> {
         LOADED.lock().unwrap_or_else(PoisonError::into_inner).push(plugin.path.clone());
         Ok(Box::new(Silent))
+    }
+
+    fn file(&self, plugin: &Hosted) -> PathBuf {
+        let path = PathBuf::from(&plugin.path);
+        if path.is_dir() { path.join("Contents").join("code") } else { path }
     }
 }
 
@@ -153,41 +158,112 @@ fn an_installed_plugin_is_loaded_for_an_agent_only_from_the_read_roots() {
     assert_eq!(opened["warnings"].to_string().matches("far.clap is outside the read roots").count(), 1, "{opened}");
     assert_eq!((loads(&s, Path::new("far.clap")), s.project.hosted().filter(|hosted| hosted.path == "far.clap").count()), (0, 2));
 
-    // Other commands do not bring it in, unless the project of the user plays it already.
+    no_other_copy_of_it_is_loaded(&folders, &song);
+    a_bundle_is_loaded_with_the_file_inside_it(&folders);
+    only_the_user_looks_for_plugins(&folders);
+    std::fs::remove_dir_all(&folders.dir).unwrap();
+}
+
+/// By other commands, also where the project of the user plays it: what plays there goes on.
+fn no_other_copy_of_it_is_loaded(folders: &Folders, song: &Value) {
+    let far = &folders.far;
+    let row = Session::default().project.channels.len() + 1;
+    let state = |name: &str| folders.read.join(name);
+    // (A state can name the copy that plays.)
+    let mut user = Session::default();
+    run(&mut user, "file.open", song.clone());
+    let uid = user.project.channels[row].plugin.hosted.as_ref().unwrap().uid;
+    let mut named: Value = serde_json::from_slice(&std::fs::read(state("far.loopchan")).unwrap()).unwrap();
+    named["plugin"]["hosted"]["uid"] = json!(uid);
+    std::fs::write(state("named.loopchan"), named.to_string()).unwrap();
     let commands = [
-        ("plugin.addInstalled", json!({"plugin": 2})),
-        ("plugin.addInstalled", json!({"plugin": 3, "insert": 2})),
-        ("channel.loadState", json!({"channel": 0, "path": folders.read.join("far.loopchan")})),
-        ("mixer.loadState", json!({"insert": 2, "path": folders.read.join("far.loopmix")})),
+        (false, "plugin.addInstalled", json!({"plugin": 2})),
+        (false, "plugin.addInstalled", json!({"plugin": 3, "insert": 2})),
+        (false, "channel.loadState", json!({"channel": 0, "path": state("far.loopchan")})),
+        (false, "channel.loadState", json!({"channel": 0, "path": state("named.loopchan")})),
+        (false, "mixer.loadState", json!({"insert": 2, "path": state("far.loopmix")})),
+        (true, "channel.clone", json!({"channel": row})),
+        (true, "playlist.makeUnique", json!({"clip": 0})),
+        (true, "mixer.pasteEffect", json!({"insert": 2})),
+        (true, "mixer.duplicate", json!({"insert": 1, "to": 2})),
+        (true, "script.run", json!({"text": format!("channel.clone {{\"channel\": {row}}}")})),
     ];
-    for (command, params) in commands {
-        for (held, open) in [(true, false), (true, true), (false, false)] {
+    for (needs_it, command, params) in commands {
+        for (held, open) in [(true, false), (true, true), (false, false), (false, true)] {
+            if needs_it && !open {
+                continue;
+            }
             let case = format!("{command} {params}, held: {held}, open: {open}");
             let mut s = Session::default();
             if open {
+                s = std::mem::take(&mut user);
                 run(&mut s, "file.open", song.clone());
+                run(&mut s, "mixer.copyEffect", json!({"insert": 1, "slot": 1}));
+                if command == "playlist.makeUnique" {
+                    // An audio clip keeps its channel when another instrument is loaded into that.
+                    s.add_sample("pad.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![vec![0.5; 800]] });
+                    let channel = run(&mut s, "channel.add", json!({"kind": "sampler", "sample": "pad.wav"}))["channel"].clone();
+                    run(&mut s, "playlist.addClip", json!({"audio": channel, "track": 0, "start": 0}));
+                    run(&mut s, "channel.loadState", json!({"channel": channel, "path": state("far.loopchan")}));
+                }
             }
             loads(&s, far);
             s.hold_to(if held { folders.agent() } else { None });
             let before = s.project.clone();
             let result = s.execute(command, &params);
-            if held && !open {
+            if held {
                 assert!(result.unwrap_err().to_string().contains("outside the read root") && s.project == before, "{case}");
             } else {
                 assert!(result.is_ok(), "{case}: {result:?}");
             }
-            assert_eq!(loads(&s, far) > 0, !held || open, "{case}");
+            assert_eq!(loads(&s, far) > 0, !held, "{case}");
+            if open {
+                // The user's own can still be worked with, and come back by an undo.
+                let playing = s.project.hosted().filter(|hosted| Path::new(&hosted.path) == far).count();
+                run(&mut s, "transport.tempo", json!({"bpm": 99}));
+                run(&mut s, "channel.remove", json!({"channel": row}));
+                assert_eq!(loads(&s, far), 0, "{case}");
+                run(&mut s, "edit.undo", json!({}));
+                assert_eq!((loads(&s, far), s.project.hosted().filter(|hosted| Path::new(&hosted.path) == far).count()), (1, playing), "{case}");
+                s.hold_to(None);
+                user = s;
+            }
         }
     }
+}
 
-    plugins_are_looked_for_only_where_the_agent_may_read(&folders);
-    std::fs::remove_dir_all(&folders.dir).unwrap();
+/// The folder being in the read root says nothing of a link inside it.
+fn a_bundle_is_loaded_with_the_file_inside_it(folders: &Folders) {
+    let bundle = |name: &str| folders.read.join(name);
+    for name in ["own.vst3", "led.vst3"] {
+        std::fs::create_dir_all(bundle(name).join("Contents")).unwrap();
+    }
+    std::fs::write(bundle("own.vst3").join("Contents/code"), "").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&folders.far, bundle("led.vst3").join("Contents/code")).unwrap();
+    hosting::set_installed(["own.vst3", "led.vst3"].map(|name| found(&bundle(name), true)).to_vec());
+    let mut user = Session::default();
+    (0..2).for_each(|plugin| _ = run(&mut user, "plugin.addInstalled", json!({"plugin": plugin})));
+    let song = json!({"path": folders.read.join("bundles.loopproj")});
+    run(&mut user, "file.save", song.clone());
+    for (plugin, name) in ["own.vst3", "led.vst3"].into_iter().enumerate() {
+        loads(&user, &bundle(name));
+        let refused = cfg!(unix) && name == "led.vst3";
+        let mut s = Session::default();
+        s.hold_to(folders.agent());
+        let added = s.execute("plugin.addInstalled", &json!({"plugin": plugin}));
+        assert_eq!(added.is_err_and(|e| e.to_string().contains("outside the read root")), refused, "{name}");
+        assert_eq!(loads(&s, &bundle(name)), usize::from(!refused), "{name}");
+        let opened = run(&mut s, "file.open", song.clone());
+        assert_eq!(opened["warnings"].to_string().contains(name), refused, "{opened}");
+        assert_eq!(loads(&s, &bundle(name)), usize::from(!refused), "{name}");
+    }
 }
 
 /// The folders each look for installed plugins was given.
 static LOOKED: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
 
-fn plugins_are_looked_for_only_where_the_agent_may_read(folders: &Folders) {
+fn only_the_user_looks_for_plugins(folders: &Folders) {
     hosting::set_scanner(Box::new(|folders| LOOKED.lock().unwrap_or_else(PoisonError::into_inner).push(folders)));
     let looks = || std::mem::take(&mut *LOOKED.lock().unwrap_or_else(PoisonError::into_inner));
     let set = || prefs::stored().workspace.plugin_folders;
@@ -200,16 +276,16 @@ fn plugins_are_looked_for_only_where_the_agent_may_read(folders: &Folders) {
         run(&mut s, "options.set", json!({"plugin_folders": [outside]}));
         s.hold_to(folders.agent());
         let missing = folders.dir.join("missing");
-        for folder in [folders.dir.to_str().unwrap(), missing.to_str().unwrap()] {
+        for folder in [inside, folders.dir.to_str().unwrap(), missing.to_str().unwrap()] {
             let refused = s.execute(command, &params(folder)).unwrap_err().to_string();
-            assert!(refused.contains("outside the read root"), "{command}: {refused}");
+            assert!(refused.contains("only the user can add one"), "{command}: {refused}");
         }
         assert_eq!(set(), [outside], "{command}");
-        run(&mut s, command, params(inside));
-        assert_eq!(set(), [outside, inside], "{command}: what the user has set stays");
+        run(&mut s, "options.set", json!({"plugin_folders": [outside]}));
         run(&mut s, "plugin.folders", json!({"remove": outside}));
         assert!(s.execute("plugin.rescan", &json!({})).is_err() && looks().is_empty(), "{command}");
         s.hold_to(None);
+        run(&mut s, "plugin.folders", json!({"add": inside}));
         run(&mut s, "plugin.rescan", json!({}));
         assert_eq!(looks(), [[inside]], "{command}");
     }

@@ -77,7 +77,6 @@ fn commands_write_only_in_the_write_roots() {
         ("preset.delete", json!({"kind": "sampler", "name": "Mine"})),
         ("script.save", json!({"name": "Mine", "text": "transport.play"})),
         ("audio.batch", json!({"folder": outside, "out": outside.join("processed"), "ops": ["normalize"]})),
-        ("options.set", json!({"backup_folder": outside.join("backups")})),
         ("audio.commit", json!({})),
         ("audio.apply", json!({"op": "reverse"})),
         ("audio.edit", json!({"open": false})),
@@ -135,6 +134,8 @@ fn commands_read_only_in_the_read_roots() {
         ("preset.apply", json!({"name": "Mine"})),
         ("pads.fromFolder", json!({"path": outside, "channel": 1})),
         ("browser.list", json!({"path": outside})),
+        ("browser.addFolder", json!({"path": outside})),
+        ("browser.favorite", at("pad.wav")),
         ("browser.preview", at("pad.wav")),
         ("browser.preview", at("song.mid")),
         ("script.run", at("one.loopscript")),
@@ -469,6 +470,70 @@ fn a_file_is_not_written_where_a_folder_is() {
     }
     assert!(contents(&dir) == before);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// What is at a path is looked up only once the path is granted: it can be another computer's.
+#[test]
+fn a_path_outside_the_roots_is_refused_whatever_is_there() {
+    let dir = autosave::data_dir().unwrap();
+    let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+    for folder in [&inside, &outside] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let recovery = dir.join("autosave.loopproj");
+    let mut s = session(&outside);
+    s.hold_to(Some(Roots::new(std::slice::from_ref(&inside), std::slice::from_ref(&inside)).unwrap()));
+    let mut refused = |command: &str, params: Value| {
+        let refused = s.execute(command, &params).unwrap_err().to_string();
+        assert!(refused.contains("outside the"), "{command} {params}: {refused}");
+    };
+    for path in [&outside, &recovery] {
+        for command in ["file.save", "file.export", "file.exportMidi", "file.exportZip", "channel.saveState", "mixer.saveState"] {
+            refused(command, json!({"path": path, "format": if command == "file.export" { json!("wav") } else { Value::Null }}));
+        }
+    }
+    refused("audio.batch", json!({"folder": outside, "out": outside.join("../outside"), "ops": ["normalize"]}));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A save keeps what it replaces as a backup, which an agent that may only write the file could then
+/// read, or have another read, in a folder of its own.
+#[test]
+fn a_backup_shows_an_agent_no_file_that_it_may_not_read() {
+    let dir = autosave::data_dir().unwrap();
+    let [read, write, shared, apart] = ["read", "write", "shared", "apart"].map(|name| dir.join(name));
+    let grants = || Roots::new(&[read.clone(), shared.clone()], &[write.clone(), shared.clone()]).unwrap();
+    for (from, backups, kept) in
+        [(&write, &read, false), (&write, &write, false), (&write, &shared, false), (&write, &apart, true), (&shared, &shared, true), (&shared, &apart, true)]
+    {
+        for held in [true, false] {
+            let case = format!("{} to {}, held: {held}", from.display(), backups.display());
+            for folder in [&read, &write, &shared, &apart] {
+                std::fs::create_dir_all(folder).unwrap();
+            }
+            let song = from.join("song.loopproj");
+            let mut s = Session::default();
+            run(&mut s, "options.set", json!({"backup_folder": backups, "backups_keep": 5}));
+            run(&mut s, "options.project", json!({"title": "Secret"}));
+            run(&mut s, "file.save", json!({"path": song}));
+            run(&mut s, "file.new", json!({}));
+            s.hold_to(held.then(grants));
+            // Nor does it choose where the backups of others go.
+            for folder in [&shared, &write, Path::new("")] {
+                let set = s.execute("options.set", &json!({"backup_folder": folder}));
+                assert_eq!(set.is_err_and(|e| e.to_string().contains("only the user")), held && folder != backups, "{case}");
+                if !held {
+                    run(&mut s, "options.set", json!({"backup_folder": backups}));
+                }
+            }
+            let saved = run(&mut s, "file.save", json!({"path": song}));
+            let copies = contents(&dir).into_iter().filter(|(_, bytes)| String::from_utf8_lossy(bytes).contains("Secret")).count();
+            assert_eq!((copies, saved["backup"].is_string()), (usize::from(kept || !held), kept || !held), "{case}: {saved}");
+            assert_eq!(saved["warning"].to_string().contains("outside the read root"), held && !kept, "{case}: {saved}");
+            assert!(s.project.title != "Secret" && !std::fs::read_to_string(&song).unwrap().contains("Secret"), "{case}: it is saved");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
 }
 
 /// An earlier bridge names no write roots: what it runs with `engine.executeWithin` writes nothing.

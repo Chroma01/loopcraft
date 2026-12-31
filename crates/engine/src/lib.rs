@@ -453,6 +453,8 @@ pub struct Session {
     grants: Option<Roots>,
     /// Those of the last command that changed when audio is recorded: the take can begin much later.
     take_grants: Option<Roots>,
+    /// Those of the last `file.exit`, for [`Self::take_exit`].
+    pub(crate) exit_grants: Option<Roots>,
     pub project: Arc<Project>,
     /// Earlier states, oldest first, each with the label of the command that left it and whether
     /// that step put playlist tracks elsewhere: an undo or redo of such a step disarms the armed
@@ -584,6 +586,7 @@ impl Session {
             command_guard: None,
             grants: None,
             take_grants: None,
+            exit_grants: None,
             renderer: Arc::new(Mutex::new(Renderer::new(project.clone(), bank.clone(), DEFAULT_SAMPLE_RATE))),
             project,
             pattern_ids: Arc::default(),
@@ -1086,16 +1089,14 @@ impl Session {
 
     /// Whether a command may have the file `path` read for `plugin`: [`Self::may_use`], but for an
     /// installed plugin's own, which is loaded from the disk. (Named without its folder, the system
-    /// would look for that elsewhere.)
+    /// would look for that elsewhere. In a bundle, the file it loads can be a link that leads out.)
     fn may_have(&self, plugin: &Plugin, path: &str) -> Result<()> {
-        if plugin.hosted.as_deref().is_none_or(|hosted| hosted.path != path) {
-            return self.may_use(path);
-        }
+        let Some(hosted) = plugin.hosted.as_deref().filter(|hosted| hosted.path == path) else { return self.may_use(path) };
         self.may_read(path)?;
-        match &self.grants {
-            Some(_) if !std::path::Path::new(path).is_absolute() => Err(Error::BadParam(format!("{path} is outside the read roots: it names no folder"))),
-            _ => Ok(()),
+        if self.grants.is_some() && !std::path::Path::new(path).is_absolute() {
+            return Err(Error::BadParam(format!("{path} is outside the read roots: it names no folder")));
         }
+        self.may_read(loopcraft_audio::hosted::file_of(hosted))
     }
 
     /// Leaves out the files of the project just opened that the command may not have, whoever acts
@@ -1121,38 +1122,60 @@ impl Session {
     }
 
     /// An error where a file is read for `plugins` that a command may not use, and `known` does not
-    /// read it: left in the project, it would be read by whatever loads files next.
+    /// read it: left in the project, it would be read by whatever loads files next. An installed
+    /// plugin's own is read for each copy, so one in `known` is no leave for another.
     pub(crate) fn may_bring_in<'a>(&self, known: &Project, plugins: impl Iterator<Item = &'a Plugin>) -> Result<()> {
         if self.grants.is_none() {
             return Ok(());
         }
-        let known: std::collections::BTreeSet<&String> = known.plugins().flat_map(Plugin::reads).collect();
-        plugins
-            .flat_map(|plugin| plugin.reads().map(move |path| (plugin, path)))
-            .filter(|(_, path)| !known.contains(path))
-            .try_for_each(|(plugin, path)| self.may_have(plugin, path))
+        let copy = |plugin: &Plugin, path: &String| plugin.hosted.as_deref().filter(|hosted| hosted.path == *path).map(|hosted| hosted.uid);
+        let read = |plugin: &'a Plugin| plugin.reads().map(move |path| (plugin, path));
+        let mut known: std::collections::BTreeSet<_> = known.plugins().flat_map(|plugin| plugin.reads().map(move |path| (copy(plugin, path), path))).collect();
+        // (Of two with one uid, one was copied just now and is given its own.)
+        let mut had = |(plugin, path): &(&Plugin, &'a String)| match copy(plugin, path) {
+            Some(uid) => known.remove(&(Some(uid), path)),
+            None => known.contains(&(None, path)),
+        };
+        plugins.flat_map(read).filter(|read| !had(read)).try_for_each(|(plugin, path)| self.may_have(plugin, path))
     }
 
-    /// Whether a command may write to `path`: not over a recovery copy, nor where
-    /// [`Self::hold_to`] keeps it from.
+    /// Whether a command may write to `path`: not where [`Self::hold_to`] keeps it from (asked first:
+    /// nothing is looked up there, which can be another computer's), nor over a recovery copy.
     pub(crate) fn may_write(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
         let path = path.as_ref();
+        granted(self.grants(), path, Access::Write)?;
         if autosave::is_recovery_file(path) {
             let path = path.display();
             return Err(Error::BadParam(format!(
                 "{path} is kept for a recovery copy, which goes once its work is recovered or discarded: choose another name"
             )));
         }
-        granted(self.grants(), path, Access::Write)
+        Ok(())
     }
 
     /// [`Self::may_write`] for a file. Over a folder it cannot be written, but its temporary file is
     /// made beside that folder: with a write root, outside of it.
     pub(crate) fn may_write_file(&self, path: &str) -> Result<()> {
+        self.may_write(path)?;
         if self.grants.is_some() && std::path::Path::new(path).is_dir() {
             return Err(Error::BadParam(format!("{path} is a folder: name a file in it")));
         }
-        self.may_write(path)
+        Ok(())
+    }
+
+    /// Whether a save over `path` may keep what is there as a backup: a command that may not read it
+    /// must not find it in the backup folder, if that is in its own folders.
+    pub(crate) fn may_back_up(&self, path: &str) -> Result<()> {
+        self.may_read(path).or_else(|refused| {
+            let kept = prefs::with(|p| p.workspace.backups_keep) > 0;
+            let within = |dir: std::path::PathBuf| self.may_read(&dir).is_ok() || self.may_write(&dir).is_ok();
+            if kept && workspace::backup_folder().is_some_and(within) { Err(refused) } else { Ok(()) }
+        })
+    }
+
+    /// File > Exit was run as a command: that it was, once, and the grants it was run under.
+    pub fn take_exit(&mut self) -> Option<Option<Roots>> {
+        std::mem::take(&mut self.view.tools.exit).then(|| self.exit_grants.take())
     }
 
     /// While it plays with audio recording on, what decides when a take begins: whether the song

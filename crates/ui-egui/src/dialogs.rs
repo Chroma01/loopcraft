@@ -142,6 +142,11 @@ impl<T> Waiting<T> {
         Waiting { then, grants: app.session.grants().cloned() }
     }
 
+    /// What was asked for under `grants`, by a command that left it to the app.
+    pub(crate) fn asked_under(grants: Option<Roots>, then: T) -> Self {
+        Waiting { then, grants }
+    }
+
     /// Runs it with `run`, held as it was asked for.
     pub(crate) fn run(self, app: &mut LoopcraftApp, run: impl FnOnce(&mut LoopcraftApp, T)) {
         let in_force = app.session.grants().cloned();
@@ -197,7 +202,7 @@ pub(crate) struct Pending {
     /// File ▸ Exit ran: the window closes at the end of this root pass.
     exit: bool,
     /// The close the app sent itself, which the close guard lets through.
-    leaving: bool,
+    pub(crate) leaving: bool,
     /// The unsaved work the user let go by that exit (`work_let_go`).
     let_go: Option<Work>,
 }

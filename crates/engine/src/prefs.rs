@@ -944,11 +944,12 @@ fn recent(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"recent": []}));
     }
     if p.get("index").is_none() {
-        let listed = |path: &String| json!({"path": path, "exists": std::path::Path::new(path).is_file()});
+        let listed = |path: &String| json!({"path": path, "exists": s.may_read(path).ok().map(|()| std::path::Path::new(path).is_file())});
         return Ok(json!({"recent": prefs.recent_projects.iter().map(listed).collect::<Vec<_>>()}));
     }
     let i = index(p, "index", 0)?;
     let path = prefs.recent_projects.get(i).cloned().ok_or_else(|| missing("recent project", i))?;
+    s.may_read(&path)?;
     if !std::path::Path::new(&path).is_file() {
         prefs.recent_projects.remove(i);
         commit(s, prefs)?;
@@ -991,16 +992,14 @@ pub(crate) fn set(s: &mut Session, p: &Value) -> Result<Value> {
         let known: Vec<&str> = fields.keys().map(String::as_str).collect();
         return Err(Error::BadParam(format!("unknown setting {}; the settings are {}", unknown.join(", "), known.join(", "))));
     }
-    // Backups are written there from now on.
-    if let Some(folder) = given.get("backup_folder").and_then(Value::as_str).filter(|folder| !folder.is_empty()) {
-        s.may_write(folder)?;
+    // What the user saves later is copied there.
+    if s.grants().is_some() && given.get("backup_folder").is_some_and(|folder| *folder != json!(s.prefs().workspace.backup_folder)) {
+        return Err(Error::BadParam("the backup folder is outside the agent's file grants: only the user can choose it".into()));
     }
     // Plugins are looked for there from now on.
-    let known = s.prefs().workspace.plugin_folders;
-    for folder in given.get("plugin_folders").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
-        if !known.iter().any(|had| had == folder) {
-            s.may_read(folder)?;
-        }
+    let (known, folders) = (s.prefs().workspace.plugin_folders, given.get("plugin_folders").and_then(Value::as_array));
+    if folders.into_iter().flatten().filter_map(Value::as_str).any(|folder| !known.iter().any(|had| had == folder)) {
+        crate::hosting::may_look(s)?;
     }
     // A depth no file is written in is an error, not quietly another one.
     if let Some(bits) = given.get("record_bits").filter(|bits| !RECORD_BITS.iter().any(|ok| bits.as_u64() == Some(u64::from(*ok)))) {

@@ -140,8 +140,9 @@ fn keep(list: &mut Vec<String>, path: &str, on: bool) {
     }
 }
 
-fn add_folder(_: &mut Session, p: &Value) -> Result<Value> {
+fn add_folder(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
+    s.may_read(path)?;
     if !Path::new(path).is_dir() {
         return Err(Error::NotFound(format!("folder {path}")));
     }
@@ -165,7 +166,7 @@ fn automation_row(item: &str) -> bool {
 
 const AUTOMATION_ROW: &str = "browser.automation";
 
-fn favorite(_: &mut Session, p: &Value) -> Result<Value> {
+fn favorite(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(item) = text(p, "item").filter(|item| !item.is_empty()) {
         if automation_row(item) {
             return Err(Error::BadParam(format!("{item} is an automation clip: star it with automation.favorite, which keeps the star in the project")));
@@ -177,6 +178,9 @@ fn favorite(_: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
     let marked = favorites().iter().any(|f| f == path);
     let on = flag(p, "on")?.unwrap_or(!marked);
+    if on {
+        s.may_read(path)?;
+    }
     // A favourite that has since gone missing can still be taken off the list.
     if on && !Path::new(path).is_file() {
         return Err(Error::NotFound(format!("file {path}")));
@@ -270,11 +274,11 @@ fn find_files(s: &Session, query: &str, limit: usize) -> (Vec<Value>, bool) {
     let mut queue: VecDeque<(PathBuf, usize)> = folders().into_iter().map(|f| (PathBuf::from(f), 0)).collect();
     let (mut found, mut budget, mut seen) = (Vec::new(), MAX_WALK, HashSet::new());
     while let Some((dir, depth)) = queue.pop_front() {
-        // A folder added twice, inside another added one or reached again by a link is read once.
-        if !seen.insert(std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone())) {
+        if s.may_read(&dir).is_err() {
             continue;
         }
-        if s.may_read(&dir).is_err() {
+        // A folder added twice, inside another added one or reached again by a link is read once.
+        if !seen.insert(std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone())) {
             continue;
         }
         // A folder that cannot be read (gone, or not ours to read) has nothing to offer.

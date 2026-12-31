@@ -90,7 +90,7 @@ pub const CORE: &[Command] = &[
     }),
     no_history(cmd("file.exit", "Exit", "File/Exit", "Alt+F4", "", |s, _| {
         // Closing the window is the frontend's: it takes the request on its next frame.
-        s.view.tools.exit = true;
+        (s.view.tools.exit, s.exit_grants) = (true, s.grants().cloned());
         Ok(json!({"exit": true}))
     })),
     cmd("help.welcome", "Welcome", "Help/Welcome", "", "open? (toggles when omitted)", |s, p| toggle(s, p, |v| &mut v.welcome)),
@@ -597,7 +597,8 @@ fn save_path(s: &Session, p: &Value) -> Result<String> {
 fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
     let path = save_path(s, p)?;
     let json = project_bytes(s)?;
-    let out = crate::workspace::write_project(&path, &json).map_err(|e| Error::Io(format!("{path}: {e}")))?;
+    let backup = s.may_back_up(&path).map_err(|e| e.to_string());
+    let out = crate::workspace::write_project(&path, &json, backup).map_err(|e| Error::Io(format!("{path}: {e}")))?;
     Ok(finish_save(s, path, out))
 }
 

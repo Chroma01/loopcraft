@@ -150,11 +150,17 @@ pub(crate) fn mark(s: &mut Session, n: &Value, p: &Value) -> Result<Value> {
     Ok(json!({"installed": at, "key": key, "favorite": options.favorite_installed.contains(&key), "hidden": options.hidden_installed.contains(&key)}))
 }
 
-fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
-    // It goes through the standard plugin folders too, and replaces the list the user has.
-    if s.grants().is_some() {
-        return Err(Error::BadParam("plugin folders are outside the agent's file grants: only the user can look for installed plugins".into()));
+/// An error for an agent: a look for installed plugins loads each one it finds, links followed, goes
+/// through the standard folders too, and replaces the list the user has.
+pub(crate) fn may_look(s: &Session) -> Result<()> {
+    match s.grants() {
+        Some(_) => Err(Error::BadParam("plugin folders are outside the agent's file grants: only the user can add one or look for installed plugins".into())),
+        None => Ok(()),
     }
+}
+
+fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
+    may_look(s)?;
     if !start_scan(s.prefs().workspace.plugin_folders) {
         return Err(Error::BadParam("this build of LoopCraft does not look for installed plugins".into()));
     }
@@ -164,7 +170,7 @@ fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
 fn folders(s: &mut Session, p: &Value) -> Result<Value> {
     let mut folders = s.prefs().workspace.plugin_folders;
     if let Some(add) = crate::commands::text(p, "add").map(str::trim).filter(|f| !f.is_empty()) {
-        s.may_read(add)?;
+        may_look(s)?;
         if !std::path::Path::new(add).is_dir() {
             return Err(Error::BadParam(format!("{add} is no folder")));
         }

@@ -217,7 +217,7 @@ fn a_chooser_that_is_answered_late_is_held_to_the_write_root_it_was_opened_under
 }
 
 #[test]
-fn a_backup_folder_that_is_chosen_late_is_held_to_the_write_root() {
+fn only_the_user_chooses_the_backup_folder() {
     let dir = sandbox("grants-backups");
     let (inside, outside) = (dir.join("inside"), dir.join("outside"));
     std::fs::create_dir_all(&inside).unwrap();
@@ -226,7 +226,7 @@ fn a_backup_folder_that_is_chosen_late_is_held_to_the_write_root() {
     let files = Arc::new(ScriptedFiles::held());
     rig.borrow_mut().h.state_mut().attach_files(files.clone());
     execute(&mut agent, "options.files", json!({"open": true}));
-    for (folder, by_agent, set) in [(&outside, true, None), (&inside, true, Some(&inside)), (&outside, false, Some(&outside))] {
+    for (folder, by_agent, set) in [(&outside, true, None), (&inside, true, None), (&outside, false, Some(&outside))] {
         if by_agent {
             agent.call("ui.click", &json!({"id": "files.backup.browse"})).unwrap();
         } else {
@@ -402,6 +402,9 @@ fn a_question_of_one_agent_is_not_answered_by_another() {
         ("file.new", "confirm.save"),
         ("file.new", "confirm.wait"),
         ("file.new", "confirm.canceljob"),
+        ("file.exit", "confirm.dontSave"),
+        ("file.exit", "confirm.save"),
+        ("file.exit", "confirm.canceljob"),
         ("mixer.set", "Enter"),
         ("preset.save", "confirm.replace"),
     ];
@@ -435,12 +438,17 @@ fn a_question_of_one_agent_is_not_answered_by_another() {
             for grants in [None, Some(roots(&own))] {
                 app.session.hold_to(grants);
                 match command {
-                    "file.new" => app.invoke_with(command, json!({})),
+                    "file.exit" if app.session.grants().is_some() => {}
+                    "file.new" | "file.exit" => app.invoke_with(command, json!({})),
                     "preset.save" => app.ask("Save preset", "Mine", command, json!({"channel": channel})),
                     _ => app.ask("Rename", "Verse", command, json!({"insert": 1})),
                 }
             }
             app.session.hold_to(None);
+        }
+        if command == "file.exit" {
+            // A command that the app sees to later.
+            execute(&mut asker, command, json!({}));
         }
         rig.borrow_mut().frames(3);
         if command == "preset.save" {
@@ -470,19 +478,21 @@ fn a_question_of_one_agent_is_not_answered_by_another() {
         rig.frames(5);
         assert!(answer == "Enter" || !rig.has(answer), "{case}: it was answered");
         let (app, now) = (rig.app(), contents(&dir));
-        let started_anew = app.session.project.tempo != 133.0;
+        let (started_anew, left) = (app.session.project.tempo != 133.0, app.pending.leaving);
         let done = match (command, answer) {
             ("file.new", "confirm.dontSave") => started_anew,
             ("file.new", "confirm.save") => started_anew && now != files,
             ("file.new", "confirm.wait") => app.jobs.after.as_ref().unwrap().then.0 == command,
             ("file.new", _) => started_anew && !app.session.jobs.busy(),
+            ("file.exit", "confirm.save") => left && now != files,
+            ("file.exit", _) => left && !app.session.jobs.busy(),
             ("mixer.set", _) => app.session.project.mixer[1].name == "Verse",
             _ => now != files,
         };
         let may = matches!(by, By::Asker | By::SameFolders | By::User);
         assert_eq!(done, may, "{case}: {}", app.status);
         if !may {
-            assert!(!started_anew && now == files && app.status.contains("Another agent"), "{case}: {}", app.status);
+            assert!(!started_anew && !left && now == files && app.status.contains("Another agent"), "{case}: {}", app.status);
             assert_eq!(app.session.jobs.busy(), matches!(answer, "confirm.wait" | "confirm.canceljob"), "{case}");
         }
         assert!(app.session.grants().is_none(), "{case}");

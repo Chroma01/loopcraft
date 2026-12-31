@@ -25,15 +25,17 @@ in `recordings/` beside it. These are held to the roots like the files you name:
 
 - What a project you open names outside the read roots, installed plugins too, is not loaded, nor
   packed or copied by an export, and the answer says so. Other commands that would bring such a file
-  in are refused. Edits, renders and takes that were put in a write root can be used while they are
+  in, or load another copy of such a plugin, are refused. A plugin that is a folder also needs the
+  file inside it that is loaded in the read roots. Edits, renders and takes that were put in a write root can be used while they are
   loaded, and are exported as they were loaded.
-- Folders to look for installed plugins in can only be added from the read roots. Only the user can
-  start the search (`plugin.rescan`).
+- Only the user can add folders to look for installed plugins in, or start the search
+  (`plugin.rescan`).
 - Save the project inside a write root before a command that writes beside it.
 - Presets, templates and scripts in the user data folder are read only if it is in the read roots,
   and are not written. Recovery copies are left for the user to open, recover or discard.
-- LoopCraft's own preferences and backups are still written; `backup_folder` can only be set to a
-  folder in a write root.
+- LoopCraft's own preferences and backups are still written, but only the user can choose the
+  `backup_folder`. A save over a file outside the read roots keeps no backup if the backup
+  folder is in a read or write root, and the answer says so.
 
 Over the bridge the app does these checks, for clicks and keys as well; an app too old to do so
 refuses the request. While clicks and keys play, the same holds for what the user does. What waits

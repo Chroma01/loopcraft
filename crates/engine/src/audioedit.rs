@@ -1215,12 +1215,12 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
         text(p, "out").map(str::to_string).or_else(|| dialog.as_ref().map(|b| b.out.clone())).filter(|o| !o.is_empty()).unwrap_or_else(|| processed(&folder));
     let edits = batch_edits(s, p)?;
     let io = |e: std::io::Error| Error::Io(format!("{folder}: {e}"));
+    s.may_read(&folder)?;
+    s.may_write(&out)?;
     let same = |a: &str, b: &str| std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(a, b)| a == b);
     if same(&folder, &out) || Path::new(&folder) == Path::new(&out) {
         return Err(Error::BadParam("the files go into another folder: the originals are never written over".into()));
     }
-    s.may_read(&folder)?;
-    s.may_write(&out)?;
     let audio_file = |path: &PathBuf| {
         let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
         path.is_file() && loopcraft_audiofile::EXTENSIONS.contains(&ext.as_str())
