@@ -3179,7 +3179,7 @@ impl Renderer {
             let channel = channels.get(ch)?;
             Some((Place::Channel(ch), if channel.insert < inserts { channel.insert } else { 0 }, failed(&channel.plugin)?))
         });
-        let effects = mixer.iter().enumerate().flat_map(|(insert, track)| {
+        let effects = mixer.iter().enumerate().filter(|(_, track)| !track.bypass).flat_map(|(insert, track)| {
             let on = track.effects.iter().enumerate().filter(|(_, slot)| slot.enabled && slot.plugin.kind == PluginKind::HostedEffect);
             on.filter_map(move |(slot, s)| Some((Place::Effect { insert, slot }, insert, failed(&s.plugin)?)))
         });
