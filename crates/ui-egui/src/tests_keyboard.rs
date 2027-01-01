@@ -700,6 +700,21 @@ fn repeated_start_trims_stay_on_the_same_overlapping_note() {
     got.sort_unstable();
     assert_eq!(got, [(24, 60, 120), (60, 60, 48)]);
     assert_eq!(rig.app().piano.cursor, (tick(24), 60));
+
+    // bflatastic's cursor-return case: Alt+-, Up, Down, Alt+- clears the repeat-trim target on
+    // navigation so the final press trims the later-drawn note (24..72 -> 48..72) at tick 24.
+    rig.run("note.clear", json!({}));
+    rig.run("note.add", json!({"start": 0, "key": 60, "len": 96}));
+    rig.run("note.add", json!({"start": 24, "key": 60, "len": 48}));
+    rig.h.state_mut().piano.selected.clear();
+    rig.h.state_mut().piano.cursor = (tick(0), 60);
+    rig.frames(2);
+    press(&mut rig, alt, Key::Minus);
+    press(&mut rig, Modifiers::NONE, Key::ArrowUp);
+    press(&mut rig, Modifiers::NONE, Key::ArrowDown);
+    press(&mut rig, alt, Key::Minus);
+    assert!(rig.app().piano.selected.is_empty());
+    assert_eq!(notes(&rig), [(24, 60, 72), (48, 60, 24)]);
 }
 
 /// The pattern picker lies beside the grid in the same playlist. Select All there acts on the

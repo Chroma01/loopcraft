@@ -1899,6 +1899,32 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, cx: &mut BodyCx<'_>) {
     if let Some((_, pick)) = last {
         taken.fired.push(pick.clone());
     }
+    let arrow_nav = app.piano.on_grid
+        && ui.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if !modifiers.alt
+                )
+            })
+        });
+    if arrow_nav
+        || app.piano.trim_target.as_ref().is_some_and(|t| {
+            !Arc::ptr_eq(&t.project, &app.session.project)
+                || t.channel_id != ch.id
+                || t.pattern != pattern
+                || t.cursor != (ticks(app.piano.cursor.0), app.piano.cursor.1)
+                || !app.piano.selected.is_empty()
+                || !app.piano.on_grid
+        })
+    {
+        app.piano.trim_target = None;
+    }
     taken.run(app);
     if let Some(asked) = asked {
         asked.settle(app, ui.input(|i| i.focused && i.pointer.primary_down()));
