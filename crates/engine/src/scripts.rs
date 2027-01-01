@@ -516,7 +516,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     if s.scripts.depth == 0 {
         s.scripts.left = MAX_STEPS;
     }
-    let mut runner = Runner { vars: if typed { vars.clone() } else { BTreeMap::new() }, ..Runner::default() };
+    let mut runner = Runner { vars: if typed { std::mem::take(&mut s.scripts.vars) } else { BTreeMap::new() }, ..Runner::default() };
     s.scripts.depth += 1;
     s.scripts.bases.push(before.clone());
     let outcome = runner.block(s, &script.lines);

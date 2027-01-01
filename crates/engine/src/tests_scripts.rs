@@ -302,6 +302,10 @@ fn typed_scripts_roll_back_variables_on_failure_and_clear_loop_index() {
     assert!(err.contains("${i} counts the turns of a repeat"), "{err}");
     let err = typed(&mut s, "transport.tempo {\"bpm\": ${z}}").unwrap_err().to_string();
     assert!(err.contains("no variable $z is set"), "{err}");
+
+    typed(&mut s, "transport.tempo {\"bpm\": 128}").unwrap();
+    let nested = typed(&mut s, r#"script.run {"text": "stop if $result == null\ntransport.tempo {\"bpm\": 140}", "typed": true}"#).unwrap();
+    assert_eq!((s.project.tempo, &nested["result"]["stopped"]), (128.0, &json!(true)));
 }
 
 /// The fenced `loopscript` blocks of a manual page.
