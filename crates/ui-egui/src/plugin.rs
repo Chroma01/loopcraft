@@ -27,6 +27,7 @@ use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::{HAlign, PaintShape, StrokeWidth};
 use craft::ui::runtime::env::{Env, Label, with_env};
+use craft::ui::runtime::focus::FocusRequest;
 use craft::ui::style::{SurfaceKind, TypeRole};
 use craft::ui::tabs::{Tab, TabKind, TabStrip, TabWidth};
 use craft::ui::text::TextField;
@@ -359,15 +360,17 @@ pub(crate) fn soundfont_picker(app: &mut LoopcraftApp, ui: &mut Ui, channel: usi
         .show(ui);
     let limit = d.max as usize + 1;
     let mut picked = None;
-    let menu = Menu::new("Instruments").automation_key(format!("{id}.menu")).opened_by(&opener.response, Trigger::Click).show(ui, |ui, menu| {
+    let menu = Menu::new("Instruments").automation_key(format!("{id}.menu")).opened_by(&opener.response, Trigger::Click).show(ui, |ui, _| {
         if !was_open {
             app.soundfont_search.clear();
         }
-        // The search box opens ready to type into and drives the menu: arrows move the
-        // highlighted row and Enter chooses it (or the first match) while focus stays here.
-        let _field = TextField::search("Search presets", Bind::bound(&mut app.soundfont_search))
+        // The search box opens ready to type into: Enter chooses the first match, and
+        // Up/Down move real keyboard focus into the menu rows so the menu reveals focused
+        // rows and exposes them to assistive technology.
+        let field = TextField::search("Search presets", Bind::bound(&mut app.soundfont_search))
             .placeholder("Search name or bank:program…")
-            .drives(menu.resolved.id)
+            .submits()
+            .up_down_reports()
             .automation_key(format!("{id}.search"))
             .sizing(Sizing::FillWidth)
             .default_stop()
@@ -378,18 +381,29 @@ pub(crate) fn soundfont_picker(app: &mut LoopcraftApp, ui: &mut Ui, channel: usi
         }
         let query = app.soundfont_search.trim().to_lowercase();
         let words: Vec<&str> = query.split_whitespace().collect();
-        let mut shown = 0usize;
-        for (i, preset) in sf.presets.iter().take(limit).enumerate() {
-            if !preset_matches(preset, &words) {
-                continue;
+        let matches: Vec<(usize, &loopcraft_dsp::Preset)> = sf.presets.iter().take(limit).enumerate().filter(|(_, p)| preset_matches(p, &words)).collect();
+        if field.submitted
+            && let Some(&(first, _)) = matches.first()
+        {
+            picked = Some(first);
+            // The field is no menu row: its pick closes the list as a row's would.
+            Menu::close_after_pick(ui);
+        }
+        let focus_row = match field.up_down {
+            Some(false) => matches.first().map(|&(i, _)| i),
+            Some(true) => matches.last().map(|&(i, _)| i),
+            None => None,
+        };
+        for &(i, preset) in &matches {
+            let mut row = MenuItem::new(craft::keymap::mnemonic::literal(&label(preset))).radio_mark(i == current).automation_key(format!("{id}.{i}"));
+            if focus_row == Some(i) {
+                row = row.request_focus(FocusRequest::Take);
             }
-            shown += 1;
-            let row = MenuItem::new(craft::keymap::mnemonic::literal(&label(preset))).radio_mark(i == current).automation_key(format!("{id}.{i}"));
             if row.show(ui).ran {
                 picked = Some(i);
             }
         }
-        if shown == 0 {
+        if matches.is_empty() {
             Text::new("No preset matches that search.").shade(Shade::Muted).show(ui);
         }
     });
@@ -1076,6 +1090,9 @@ mod tests {
         assert!(rig.h.query_by_label("Piano & Strings (9:5)").is_some());
         assert!(rig.h.get_by_label("Search presets").accesskit_node().is_focused());
         press(&mut rig, Key::ArrowDown);
+        assert!(rig.h.get_by_label("Piano (0:5)").accesskit_node().is_focused());
+        press(&mut rig, Key::ArrowDown);
+        assert!(rig.h.get_by_label("Piano (8:5)").accesskit_node().is_focused());
         press(&mut rig, Key::Escape);
         let selector = rig.h.get_by_role_and_label(Role::Button, "SoundFont preset").accesskit_node();
         assert!(selector.is_focused());
@@ -1118,7 +1135,9 @@ mod tests {
         assert!(rig.has(&format!("{opener}.0")) && rig.has(&format!("{opener}.2")));
         assert!(!rig.has(&format!("{opener}.1")) && !rig.has(&format!("{opener}.3")));
         rig.key("Down");
+        assert!(rig.h.get_by_label("Grand Piano (0:0)").accesskit_node().is_focused());
         rig.key("Down");
+        assert!(rig.h.get_by_label("Piano & Strings (8:5)").accesskit_node().is_focused());
         rig.key("Enter");
         assert_eq!(current(&rig), 2.0);
         assert!(!rig.has(&search));
@@ -1160,6 +1179,57 @@ mod tests {
         assert!(!rig.has(&search));
         assert!(rig.has(&opener));
         assert!(rig.h.get_by_role_and_label(Role::Button, "SoundFont preset").accesskit_node().is_focused());
+    }
+
+    #[test]
+    fn the_soundfont_player_scrolls_long_filtered_matches_into_view_and_focus() {
+        use crate::rig::Rig;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut session = loopcraft_engine::Session::default();
+        let mut presets: Vec<loopcraft_dsp::Preset> =
+            (0..80u16).map(|program| loopcraft_dsp::Preset { name: format!("Lead {program:02}"), bank: 0, program, regions: Vec::new() }).collect();
+        presets.push(loopcraft_dsp::Preset { name: "Bass 00".into(), bank: 0, program: 80, regions: Vec::new() });
+        session.add_soundfont("long.sf2", loopcraft_dsp::SoundFont { presets, ..Default::default() });
+        session.execute("channel.add", &json!({"kind": "sound-font", "sample": "long.sf2"})).unwrap();
+        let (channel, id) = (session.channel, session.project.channels[session.channel].id);
+        let mut rig = Rig::sized(session, 1.0 / 60.0, egui::vec2(800.0, 420.0), 1.0, |app| app);
+        rig.h.state_mut().open_plugin(PluginTarget::Channel(id));
+        rig.frames(3);
+        let tag = format!("plugin.Channel({channel})");
+        let opener = format!("{tag}.instrument");
+        let search = format!("{opener}.search");
+        let current = |rig: &Rig| rig.app().session.project.channels[channel].plugin.get(soundfont::PRESET);
+        let visible = |rig: &Rig, key: &str| {
+            let tree = rig.tree();
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, rig.size());
+            tree.find_key(key).into_iter().any(|node| !tree.clipped(node) && tree.bounds_of(node).is_some_and(|rect| window.contains_rect(rect)))
+        };
+
+        rig.click(&opener);
+        rig.text("lead");
+        assert!(!rig.has(&format!("{opener}.80")));
+        let target = (0..80).find(|&i| !visible(&rig, &format!("{opener}.{i}"))).expect("list overflows viewport");
+        assert!(target > 0 && target < 80);
+        assert!(!visible(&rig, &format!("{opener}.79")));
+
+        // First Down enters row 0 from the search box; the next `target` presses reach row `target`.
+        for _ in 0..=target {
+            rig.key("Down");
+        }
+        let target_key = format!("{opener}.{target}");
+        assert!(visible(&rig, &target_key), "active row {target} should scroll into view");
+        assert_eq!(rig.focused().as_deref(), Some(target_key.as_str()));
+        assert!(rig.h.get_by_label(&format!("Lead {target:02} (0:{target})")).accesskit_node().is_focused());
+
+        // End jumps to the last match, reveals it, exposes it as focused, and Enter picks it.
+        rig.key("End");
+        let last_key = format!("{opener}.79");
+        assert!(visible(&rig, &last_key), "last row should scroll into view on End");
+        assert_eq!(rig.focused().as_deref(), Some(last_key.as_str()));
+        assert!(rig.h.get_by_label("Lead 79 (0:79)").accesskit_node().is_focused());
+        rig.key("Enter");
+        assert_eq!(current(&rig), 79.0);
+        assert!(!rig.has(&search));
     }
 
     #[test]
