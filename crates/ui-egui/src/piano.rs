@@ -216,12 +216,16 @@ enum GridCommand {
     Lengthen,
     #[command(id = "pianoRoll.shorten", label = "Shorten notes", default = "-")]
     Shorten,
+    #[command(id = "pianoRoll.startEarlier", label = "Lengthen notes at the start", default = "Alt+=", default = "Alt++")]
+    StartEarlier,
+    #[command(id = "pianoRoll.startLater", label = "Shorten notes at the start", default = "Alt+-")]
+    StartLater,
     #[command(id = "pianoRoll.deleteNotes", label = "Delete notes at cursor", default = "Delete", default = "Backspace")]
     DeleteNotes,
 }
 
 impl GridCommand {
-    const ALL: [GridCommand; 13] = [
+    const ALL: [GridCommand; 15] = [
         GridCommand::AddNote,
         GridCommand::SelectNote,
         GridCommand::MoveLeft,
@@ -234,6 +238,8 @@ impl GridCommand {
         GridCommand::MoveDownOctave,
         GridCommand::Lengthen,
         GridCommand::Shorten,
+        GridCommand::StartEarlier,
+        GridCommand::StartLater,
         GridCommand::DeleteNotes,
     ];
 
@@ -254,6 +260,8 @@ impl GridCommand {
             GridCommand::MoveDownOctave => ("pianoRoll.moveDown", json!({"semitones": 12})),
             GridCommand::Lengthen => ("pianoRoll.lengthen", json!({"grid": step})),
             GridCommand::Shorten => ("pianoRoll.shorten", json!({"grid": step})),
+            GridCommand::StartEarlier => ("pianoRoll.startEarlier", json!({"grid": step})),
+            GridCommand::StartLater => ("pianoRoll.startLater", json!({"grid": step})),
             GridCommand::DeleteNotes => ("pianoRoll.deleteNotes", json!({})),
         }
     }
@@ -303,6 +311,20 @@ fn grid_command(app: &mut LoopcraftApp, ctx: &egui::Context, command: GridComman
             (_, Some([len])) => format!("Note {} long", readout::length(len.as_u64().unwrap_or(0) as u32, bar)),
             (changed, _) => format!("{} {}", count(changed), if lengthen { "lengthened" } else { "shortened" }),
         },
+        GridCommand::StartEarlier | GridCommand::StartLater if picked.is_empty() => "No note here".to_string(),
+        GridCommand::StartEarlier | GridCommand::StartLater => {
+            if app.piano.selected.is_empty()
+                && let Some(to) = out["cursor"].as_u64()
+            {
+                app.piano.cursor.0 = at(to.min(u64::from(MAX_TICK)) as u32);
+            }
+            let earlier = command == GridCommand::StartEarlier;
+            match (out["changed"].as_u64().unwrap_or(0) as usize, out["lens"].as_array().map(Vec::as_slice)) {
+                (0, _) => format!("Cannot {} further", if earlier { "lengthen" } else { "shorten" }),
+                (_, Some([len])) => format!("Note {} long", readout::length(len.as_u64().unwrap_or(0) as u32, bar)),
+                (changed, _) => format!("{} {}", count(changed), if earlier { "lengthened" } else { "shortened" }),
+            }
+        }
         _ if picked.is_empty() => "No note here".to_string(),
         _ if out["moved"] != true => "Cannot move further".to_string(),
         _ => {

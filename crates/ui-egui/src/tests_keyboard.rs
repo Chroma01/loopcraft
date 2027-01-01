@@ -581,6 +581,60 @@ fn the_grid_keys_are_commands_one_undo_step_each_rebound_like_any_and_the_grids_
     assert!(rig.app().transport.tick < 768.0, "the song position went back to the marker");
 }
 
+#[test]
+fn note_starts_are_trimmed_with_alt_equals_and_alt_minus_on_the_piano_roll() {
+    let mut rig = rig();
+    let (none, alt) = (Modifiers::NONE, Modifiers::ALT);
+    let tick = |ticks: u32| crate::grid::tick(ticks as f32);
+    let steps = |rig: &Rig| rig.app().session.history().0.len();
+    rig.run("view.pianoRoll", json!({"open": true}));
+    rig.send("ui.focus", json!({"id": "piano"}));
+    rig.frames(3);
+    // Write a 3-step note starting at step 1 (tick 24), ending at tick 96.
+    press(&mut rig, none, Key::ArrowRight);
+    press(&mut rig, none, Key::Insert);
+    press(&mut rig, none, Key::Equals);
+    assert_eq!(notes(&rig), [(TICKS, 60, 3 * TICKS)]);
+    // Deselect so Alt+- and Alt+= act on the note under the cursor and follow its start.
+    rig.h.state_mut().piano.selected.clear();
+    rig.frames(2);
+    let before = steps(&rig);
+    press(&mut rig, alt, Key::Minus);
+    assert_eq!(steps(&rig), before + 1);
+    assert_eq!((notes(&rig), rig.app().piano.cursor), (vec![(2 * TICKS, 60, 2 * TICKS)], (tick(2 * TICKS), 60)));
+    press(&mut rig, alt, Key::Minus);
+    assert_eq!((notes(&rig), rig.app().piano.cursor), (vec![(3 * TICKS, 60, TICKS)], (tick(3 * TICKS), 60)));
+    // Stops at 1 step without changing end.
+    press(&mut rig, alt, Key::Minus);
+    assert_eq!(notes(&rig), [(3 * TICKS, 60, TICKS)]);
+    // Alt+= and Alt++ move the start earlier while preserving the note end (tick 96), stopping at 0.
+    press(&mut rig, alt, Key::Equals);
+    assert_eq!(notes(&rig), [(2 * TICKS, 60, 2 * TICKS)]);
+    press(&mut rig, alt, Key::Plus);
+    press(&mut rig, alt, Key::Plus);
+    assert_eq!(notes(&rig), [(0, 60, 4 * TICKS)]);
+    press(&mut rig, alt, Key::Equals);
+    assert_eq!(notes(&rig), [(0, 60, 4 * TICKS)]);
+    // Undo restores the previous trim step (the no-op Alt+= added none).
+    rig.run("edit.undo", json!({}));
+    assert_eq!(notes(&rig), [(TICKS, 60, 3 * TICKS)]);
+    // Multi-note selection trims all selected notes without moving the cursor.
+    rig.run("note.add", json!({"start": 6 * TICKS, "key": 64, "len": 2 * TICKS}));
+    rig.h.state_mut().piano.selected = vec![0, 1];
+    rig.h.state_mut().piano.cursor = (tick(0), 60);
+    rig.frames(2);
+    press(&mut rig, alt, Key::Minus);
+    assert_eq!(notes(&rig), [(2 * TICKS, 60, 2 * TICKS), (7 * TICKS, 64, TICKS)]);
+    assert_eq!(rig.app().piano.cursor, (tick(0), 60));
+    // Rebinding pianoRoll.startLater disables Alt+- and enables the new binding.
+    rig.run("options.shortcut", json!({"command": "pianoRoll.startLater", "shortcut": "Ctrl+K"}));
+    press(&mut rig, alt, Key::Minus);
+    assert_eq!(notes(&rig), [(2 * TICKS, 60, 2 * TICKS), (7 * TICKS, 64, TICKS)]);
+    press(&mut rig, Modifiers::COMMAND, Key::K);
+    assert_eq!(notes(&rig), [(3 * TICKS, 60, TICKS), (7 * TICKS, 64, TICKS)]);
+    rig.run("options.resetShortcuts", json!({}));
+}
+
 /// The pattern picker lies beside the grid in the same playlist. Select All there acts on the
 /// arrangement, even when the clips lie on different tracks.
 #[test]
