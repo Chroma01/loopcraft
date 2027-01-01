@@ -615,8 +615,9 @@ fn audit(lines: &[Line], known: &mut BTreeSet<String>, looped: bool, errors: &mu
                 audit(body, known, true, errors, warnings);
             }
             Do::Stop(left, right) => {
+                let head = left.split('/').next().unwrap_or_default();
                 let checked = fill(left, &mut stand_in)
-                    .and_then(|left| stand_in(left.trim_start_matches('$')))
+                    .and_then(|_| if head.contains("${") { Ok(Value::Null) } else { stand_in(head.trim_start_matches('$')) })
                     .and_then(|_| fill(right, &mut stand_in))
                     .and_then(|right| json_of(&right));
                 if let Err(why) = checked {
