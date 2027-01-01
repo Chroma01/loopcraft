@@ -635,6 +635,42 @@ fn note_starts_are_trimmed_with_alt_equals_and_alt_minus_on_the_piano_roll() {
     rig.run("options.resetShortcuts", json!({}));
 }
 
+#[test]
+fn repeated_start_trims_stay_on_the_same_overlapping_note() {
+    let mut rig = rig();
+    let alt = Modifiers::ALT;
+    let tick = |ticks: u32| crate::grid::tick(ticks as f32);
+    rig.run("view.pianoRoll", json!({"open": true}));
+    rig.send("ui.focus", json!({"id": "piano"}));
+    rig.frames(3);
+    // bflatastic's case: two unselected key-60 notes at 0..96 and 24..72; Alt+- twice from tick 0
+    // trims only the first note to 48..96.
+    rig.run("note.add", json!({"start": 0, "key": 60, "len": 96}));
+    rig.run("note.add", json!({"start": 24, "key": 60, "len": 48}));
+    rig.h.state_mut().piano.selected.clear();
+    rig.h.state_mut().piano.cursor = (tick(0), 60);
+    rig.frames(2);
+    press(&mut rig, alt, Key::Minus);
+    press(&mut rig, alt, Key::Minus);
+    assert_eq!(notes(&rig), [(24, 60, 48), (48, 60, 48)]);
+    assert_eq!(rig.app().piano.cursor, (tick(48), 60));
+
+    // CodeRabbit's case: two unselected key-60 notes at 72..144 and 60..108; Alt+= twice from
+    // tick 72 extends only the first note to 24..144.
+    rig.run("note.clear", json!({}));
+    rig.run("note.add", json!({"start": 72, "key": 60, "len": 72}));
+    rig.run("note.add", json!({"start": 60, "key": 60, "len": 48}));
+    rig.h.state_mut().piano.selected.clear();
+    rig.h.state_mut().piano.cursor = (tick(72), 60);
+    rig.frames(2);
+    press(&mut rig, alt, Key::Equals);
+    press(&mut rig, alt, Key::Equals);
+    let mut got = notes(&rig);
+    got.sort_unstable();
+    assert_eq!(got, [(24, 60, 120), (60, 60, 48)]);
+    assert_eq!(rig.app().piano.cursor, (tick(24), 60));
+}
+
 /// The pattern picker lies beside the grid in the same playlist. Select All there acts on the
 /// arrangement, even when the clips lie on different tracks.
 #[test]

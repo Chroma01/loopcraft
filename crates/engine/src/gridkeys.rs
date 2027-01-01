@@ -220,10 +220,13 @@ fn trim_start(s: &mut Session, p: &Value, way: i64) -> Result<Value> {
     for &i in &picked {
         let Some(n) = notes.get_mut(i) else { continue };
         if way < 0 {
-            let delta = n.start.min(step);
+            let delta = n.start.min(step).min(MAX_TICK.saturating_sub(n.len));
             n.start -= delta;
-            n.len = n.len.saturating_add(delta);
+            n.len += delta;
             changed += usize::from(delta > 0);
+            if follow && delta > 0 {
+                cursor = n.start;
+            }
         } else {
             let min_len = n.len.min(step);
             let max_trim = n.len.saturating_sub(min_len);
@@ -236,8 +239,9 @@ fn trim_start(s: &mut Session, p: &Value, way: i64) -> Result<Value> {
             }
         }
     }
+    let starts: Vec<u32> = picked.iter().filter_map(|i| notes.get(*i)).map(|n| n.start).collect();
     let lens: Vec<u32> = picked.iter().filter_map(|i| notes.get(*i)).map(|n| n.len).collect();
-    Ok(json!({"indexes": picked, "lens": lens, "changed": changed, "cursor": cursor}))
+    Ok(json!({"indexes": picked, "starts": starts, "lens": lens, "changed": changed, "cursor": cursor}))
 }
 
 /// Deletes the selection, or what sounds at the cursor.
@@ -450,19 +454,44 @@ mod tests {
         assert_eq!((out["changed"].clone(), out["lens"].clone(), out["cursor"].clone()), (json!(0), json!([24]), json!(72)));
         assert_eq!(notes(&s), [(72, 60, 24)]);
         assert_eq!(s.undo.len(), undo);
-        // Extend start earlier back to tick 0, then stop at tick 0.
-        run(&mut s, "pianoRoll.startEarlier", json!({"start": 72, "key": 60}));
-        run(&mut s, "pianoRoll.startEarlier", json!({"start": 72, "key": 60}));
-        run(&mut s, "pianoRoll.startEarlier", json!({"start": 72, "key": 60}));
+        // Extend start earlier back to tick 0, cursor follows, then stop at tick 0.
+        let out = run(&mut s, "pianoRoll.startEarlier", json!({"start": 72, "key": 60}));
+        assert_eq!((out["changed"].clone(), out["starts"].clone(), out["cursor"].clone()), (json!(1), json!([48]), json!(48)));
+        let out = run(&mut s, "pianoRoll.startEarlier", json!({"start": 48, "key": 60}));
+        assert_eq!((out["changed"].clone(), out["starts"].clone(), out["cursor"].clone()), (json!(1), json!([24]), json!(24)));
+        let out = run(&mut s, "pianoRoll.startEarlier", json!({"start": 24, "key": 60}));
+        assert_eq!((out["changed"].clone(), out["starts"].clone(), out["cursor"].clone()), (json!(1), json!([0]), json!(0)));
         assert_eq!(notes(&s), [(0, 60, 96)]);
         let undo = s.undo.len();
-        let out = run(&mut s, "pianoRoll.startEarlier", json!({"start": 72, "key": 60}));
-        assert_eq!((out["changed"].clone(), out["lens"].clone()), (json!(0), json!([96])));
+        let out = run(&mut s, "pianoRoll.startEarlier", json!({"start": 0, "key": 60}));
+        assert_eq!((out["changed"].clone(), out["lens"].clone(), out["cursor"].clone()), (json!(0), json!([96]), json!(0)));
         assert_eq!(s.undo.len(), undo);
         // Selection mode trims longer notes while leaving shorter notes alone and keeping cursor fixed.
         run(&mut s, "pianoRoll.addNote", json!({"start": 120, "key": 64, "len": 12}));
         let out = run(&mut s, "pianoRoll.startLater", json!({"start": 0, "key": 60, "indexes": [0, 1]}));
         assert_eq!((out["changed"].clone(), out["lens"].clone(), out["cursor"].clone()), (json!(1), json!([72, 12]), json!(0)));
         assert_eq!(notes(&s), [(24, 60, 72), (120, 64, 12)]);
+        // Selection mode startEarlier also keeps cursor fixed.
+        let out = run(&mut s, "pianoRoll.startEarlier", json!({"start": 96, "key": 60, "indexes": [0]}));
+        assert_eq!((out["changed"].clone(), out["starts"].clone(), out["cursor"].clone()), (json!(1), json!([0]), json!(96)));
+        assert_eq!(notes(&s), [(0, 60, 96), (120, 64, 12)]);
+    }
+
+    #[test]
+    fn start_earlier_clamps_note_length_to_max_tick() {
+        let mut s = Session::default();
+        run(&mut s, "pianoRoll.addNote", json!({"start": 24, "key": 60, "len": MAX_TICK}));
+        let undo = s.undo.len();
+        let out = run(&mut s, "pianoRoll.startEarlier", json!({"start": 24, "key": 60}));
+        assert_eq!((out["changed"].clone(), out["lens"].clone()), (json!(0), json!([MAX_TICK])));
+        assert_eq!(notes(&s), [(24, 60, MAX_TICK)]);
+        assert_eq!(s.undo.len(), undo);
+        run(&mut s, "pianoRoll.addNote", json!({"start": 24, "key": 62, "len": MAX_TICK - 10}));
+        let out = run(&mut s, "pianoRoll.startEarlier", json!({"start": 24, "key": 62}));
+        assert_eq!(
+            (out["changed"].clone(), out["starts"].clone(), out["lens"].clone(), out["cursor"].clone()),
+            (json!(1), json!([14]), json!([MAX_TICK]), json!(14))
+        );
+        assert_eq!(notes(&s), [(24, 60, MAX_TICK), (14, 62, MAX_TICK)]);
     }
 }

@@ -276,6 +276,15 @@ fn grid_command(app: &mut LoopcraftApp, ctx: &egui::Context, command: GridComman
     let (id, mut params) = command.engine(step, bar, app.piano.note_len);
     (params["channel"], params["pattern"], params["start"], params["key"]) = (json!(channel), json!(pattern), json!(tick), json!(key));
     let writes = matches!(command, GridCommand::AddNote | GridCommand::SelectNote);
+    let was_unselected = app.piano.selected.is_empty();
+    let on_single_head = app.piano.selected.len() == 1
+        && app
+            .session
+            .project
+            .channels
+            .get(channel)
+            .and_then(|c| app.session.project.patterns.get(pattern)?.notes.get(&c.id)?.get(app.piano.selected[0]))
+            .is_some_and(|n| n.key == key && n.start == tick);
     if writes {
         // A note written is of the kind the draw mode says.
         let draw = &app.session.view.piano;
@@ -313,13 +322,19 @@ fn grid_command(app: &mut LoopcraftApp, ctx: &egui::Context, command: GridComman
         },
         GridCommand::StartEarlier | GridCommand::StartLater if picked.is_empty() => "No note here".to_string(),
         GridCommand::StartEarlier | GridCommand::StartLater => {
-            if app.piano.selected.is_empty()
-                && let Some(to) = out["cursor"].as_u64()
-            {
-                app.piano.cursor.0 = at(to.min(u64::from(MAX_TICK)) as u32);
+            let changed = out["changed"].as_u64().unwrap_or(0) as usize;
+            if changed > 0 {
+                if was_unselected {
+                    app.piano.selected = picked.clone();
+                    if let Some(to) = out["cursor"].as_u64() {
+                        app.piano.cursor.0 = at(to.min(u64::from(MAX_TICK)) as u32);
+                    }
+                } else if on_single_head && let Some(to) = out["starts"].as_array().and_then(|a| a.first()).and_then(Value::as_u64) {
+                    app.piano.cursor.0 = at(to.min(u64::from(MAX_TICK)) as u32);
+                }
             }
             let earlier = command == GridCommand::StartEarlier;
-            match (out["changed"].as_u64().unwrap_or(0) as usize, out["lens"].as_array().map(Vec::as_slice)) {
+            match (changed, out["lens"].as_array().map(Vec::as_slice)) {
                 (0, _) => format!("Cannot {} further", if earlier { "lengthen" } else { "shorten" }),
                 (_, Some([len])) => format!("Note {} long", readout::length(len.as_u64().unwrap_or(0) as u32, bar)),
                 (changed, _) => format!("{} {}", count(changed), if earlier { "lengthened" } else { "shortened" }),
