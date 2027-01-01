@@ -209,6 +209,19 @@ fn check_finds_what_would_go_wrong_and_runs_nothing() {
     assert_eq!(errors[1], "line 2: transport.tempo: no variable $later is set before this line");
     assert!(errors[2].as_str().unwrap().starts_with("line 5: transport.tempo: ${i}"));
     assert!(bad["warnings"][0].as_str().unwrap().starts_with("line 4: channel.step takes no 'stp' (it takes channel?, pattern?, step"), "{bad}");
+    for (script, why) in [
+        ("stop if $missing == 1", "no variable $missing is set before this line"),
+        ("stop if $i == 1", "${i} counts the turns of a repeat"),
+        ("repeat 2 {\n  stop if $missing/${i} == 2\n}", "no variable $missing is set before this line"),
+    ] {
+        let checked = check(&mut s, script);
+        let errs = checked["errors"].as_array().unwrap();
+        assert_eq!(checked["ok"], false, "{script}: {checked}");
+        assert!(errs.iter().any(|e| e.as_str().is_some_and(|e| e.contains(why))), "{script}: {checked}");
+    }
+    for script in ["repeat 2 {\n  stop if $i == 1\n}", "$x = 1\nstop if $x == 1", "$steps = [1, 2]\nrepeat ${steps} {\n  stop if $steps/${i} == 2\n}"] {
+        assert_eq!(check(&mut s, script), json!({"ok": true, "errors": [], "warnings": []}), "{script}");
+    }
     assert!(Arc::ptr_eq(&project, &s.project) && s.scripts().entries().is_empty());
     assert!(matches!(s.execute("script.check", &json!({})), Err(Error::BadParam(_))));
 }
