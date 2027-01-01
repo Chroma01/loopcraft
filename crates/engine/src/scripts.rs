@@ -599,10 +599,10 @@ fn audit(lines: &[Line], known: &mut BTreeSet<String>, looped: bool, errors: &mu
                 _ => Err(format!("no variable ${name} is set before this line")),
             }
         };
-        let mut filled = |text: &str| fill(text, &mut stand_in);
         match &line.what {
             Do::Run(id, params) => {
-                match filled(params).and_then(|text| parameters(&text).or_else(|why| if params.contains("${") { Ok(json!({})) } else { Err(why) })) {
+                match fill(params, &mut stand_in).and_then(|text| parameters(&text).or_else(|why| if params.contains("${") { Ok(json!({})) } else { Err(why) }))
+                {
                     Err(why) => errors.push(format!("line {at}: {id}: {why}")),
                     Ok(params) => {
                         let takes = crate::COMMANDS.iter().find(|c| c.id == *id).map_or("", |c| c.params);
@@ -616,19 +616,24 @@ fn audit(lines: &[Line], known: &mut BTreeSet<String>, looped: bool, errors: &mu
                 }
             }
             Do::Set(name, value) => {
-                if let Err(why) = filled(value).and_then(|text| json_of(&text)) {
+                if let Err(why) = fill(value, &mut stand_in).and_then(|text| json_of(&text)) {
                     errors.push(format!("line {at}: {why}"));
                 }
                 known.insert(name.clone());
             }
             Do::Repeat(count, body) => {
-                if let Err(why) = filled(count) {
+                if let Err(why) = fill(count, &mut stand_in) {
                     errors.push(format!("line {at}: {why}"));
                 }
                 audit(body, known, true, errors, warnings);
             }
             Do::Stop(left, right) => {
-                if let Err(why) = filled(left).and_then(|_| filled(right)).and_then(|right| json_of(&right)) {
+                let head = left.split('/').next().unwrap_or_default();
+                let checked = fill(left, &mut stand_in)
+                    .and_then(|_| if head.contains("${") { Ok(Value::Null) } else { stand_in(head.trim_start_matches('$')) })
+                    .and_then(|_| fill(right, &mut stand_in))
+                    .and_then(|right| json_of(&right));
+                if let Err(why) = checked {
                     errors.push(format!("line {at}: {why}"));
                 }
             }
