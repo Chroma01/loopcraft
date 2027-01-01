@@ -2782,6 +2782,40 @@ mod tests {
         assert_eq!(notes(&rig).iter().map(|n| n.len).collect::<Vec<_>>(), [cell_len, lens[1]], "the other note is left alone");
     }
 
+    /// Guards the pointer over a note's right edge: the left-right arrow where a press resizes
+    /// (Draw, Paint and Select, not with Ctrl), held through the resize, and not over the body.
+    #[test]
+    fn a_notes_right_edge_shows_the_resize_arrow() {
+        let mut rig = rig();
+        rig.run("note.add", json!({"start": 0, "key": 60, "len": 96}));
+        rig.frames(1);
+        let note = rig.rect("piano.note0");
+        let (edge, body) = (pos2(note.right() - 1.0, note.center().y), note.center());
+        let icon = |rig: &mut Rig, at: Pos2| {
+            rig.h.event(egui::Event::PointerMoved(at));
+            rig.frames(2);
+            rig.h.output().platform_output.cursor_icon
+        };
+        let resize = egui::CursorIcon::ResizeHorizontal;
+        for tool in [Tool::Draw, Tool::Paint, Tool::Select] {
+            rig.h.state_mut().session.view.piano.tool = tool;
+            assert_eq!(icon(&mut rig, edge), resize, "{tool:?} resizes from the edge");
+            assert_ne!(icon(&mut rig, body), resize, "{tool:?} moves from the body");
+        }
+        rig.h.state_mut().session.view.piano.tool = Tool::Delete;
+        assert_ne!(icon(&mut rig, edge), resize, "Delete resizes nothing");
+        rig.h.state_mut().session.view.piano.tool = Tool::Draw;
+        rig.h.event(egui::Event::ModifiersChanged(egui::Modifiers::COMMAND));
+        assert_ne!(icon(&mut rig, edge), resize, "Ctrl selects from the edge");
+        rig.h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        // Held, the arrow stays while the pointer drags past the note's end.
+        let past = cell(&rig, 192, 60);
+        hold_through(&mut rig, &[edge, past]);
+        assert_eq!(rig.h.output().platform_output.cursor_icon, resize, "the arrow stays through the resize");
+        rig.h.event(button(past, false));
+        rig.frames(2);
+    }
+
     /// The selected channel's notes as (start, length, key), in stored order.
     fn placed(rig: &Rig) -> Vec<(u32, u32, u8)> {
         notes(rig).iter().map(|n| (n.start, n.len, n.key)).collect()
