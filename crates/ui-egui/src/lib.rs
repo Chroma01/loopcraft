@@ -549,6 +549,8 @@ pub struct LoopcraftApp {
     rack_stamps: dock::Stamps,
     /// Which player's preset menu was visible, for its button's expanded state.
     pub(crate) soundfont_menu: Option<usize>,
+    /// What is typed into the SoundFont preset menu's search box.
+    pub(crate) soundfont_search: String,
     /// The page each open plugin editor shows.
     pub(crate) plugin_pages: std::collections::HashMap<PluginTarget, usize>,
     /// The pad each drum kit shows (by channel id), and the pad copied (channel id and pad).
@@ -685,6 +687,7 @@ impl LoopcraftApp {
             rack_stamps: dock::Stamps::default(),
             rack_graph_kind: rack::Graph::default(),
             soundfont_menu: None,
+            soundfont_search: String::new(),
             plugin_pages: Default::default(),
             pad_selected: Default::default(),
             pad_copied: None,
