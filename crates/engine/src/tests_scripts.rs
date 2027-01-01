@@ -280,6 +280,30 @@ fn typed_lines_keep_their_history_variables_and_draft() {
     assert!(s.execute("script.save", &json!({"name": "empty", "text": " "})).is_err());
 }
 
+#[test]
+fn typed_scripts_roll_back_variables_on_failure_and_clear_loop_index() {
+    let mut s = Session::default();
+    let typed = |s: &mut Session, text: &str| s.execute("script.run", &json!({"text": text, "typed": true}));
+    for script in ["repeat 3 {\n  stop if $i == 1\n}", "repeat 2 {\n  repeat 3 {\n    stop if $i == 1\n  }\n}"] {
+        typed(&mut s, script).unwrap();
+        let err = typed(&mut s, "transport.tempo {\"bpm\": ${i}}").unwrap_err().to_string();
+        assert!(err.contains("${i} counts the turns of a repeat"), "{script}: {err}");
+    }
+
+    typed(&mut s, "$x = 120").unwrap();
+    assert!(typed(&mut s, "$x = 140\n$y = 1\nchannel.select {\"channel\": 99}").is_err());
+    typed(&mut s, "transport.tempo {\"bpm\": ${x}}").unwrap();
+    assert_eq!(s.project.tempo, 120.0);
+    let err = typed(&mut s, "transport.tempo {\"bpm\": ${y}}").unwrap_err().to_string();
+    assert!(err.contains("no variable $y is set"), "{err}");
+
+    assert!(typed(&mut s, "repeat 2 {\n  $z = 1\n  channel.select {\"channel\": 99}\n}").is_err());
+    let err = typed(&mut s, "transport.tempo {\"bpm\": ${i}}").unwrap_err().to_string();
+    assert!(err.contains("${i} counts the turns of a repeat"), "{err}");
+    let err = typed(&mut s, "transport.tempo {\"bpm\": ${z}}").unwrap_err().to_string();
+    assert!(err.contains("no variable $z is set"), "{err}");
+}
+
 /// The fenced `loopscript` blocks of a manual page.
 fn examples(page: &str) -> Vec<String> {
     page.split("```loopscript\n").skip(1).filter_map(|block| block.split_once("```").map(|(code, _)| code.to_string())).collect()
