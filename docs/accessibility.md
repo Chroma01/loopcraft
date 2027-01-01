@@ -55,17 +55,17 @@ An idle app asks for no frame either way (`perf::an_idle_app_stops_painting_and_
 | Criterion | State | Notes |
 |---|---|---|
 | 1.1.1 Non-text content | Mostly | Icon buttons, lights, knobs and faders have names. The scope, the meters, waveforms and envelope drawings have none |
-| 1.3.1 Info and relationships | Partly | Roles, states and values are told, and a step its place in its row ("5 of 16"). The tree is flat: a rack row or a mixer strip is not a group, so each control's name leads with its owner instead |
+| 1.3.1 Info and relationships | Partly | Roles, states and values are told, and a step its place in its row ("5 of 16"). Channel rack rows, mixer strips, and named window pages (such as a sampler's Sample, Amp or Filter tab, and Settings pages) are AccessKit groups named by their channel, track, or page |
 | 1.3.2 Meaningful sequence | Yes | Focus and reading order are the order the controls are laid out in: menus, toolbar, browser, then each window |
 | 1.4.1 Use of colour | Partly | A lit step, light or key is also told as pressed or on. On screen, a step that is on differs from one that is off by brightness alone |
-| 1.4.3 Contrast, text (4.5:1) | With **High contrast** | Tested for lettering and dim lettering on every panel token in all three themes (the framework theme crate's contrast cases: `non_text_contrast_min_matches_theme_values`, `strong_accent_hover_and_pressed_are_visible_and_keep_text_contrast`, and its contrast report). Without it, dim lettering in Charcoal is as low as 3.7:1 on the lighter keys |
-| 1.4.4 Resize text | Yes | **Interface scale** to 200% (250% from `options.set`). At 200% in a 1920×1080 window the toolbar leaves out the groups that do not fit, and a tool window or dialog too large for the workspace (the riff machine, the audio and automation editors, the welcome window) scrolls (tested: `tests_journeys::tool_windows_and_dialogs_fit_a_1920x1080_window_at_twice_the_interface_scale`) |
-| 1.4.11 Non-text contrast (3:1) | With **High contrast** | Control outlines, the accent and the lights, tested as above. The focus ring is at least 3:1 on every panel with or without it |
+| 1.4.3 Contrast, text (4.5:1) | With **High contrast** | Follows the system setting by default and can be overridden in Settings. Tested for lettering and dim lettering on every panel token in all three themes (the framework theme crate's contrast cases: `non_text_contrast_min_matches_theme_values`, `strong_accent_hover_and_pressed_are_visible_and_keep_text_contrast`, and its contrast report). Without it, dim lettering in Charcoal is as low as 3.7:1 on the lighter keys |
+| 1.4.4 Resize text | Yes | **Interface scale** follows the system text scale by default and can be overridden up to 200% in Settings (250% from `options.set`). At 200% in a 1920×1080 window the toolbar leaves out the groups that do not fit, and a tool window or dialog too large for the workspace (the riff machine, the audio and automation editors, the welcome window) scrolls (tested: `tests_journeys::tool_windows_and_dialogs_fit_a_1920x1080_window_at_twice_the_interface_scale`) |
+| 1.4.11 Non-text contrast (3:1) | With **High contrast** | Follows the system setting by default and can be overridden in Settings. Control outlines, the accent and the lights, tested as above. The focus ring is at least 3:1 on every panel with or without it |
 | 1.4.13 Content on hover | Yes | Hints show in the hint bar, not in pop-ups over the content |
 | 2.1.1 Keyboard | Mostly | Every registered control can be focused and pressed; sliders turn from the arrows; the menu bar opens with F10, or with Alt and a letter except on macOS; drum pads are struck by Enter or Space; the lines on a sampler's or a pad's waveform move by the arrows. Notes and clips are written, selected, moved, lengthened and removed with a cursor on the grid, and a clip's start is trimmed there too; both grids' editing keys are commands, rebound like any shortcut. Not from the keyboard: the start of a note apart from its end, fades and gain handles, automation points in the playlist, the velocity lane, the ruler's time selection, and drag-only handles (the dock divider) |
 | 2.1.2 No keyboard trap | Yes | Tab leaves every panel; Ctrl+F6 goes round them (to the tab in front, where two share a place); Escape lets go; closing a window or a menu gives the keyboard back to what opened it (tested) |
 | 2.1.4 Character key shortcuts | Yes | Every shortcut can be rebound or removed, and the typing keyboard can be switched off. Letters jump to a menu's entries only while the keyboard is in that menu |
-| 2.3.3 Animation from interactions (AAA) | With **Reduce motion** | No fades, easing or smooth scrolling. The playhead and the meters still move: they are the information |
+| 2.3.3 Animation from interactions (AAA) | With **Reduce motion** | Follows the system setting by default and can be overridden in Settings. No fades, easing or smooth scrolling. The playhead and the meters still move: they are the information |
 | 2.4.3 Focus order | Yes | Registration order, panel by panel |
 | 2.4.7 Focus visible | Yes | A two-pixel ring in the theme's `FOCUS` colour over a dark seam, around painted controls and egui's own (menu entries) alike, and around the cursor of the piano roll and the playlist; a text field is outlined in the same colour. The ring is the keyboard's: pressing a control with the mouse draws none (tested) |
 | 2.5.5 Target size (AAA; 2.2 asks 24 px) | Partly | See below |
@@ -112,10 +112,7 @@ their drawing is their hit area:
    thing to listen for. The playlist's grid does not yet say what a key did.
 2. Actions on the notes and clips a screen reader lists (they are read-only), and the handles that
    only a drag moves: a note's start, fades, gain, automation points, the velocity lane.
-3. Groups in the tree (a rack row, a mixer strip, a window's page) instead of names that repeat the owner.
-4. The Menu key (the windowing layer does not deliver it), and Alt alone to reach the menu bar
+3. The Menu key (the windowing layer does not deliver it), and Alt alone to reach the menu bar
    (F10 does, and Alt with a menu's letter except on macOS; Alt+T is Add time marker until it is rebound).
-5. Following the system's own high-contrast, text-scale and reduced-motion settings instead of
-   asking in the settings window.
-6. The web build: it paints into a canvas and publishes no accessibility tree.
-7. Localisation of names and hints.
+4. The web build: it paints into a canvas and publishes no accessibility tree.
+5. Localisation of names and hints.
