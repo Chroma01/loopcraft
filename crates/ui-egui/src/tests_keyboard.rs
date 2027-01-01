@@ -715,6 +715,27 @@ fn repeated_start_trims_stay_on_the_same_overlapping_note() {
     press(&mut rig, alt, Key::Minus);
     assert!(rig.app().piano.selected.is_empty());
     assert_eq!(notes(&rig), [(24, 60, 72), (48, 60, 24)]);
+
+    // bflatastic's single-batch case: Up, Down, and Alt+- arrive in one input batch; trim_target
+    // clears before keyed commands dispatch so the final press trims the second note (24..72 -> 48..72).
+    rig.run("note.clear", json!({}));
+    rig.run("note.add", json!({"start": 0, "key": 60, "len": 96}));
+    rig.run("note.add", json!({"start": 24, "key": 60, "len": 48}));
+    rig.h.state_mut().piano.selected.clear();
+    rig.h.state_mut().piano.cursor = (tick(0), 60);
+    rig.frames(2);
+    press(&mut rig, alt, Key::Minus);
+    let tap = |rig: &mut Rig, modifiers: Modifiers, key: Key| {
+        for pressed in [true, false] {
+            rig.h.event(Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers });
+        }
+    };
+    tap(&mut rig, Modifiers::NONE, Key::ArrowUp);
+    tap(&mut rig, Modifiers::NONE, Key::ArrowDown);
+    tap(&mut rig, alt, Key::Minus);
+    rig.frames(8);
+    assert!(rig.app().piano.selected.is_empty());
+    assert_eq!(notes(&rig), [(24, 60, 72), (48, 60, 24)]);
 }
 
 /// The pattern picker lies beside the grid in the same playlist. Select All there acts on the

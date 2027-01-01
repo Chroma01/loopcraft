@@ -1663,6 +1663,19 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, cx: &mut BodyCx<'_>) {
     let mut axis: Option<TimeAxis> = None;
     let mut taken = Taken::default();
     let on_grid = app.piano.on_grid;
+    let arrow_pressed = ui.input(|i| {
+        i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Key {
+                    key: Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !modifiers.alt
+            )
+        })
+    });
     let View { view, top_key, cursor, anchor, .. } = &mut app.piano;
     let body = crate::widgets::built_apart(|| Stack::new().sizing(Sizing::Fill)).show(ui, |ui, _| {
         // The roll paints its own pitch rows and divisions starting after the key gutter.
@@ -1799,6 +1812,18 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, cx: &mut BodyCx<'_>) {
     app.piano.grid_width = ruler.map_or(0., |rect| rect.width());
     let target = PianoDrop { project: &project, channel, pattern, grid: landing, axis, targets: &targets };
     let dropped = drag::zone_target(ui, ui.scope_id().with("piano.drop"), DropZone::new(ui.layer_id(), zone), &target);
+    if (app.piano.on_grid && arrow_pressed)
+        || app.piano.trim_target.as_ref().is_some_and(|t| {
+            !Arc::ptr_eq(&t.project, &app.session.project)
+                || t.channel_id != ch.id
+                || t.pattern != pattern
+                || t.cursor != (ticks(app.piano.cursor.0), app.piano.cursor.1)
+                || !app.piano.selected.is_empty()
+                || !app.piano.on_grid
+        })
+    {
+        app.piano.trim_target = None;
+    }
     for command in std::mem::take(&mut taken.keyed) {
         grid_command(app, ui.ctx(), command, (channel, pattern), (step, bar));
     }
@@ -1898,32 +1923,6 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, cx: &mut BodyCx<'_>) {
     }
     if let Some((_, pick)) = last {
         taken.fired.push(pick.clone());
-    }
-    let arrow_nav = app.piano.on_grid
-        && ui.input(|i| {
-            i.events.iter().any(|e| {
-                matches!(
-                    e,
-                    egui::Event::Key {
-                        key: Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } if !modifiers.alt
-                )
-            })
-        });
-    if arrow_nav
-        || app.piano.trim_target.as_ref().is_some_and(|t| {
-            !Arc::ptr_eq(&t.project, &app.session.project)
-                || t.channel_id != ch.id
-                || t.pattern != pattern
-                || t.cursor != (ticks(app.piano.cursor.0), app.piano.cursor.1)
-                || !app.piano.selected.is_empty()
-                || !app.piano.on_grid
-        })
-    {
-        app.piano.trim_target = None;
     }
     taken.run(app);
     if let Some(asked) = asked {
