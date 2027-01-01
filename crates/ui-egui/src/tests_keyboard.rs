@@ -643,8 +643,23 @@ fn repeated_start_trims_stay_on_the_same_overlapping_note() {
     rig.run("view.pianoRoll", json!({"open": true}));
     rig.send("ui.focus", json!({"id": "piano"}));
     rig.frames(3);
-    // bflatastic's case: two unselected key-60 notes at 0..96 and 24..72; Alt+- twice from tick 0
-    // trims only the first note to 48..96.
+    // bflatastic's case 1: two unselected key-60 notes at 0..96 and 24..72; Alt+- once then
+    // Delete keeps the trimmed note unselected so Delete removes the later-drawn note (24..72).
+    rig.run("note.add", json!({"start": 0, "key": 60, "len": 96}));
+    rig.run("note.add", json!({"start": 24, "key": 60, "len": 48}));
+    rig.h.state_mut().piano.selected.clear();
+    rig.h.state_mut().piano.cursor = (tick(0), 60);
+    rig.frames(2);
+    press(&mut rig, alt, Key::Minus);
+    assert!(rig.app().piano.selected.is_empty());
+    assert_eq!(notes(&rig), [(24, 60, 48), (24, 60, 72)]);
+    assert_eq!(rig.app().piano.cursor, (tick(24), 60));
+    press(&mut rig, Modifiers::NONE, Key::Delete);
+    assert_eq!(notes(&rig), [(24, 60, 72)]);
+
+    // bflatastic's case 2: two consecutive Alt+- presses from tick 0 trim only the first note to
+    // 48..96 without selecting it.
+    rig.run("note.clear", json!({}));
     rig.run("note.add", json!({"start": 0, "key": 60, "len": 96}));
     rig.run("note.add", json!({"start": 24, "key": 60, "len": 48}));
     rig.h.state_mut().piano.selected.clear();
@@ -652,11 +667,26 @@ fn repeated_start_trims_stay_on_the_same_overlapping_note() {
     rig.frames(2);
     press(&mut rig, alt, Key::Minus);
     press(&mut rig, alt, Key::Minus);
+    assert!(rig.app().piano.selected.is_empty());
     assert_eq!(notes(&rig), [(24, 60, 48), (48, 60, 48)]);
     assert_eq!(rig.app().piano.cursor, (tick(48), 60));
 
-    // CodeRabbit's case: two unselected key-60 notes at 72..144 and 60..108; Alt+= twice from
-    // tick 72 extends only the first note to 24..144.
+    // CodeRabbit's interior-cursor case: one unselected note spanning 10..130, cursor at 48;
+    // Alt+- twice moves the cursor to 34 then 58 while keeping selection empty.
+    rig.run("note.clear", json!({}));
+    rig.run("note.add", json!({"start": 10, "key": 60, "len": 120}));
+    rig.h.state_mut().piano.selected.clear();
+    rig.h.state_mut().piano.cursor = (tick(48), 60);
+    rig.frames(2);
+    press(&mut rig, alt, Key::Minus);
+    assert!(rig.app().piano.selected.is_empty());
+    assert_eq!((notes(&rig), rig.app().piano.cursor), (vec![(34, 60, 96)], (tick(34), 60)));
+    press(&mut rig, alt, Key::Minus);
+    assert!(rig.app().piano.selected.is_empty());
+    assert_eq!((notes(&rig), rig.app().piano.cursor), (vec![(58, 60, 72)], (tick(58), 60)));
+
+    // CodeRabbit's overlapping Alt+= case: two unselected key-60 notes at 72..144 and 60..108;
+    // Alt+= twice from tick 72 extends only the first note to 24..144 without selecting it.
     rig.run("note.clear", json!({}));
     rig.run("note.add", json!({"start": 72, "key": 60, "len": 72}));
     rig.run("note.add", json!({"start": 60, "key": 60, "len": 48}));
@@ -665,6 +695,7 @@ fn repeated_start_trims_stay_on_the_same_overlapping_note() {
     rig.frames(2);
     press(&mut rig, alt, Key::Equals);
     press(&mut rig, alt, Key::Equals);
+    assert!(rig.app().piano.selected.is_empty());
     let mut got = notes(&rig);
     got.sort_unstable();
     assert_eq!(got, [(24, 60, 120), (60, 60, 48)]);

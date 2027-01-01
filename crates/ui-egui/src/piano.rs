@@ -276,21 +276,27 @@ fn grid_command(app: &mut LoopcraftApp, ctx: &egui::Context, command: GridComman
     let (id, mut params) = command.engine(step, bar, app.piano.note_len);
     (params["channel"], params["pattern"], params["start"], params["key"]) = (json!(channel), json!(pattern), json!(tick), json!(key));
     let writes = matches!(command, GridCommand::AddNote | GridCommand::SelectNote);
-    let was_unselected = app.piano.selected.is_empty();
-    let on_single_head = app.piano.selected.len() == 1
-        && app
-            .session
-            .project
-            .channels
-            .get(channel)
-            .and_then(|c| app.session.project.patterns.get(pattern)?.notes.get(&c.id)?.get(app.piano.selected[0]))
-            .is_some_and(|n| n.key == key && n.start == tick);
+    let is_start_trim = matches!(command, GridCommand::StartEarlier | GridCommand::StartLater);
+    if !is_start_trim {
+        app.piano.trim_target = None;
+    }
+    let channel_id = app.session.project.channels.get(channel).map(|c| c.id);
+    let repeat_index = if is_start_trim && app.piano.selected.is_empty() {
+        app.piano.trim_target.as_ref().and_then(|t| {
+            (Arc::ptr_eq(&t.project, &app.session.project) && Some(t.channel_id) == channel_id && t.pattern == pattern && t.cursor == (tick, key))
+                .then_some(t.index)
+        })
+    } else {
+        None
+    };
     if writes {
         // A note written is of the kind the draw mode says.
         let draw = &app.session.view.piano;
         (params["slide"], params["porta"], params["color"]) = (json!(draw.slide), json!(draw.porta), json!(draw.color));
     } else if !app.piano.selected.is_empty() {
         params["indexes"] = json!(app.piano.selected);
+    } else if let Some(index) = repeat_index {
+        params["indexes"] = json!([index]);
     }
     let Some(out) = app.exec(id, params) else { return };
     let picked = indexes_of(&out);
@@ -320,18 +326,35 @@ fn grid_command(app: &mut LoopcraftApp, ctx: &egui::Context, command: GridComman
             (_, Some([len])) => format!("Note {} long", readout::length(len.as_u64().unwrap_or(0) as u32, bar)),
             (changed, _) => format!("{} {}", count(changed), if lengthen { "lengthened" } else { "shortened" }),
         },
-        GridCommand::StartEarlier | GridCommand::StartLater if picked.is_empty() => "No note here".to_string(),
+        GridCommand::StartEarlier | GridCommand::StartLater if picked.is_empty() => {
+            app.piano.trim_target = None;
+            "No note here".to_string()
+        }
         GridCommand::StartEarlier | GridCommand::StartLater => {
             let changed = out["changed"].as_u64().unwrap_or(0) as usize;
-            if changed > 0 {
-                if was_unselected {
-                    app.piano.selected = picked.clone();
-                    if let Some(to) = out["cursor"].as_u64() {
-                        app.piano.cursor.0 = at(to.min(u64::from(MAX_TICK)) as u32);
-                    }
-                } else if on_single_head && let Some(to) = out["starts"].as_array().and_then(|a| a.first()).and_then(Value::as_u64) {
-                    app.piano.cursor.0 = at(to.min(u64::from(MAX_TICK)) as u32);
-                }
+            if app.piano.selected.is_empty() {
+                let new_tick = if changed > 0
+                    && let Some(to) = out["starts"].as_array().and_then(|a| a.first()).and_then(Value::as_u64)
+                {
+                    let t = to.min(u64::from(MAX_TICK)) as u32;
+                    app.piano.cursor.0 = at(t);
+                    t
+                } else {
+                    tick
+                };
+                app.piano.trim_target = (picked.len() == 1)
+                    .then(|| {
+                        channel_id.map(|channel_id| TrimTarget {
+                            project: app.session.project.clone(),
+                            channel_id,
+                            pattern,
+                            index: picked[0],
+                            cursor: (new_tick, key),
+                        })
+                    })
+                    .flatten();
+            } else {
+                app.piano.trim_target = None;
             }
             let earlier = command == GridCommand::StartEarlier;
             match (changed, out["lens"].as_array().map(Vec::as_slice)) {
@@ -550,6 +573,9 @@ pub(crate) struct View {
     /// What the View menu asked to show; `show` takes it once and hands it to the view and the
     /// roll, which alone know the grid's width and its rows.
     fit: Option<Fit>,
+    /// The unselected note just trimmed by `StartEarlier` / `StartLater`, kept without adding it
+    /// to `selected` so repeated presses stay on the same note while `Delete` uses the cursor.
+    trim_target: Option<TrimTarget>,
 }
 
 /// A View menu request to bring a stretch of the pattern into view.
@@ -558,6 +584,17 @@ struct Fit {
     span: TimeRange,
     /// The keys to bring into the rows, when the request is for notes.
     keys: Option<RangeInclusive<u8>>,
+}
+
+/// The unselected note a start-trim command just trimmed, remembered across consecutive
+/// `StartEarlier` / `StartLater` presses so repeated trims stay on the same note without
+/// adding it to the persistent `selected` set.
+struct TrimTarget {
+    project: Arc<Project>,
+    channel_id: u32,
+    pattern: usize,
+    index: usize,
+    cursor: (u32, u8),
 }
 
 impl Default for View {
@@ -605,6 +642,7 @@ impl Default for View {
             on_grid: false,
             keep_grid: false,
             fit: None,
+            trim_target: None,
         }
     }
 }
